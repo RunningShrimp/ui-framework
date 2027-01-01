@@ -4,7 +4,7 @@
 //! - [`WebGpuCanvasTarget`]：`WebGPU` → `WebGL2` → `Canvas2d` 真实协商，在 GPU 后端以统一
 //!   uber-shader、`GlyphCellRasterizer` 字形图集与两遍模板填充直接呈现 `PresentFrame::SceneDirect`。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -30,6 +30,10 @@ use crate::web::scene_gpu::{
     QuadKind, ShelfAtlasPacker, WebImageKey, WebPresentCounters,
     chunk_scene_for_uniform_transforms, compile_scene_frame, instances_to_bytes,
     path_vertices_to_bytes, validate_scene_frame_input,
+};
+use crate::web::{
+    OnceClosurePair, WebNegotiationPlan, WebNegotiationSlot, WebNegotiationState, WebTierOutcome,
+    fold_web_negotiation_outcomes,
 };
 
 type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
@@ -415,6 +419,22 @@ fn pack_webgl2_transforms(transforms: &[[f32; 6]]) -> Vec<f32> {
     out
 }
 
+fn attach_then_swallow_dropped(
+    promise: &js_sys::Promise,
+    on_ok: &JsValue,
+    on_er: &JsValue,
+) -> Result<(), JsValue> {
+    let derived = js_call2(promise, "then", on_ok, on_er)?;
+    // Built-in `globalThis.Boolean` absorbs derived rejections when a dropped closure throws,
+    // keeping CSP clean with zero `inline_js` or `pkg/snippets/`.
+    if let Ok(noop) = js_get(&js_sys::global(), "Boolean")
+        && noop.is_function()
+    {
+        let _ = js_call1(&derived, "catch", &noop);
+    }
+    Ok(())
+}
+
 struct PromiseState {
     result: Option<Result<JsValue, JsValue>>,
     waker: Option<Waker>,
@@ -422,6 +442,7 @@ struct PromiseState {
 
 struct JsPromiseFuture {
     state: Rc<RefCell<PromiseState>>,
+    closures: OnceClosurePair<Closure<dyn FnMut(JsValue)>>,
 }
 
 impl JsPromiseFuture {
@@ -430,30 +451,74 @@ impl JsPromiseFuture {
             result: None,
             waker: None,
         }));
+        let closures = OnceClosurePair::new();
         let ok_st = Rc::clone(&state);
-        let on_ok = Closure::once_into_js(move |v: JsValue| {
-            if let Ok(mut s) = ok_st.try_borrow_mut() {
-                s.result = Some(Ok(v));
-                if let Some(w) = s.waker.take() {
-                    w.wake();
+        let ok_weak = closures.downgrade();
+        let on_ok: Closure<dyn FnMut(JsValue)> = Closure::once(move |v: JsValue| {
+            let waker = if let Ok(mut s) = ok_st.try_borrow_mut() {
+                if s.result.is_none() {
+                    s.result = Some(Ok(v));
+                    s.waker.take()
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            ok_weak.clear();
+            if let Some(w) = waker {
+                w.wake();
             }
         });
         let er_st = Rc::clone(&state);
-        let on_er = Closure::once_into_js(move |e: JsValue| {
-            if let Ok(mut s) = er_st.try_borrow_mut() {
-                s.result = Some(Err(e));
-                if let Some(w) = s.waker.take() {
-                    w.wake();
+        let er_weak = closures.downgrade();
+        let on_er: Closure<dyn FnMut(JsValue)> = Closure::once(move |e: JsValue| {
+            let waker = if let Ok(mut s) = er_st.try_borrow_mut() {
+                if s.result.is_none() {
+                    s.result = Some(Err(e));
+                    s.waker.take()
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            er_weak.clear();
+            if let Some(w) = waker {
+                w.wake();
             }
         });
-        if js_call2(&promise, "then", &on_ok, &on_er).is_err()
-            && let Ok(mut s) = state.try_borrow_mut()
-        {
-            s.result = Some(Err(jstr("then failed")));
+        let attached = if closures.install(on_ok, on_er) {
+            let handles = closures.inspect(|ok, er| {
+                (
+                    ok.map(|c| c.as_ref().clone()),
+                    er.map(|c| c.as_ref().clone()),
+                )
+            });
+            match handles {
+                Some((Some(ok_js), Some(er_js))) => {
+                    attach_then_swallow_dropped(&promise, &ok_js, &er_js).is_ok()
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !attached {
+            closures.clear();
+            if let Ok(mut s) = state.try_borrow_mut()
+                && s.result.is_none()
+            {
+                s.result = Some(Err(jstr("then failed")));
+            }
         }
-        Self { state }
+        Self { state, closures }
+    }
+}
+
+impl Drop for JsPromiseFuture {
+    fn drop(&mut self) {
+        self.closures.clear();
     }
 }
 
@@ -603,10 +668,14 @@ struct WebGpuPresenter {
     pbuf: Option<JsValue>,
     pbuf_cap: usize,
     images: BoundedImageCache<WebGpuTexEntry>,
+    lost_disarmed: Rc<Cell<bool>>,
+    lost_pair: OnceClosurePair<Closure<dyn FnMut(JsValue)>>,
 }
 
 impl Drop for WebGpuPresenter {
     fn drop(&mut self) {
+        // Disarm `dev.lost` before `device.destroy()` so teardown cannot poison `context_loss`.
+        self.disarm_lost_hook();
         for e in self.images.drain_all() {
             e.destroy();
         }
@@ -804,17 +873,58 @@ impl WebGpuPresenter {
         js_call1(dev, "createRenderPipeline", &js_obj(&pf)?)
     }
 
-    fn hook_lost(dev: &JsValue, loss: &Rc<RefCell<crate::web::ContextLossState>>) {
-        if let Ok(p) = js_get(dev, "lost").and_then(|v| v.dyn_into::<js_sys::Promise>()) {
-            let st = Rc::clone(loss);
-            let on_lost = Closure::once_into_js(move |info: JsValue| {
-                let msg = js_get(&info, "message").ok().and_then(|v| v.as_string());
-                if let Ok(mut s) = st.try_borrow_mut() {
-                    s.on_context_lost(msg);
-                }
-            });
-            let on_er = Closure::once_into_js(|_: JsValue| {});
-            let _ = js_call2(&p, "then", &on_lost, &on_er);
+    fn disarm_lost_hook(&mut self) {
+        self.lost_disarmed.set(true);
+        self.lost_pair.clear();
+    }
+
+    fn hook_lost(
+        presenter: &mut WebGpuPresenter,
+        loss: &Rc<RefCell<crate::web::ContextLossState>>,
+    ) {
+        let Ok(p) = js_get(&presenter.device, "lost").and_then(|v| v.dyn_into::<js_sys::Promise>())
+        else {
+            return;
+        };
+        let st = Rc::clone(loss);
+        let lost_disarmed = Rc::clone(&presenter.lost_disarmed);
+        let lost_weak = presenter.lost_pair.downgrade();
+        let on_lost: Closure<dyn FnMut(JsValue)> = Closure::once(move |info: JsValue| {
+            if lost_disarmed.get() {
+                lost_weak.clear();
+                return;
+            }
+            lost_disarmed.set(true);
+            let msg = js_get(&info, "message").ok().and_then(|v| v.as_string());
+            if let Ok(mut s) = st.try_borrow_mut() {
+                s.on_context_lost(msg);
+            }
+            lost_weak.clear();
+        });
+        let er_disarmed = Rc::clone(&presenter.lost_disarmed);
+        let er_weak = presenter.lost_pair.downgrade();
+        let on_er: Closure<dyn FnMut(JsValue)> = Closure::once(move |_: JsValue| {
+            er_disarmed.set(true);
+            er_weak.clear();
+        });
+        if !presenter.lost_pair.install(on_lost, on_er) {
+            presenter.disarm_lost_hook();
+            return;
+        }
+        let handles = presenter.lost_pair.inspect(|ok, er| {
+            (
+                ok.map(|c| c.as_ref().clone()),
+                er.map(|c| c.as_ref().clone()),
+            )
+        });
+        let attached = match handles {
+            Some((Some(ok_js), Some(er_js))) => {
+                attach_then_swallow_dropped(&p, &ok_js, &er_js).is_ok()
+            }
+            _ => false,
+        };
+        if !attached {
+            presenter.disarm_lost_hook();
         }
     }
 
@@ -838,9 +948,7 @@ impl WebGpuPresenter {
         else {
             return Ok(None);
         };
-        let Ok(ad) = JsPromiseFuture::new(ap).await else {
-            return Ok(None);
-        };
+        let ad = JsPromiseFuture::new(ap).await?;
         if ad.is_null() || ad.is_undefined() {
             return Ok(None);
         }
@@ -848,9 +956,7 @@ impl WebGpuPresenter {
         else {
             return Ok(None);
         };
-        let Ok(dev) = JsPromiseFuture::new(dp).await else {
-            return Ok(None);
-        };
+        let dev = JsPromiseFuture::new(dp).await?;
         if dev.is_null() || dev.is_undefined() {
             return Ok(None);
         }
@@ -864,6 +970,7 @@ impl WebGpuPresenter {
             return Ok(None);
         };
 
+        let mut configured_ctx: Option<JsValue> = None;
         let init = (|| -> Result<Self, JsValue> {
             let shader = js_call1(
                 &dev,
@@ -1050,7 +1157,7 @@ impl WebGpuPresenter {
                     ("alphaMode", jstr("premultiplied")),
                 ])?,
             )?;
-            Self::hook_lost(&dev, loss);
+            configured_ctx = Some(context.clone());
 
             let mut p = Self {
                 device: dev.clone(),
@@ -1081,6 +1188,8 @@ impl WebGpuPresenter {
                 pbuf: None,
                 pbuf_cap: 0,
                 images: BoundedImageCache::new(MAX_IMAGE_CACHE_ENTRIES, MAX_IMAGE_CACHE_BYTES),
+                lost_disarmed: Rc::new(Cell::new(false)),
+                lost_pair: OnceClosurePair::new(),
             };
             if let Some(u) = p.ubuf.as_ref() {
                 p.dummy_bg = p.make_bg(u, &dummy_view)?;
@@ -1089,10 +1198,17 @@ impl WebGpuPresenter {
             Ok(p)
         })();
         match init {
-            Ok(p) => Ok(Some(p)),
-            Err(_) => {
+            Ok(mut p) => {
+                // Attach `dev.lost` only after full initialization succeeds.
+                Self::hook_lost(&mut p, loss);
+                Ok(Some(p))
+            }
+            Err(e) => {
+                if let Some(ctx) = configured_ctx {
+                    let _ = js_call0(&ctx, "unconfigure");
+                }
                 let _ = js_call0(&dev, "destroy");
-                Ok(None)
+                Err(e)
             }
         }
     }
@@ -1758,12 +1874,12 @@ impl WebGl2Presenter {
             ("alpha", JsValue::TRUE),
             ("premultipliedAlpha", JsValue::TRUE),
         ])?;
-        let gl = match canvas.get_context_with_context_options("webgl2", &opts) {
-            Ok(Some(c)) => match c.dyn_into::<WebGl2RenderingContext>() {
+        let gl = match canvas.get_context_with_context_options("webgl2", &opts)? {
+            Some(c) => match c.dyn_into::<WebGl2RenderingContext>() {
                 Ok(g) => g,
                 Err(_) => return Ok(None),
             },
-            _ => return Ok(None),
+            None => return Ok(None),
         };
         let mut p = Self {
             gl,
@@ -2323,7 +2439,7 @@ pub struct WebGpuCanvasTarget {
     context_loss: Rc<RefCell<crate::web::ContextLossState>>,
     listeners: Vec<ListenerEntry>,
     webgpu_detected: bool,
-    active_backend: crate::web::WebCanvasBackend,
+    negotiation: WebNegotiationState,
     backend_impl: WebCanvasBackendImpl,
     counters: WebPresentCounters,
     #[cfg(feature = "cpu")]
@@ -2360,7 +2476,7 @@ impl WebGpuCanvasTarget {
             context_loss,
             listeners,
             webgpu_detected: probe_webgpu_available(),
-            active_backend: crate::web::WebCanvasBackend::Canvas2d,
+            negotiation: WebNegotiationState::default(),
             backend_impl: WebCanvasBackendImpl::Uninitialized,
             counters: WebPresentCounters::default(),
             #[cfg(feature = "cpu")]
@@ -2378,51 +2494,78 @@ impl WebGpuCanvasTarget {
 
     /// 异步执行后端协商（`WebGPU` → `WebGL2` → `Canvas2d`）。
     pub async fn negotiate_backend(&mut self) -> crate::web::WebCanvasBackend {
-        if !matches!(self.backend_impl, WebCanvasBackendImpl::Uninitialized)
-            || self.is_context_lost()
-        {
-            return self.active_backend;
+        let current_slot = self.negotiation.slot;
+        let was_lost_gpu = self.is_context_lost()
+            && matches!(
+                current_slot,
+                WebNegotiationSlot::WebGpu | WebNegotiationSlot::WebGl2
+            );
+        let WebNegotiationPlan::Run(tiers) = self.negotiation.plan(self.is_context_lost()) else {
+            return self.active_backend();
+        };
+        let prior_loss = was_lost_gpu.then(|| self.last_context_loss_message());
+        if was_lost_gpu && current_slot == WebNegotiationSlot::WebGpu {
+            // Destroy lost WebGPU presenter before probing fallback tiers.
+            self.backend_impl = WebCanvasBackendImpl::Uninitialized;
         }
-        match WebGpuPresenter::negotiate(&self.canvas, &self.context_loss).await {
-            Ok(Some(p)) => {
-                self.active_backend = crate::web::WebCanvasBackend::WebGpu;
-                self.backend_impl = WebCanvasBackendImpl::WebGpu(p);
-                return self.active_backend;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.active_backend = crate::web::WebCanvasBackend::WebGpu;
-                if let Ok(mut s) = self.context_loss.try_borrow_mut() {
-                    s.on_context_lost(Some(js_value_string(&e)));
+        let target_restored = self
+            .context_restored_count()
+            .saturating_add(u32::from(was_lost_gpu));
+        let mut pending_impl = None;
+        let mut outcomes = Vec::with_capacity(tiers.len());
+        for &tier in tiers {
+            match tier {
+                crate::web::WebCanvasBackend::WebGpu => {
+                    match WebGpuPresenter::negotiate(&self.canvas, &self.context_loss).await {
+                        Ok(Some(p)) => {
+                            pending_impl = Some(WebCanvasBackendImpl::WebGpu(p));
+                            outcomes.push((tier, WebTierOutcome::Ready));
+                            break;
+                        }
+                        Ok(None) => outcomes.push((tier, WebTierOutcome::Unavailable)),
+                        Err(e) => outcomes.push((tier, WebTierOutcome::Error(js_value_string(&e)))),
+                    }
                 }
-                return self.active_backend;
-            }
-        }
-        match WebGl2Presenter::try_attach(&self.canvas, self.context_restored_count()) {
-            Ok(Some(p)) => {
-                self.active_backend = crate::web::WebCanvasBackend::WebGl2;
-                self.backend_impl = WebCanvasBackendImpl::WebGl2(p);
-                return self.active_backend;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.active_backend = crate::web::WebCanvasBackend::WebGl2;
-                if let Ok(mut s) = self.context_loss.try_borrow_mut() {
-                    s.on_context_lost(Some(js_value_string(&e)));
+                crate::web::WebCanvasBackend::WebGl2 => {
+                    match WebGl2Presenter::try_attach(&self.canvas, target_restored) {
+                        Ok(Some(p)) => {
+                            pending_impl = Some(WebCanvasBackendImpl::WebGl2(p));
+                            outcomes.push((tier, WebTierOutcome::Ready));
+                            break;
+                        }
+                        Ok(None) => outcomes.push((tier, WebTierOutcome::Unavailable)),
+                        Err(e) => outcomes.push((tier, WebTierOutcome::Error(js_value_string(&e)))),
+                    }
                 }
-                return self.active_backend;
+                crate::web::WebCanvasBackend::Canvas2d => match acquire_canvas_2d(&self.canvas) {
+                    Ok(c) => {
+                        pending_impl = Some(WebCanvasBackendImpl::Canvas2d(c));
+                        outcomes.push((tier, WebTierOutcome::Ready));
+                        break;
+                    }
+                    Err(e) => outcomes.push((tier, WebTierOutcome::Error(js_value_string(&e)))),
+                },
             }
         }
-        self.active_backend = crate::web::WebCanvasBackend::Canvas2d;
-        match acquire_canvas_2d(&self.canvas) {
-            Ok(c) => self.backend_impl = WebCanvasBackendImpl::Canvas2d(c),
-            Err(e) => {
-                if let Ok(mut s) = self.context_loss.try_borrow_mut() {
-                    s.on_context_lost(Some(js_value_string(&e)));
-                }
+        let res = fold_web_negotiation_outcomes(current_slot, was_lost_gpu, prior_loss, &outcomes);
+        if let Some(next_impl) = pending_impl {
+            self.backend_impl = next_impl;
+            #[cfg(feature = "cpu")]
+            if was_lost_gpu && res.next_slot == WebNegotiationSlot::WebGl2 {
+                self.invalidate_atlas();
             }
+        } else if res.next_slot == WebNegotiationSlot::Uninitialized {
+            self.backend_impl = WebCanvasBackendImpl::Uninitialized;
         }
-        self.active_backend
+        if let Ok(mut loss) = self.context_loss.try_borrow_mut() {
+            self.negotiation.apply_result(res, &mut loss);
+        } else {
+            self.negotiation.slot = res.next_slot;
+            self.negotiation.active_backend = res.active_backend;
+            self.negotiation.implicit_canvas2d_from_cpu = res.implicit_canvas2d_from_cpu;
+            self.negotiation.last_negotiation_error = res.last_negotiation_error;
+        }
+        self.active_backend()
     }
 
     /// 呈现统计快照。
@@ -2442,7 +2585,17 @@ impl WebGpuCanvasTarget {
     /// 当前激活后端。
     #[must_use]
     pub const fn active_backend(&self) -> crate::web::WebCanvasBackend {
-        self.active_backend
+        self.negotiation.active_backend
+    }
+    /// 最近一次协商阶段记录的错误（若无则返回 `None`）。
+    #[must_use]
+    pub fn last_negotiation_error(&self) -> Option<&str> {
+        self.negotiation.last_negotiation_error.as_deref()
+    }
+    /// 尚未协商时是否曾以临时 Canvas2D 呈现 `CpuPixels`（仍允许后续 `negotiate_backend` 升级）。
+    #[must_use]
+    pub const fn implicit_canvas2d_from_cpu(&self) -> bool {
+        self.negotiation.implicit_canvas2d_from_cpu
     }
     /// 设置后备画布像素尺寸。
     pub fn set_backing_size(&self, w: u32, h: u32) {
@@ -2493,7 +2646,7 @@ impl PresentTarget for WebGpuCanvasTarget {
     fn supports_scene_direct(&self) -> bool {
         cfg!(feature = "cpu")
             && matches!(
-                self.active_backend,
+                self.active_backend(),
                 crate::web::WebCanvasBackend::WebGpu | crate::web::WebCanvasBackend::WebGl2
             )
             && !self.is_context_lost()
@@ -2533,8 +2686,14 @@ impl PresentTarget for WebGpuCanvasTarget {
                 self.window = Some(window);
                 if matches!(self.backend_impl, WebCanvasBackendImpl::Uninitialized) {
                     let c = acquire_canvas_2d(&self.canvas).map_err(js_err)?;
-                    self.active_backend = crate::web::WebCanvasBackend::Canvas2d;
-                    self.backend_impl = WebCanvasBackendImpl::Canvas2d(c);
+                    let _ = self.negotiation.on_cpu_pixels_present();
+                    self.counters.cpu_pixels_uploads =
+                        self.counters.cpu_pixels_uploads.saturating_add(1);
+                    self.counters.cpu_pixels_bytes_uploaded = self
+                        .counters
+                        .cpu_pixels_bytes_uploaded
+                        .saturating_add(pixels.rgba.len() as u64);
+                    return present_canvas2d(&c, &pixels, &damage);
                 }
                 self.counters.cpu_pixels_uploads =
                     self.counters.cpu_pixels_uploads.saturating_add(1);

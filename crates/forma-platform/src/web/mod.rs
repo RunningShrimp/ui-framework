@@ -51,6 +51,337 @@ pub use fuic_host::FuicWebHost;
 pub use navigation::{WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static WEB_CLOSURE_LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of live managed JS `Closure` handles held by Web `canvas`/`worker` slots
+/// (`SPEC-V6-02-R5.4`). Shared single source of truth with `web::worker`.
+#[must_use]
+pub fn closure_live_count() -> usize {
+    WEB_CLOSURE_LIVE_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn track_closure_created() {
+    WEB_CLOSURE_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn track_closure_dropped() {
+    // Use compare_exchange_weak instead of fetch_update (deprecated in 1.99) or try_update (post-1.96 MSRV).
+    let mut current = WEB_CLOSURE_LIVE_COUNT.load(Ordering::Relaxed);
+    while current > 0 {
+        match WEB_CLOSURE_LIVE_COUNT.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => current = next,
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+struct OnceClosurePairInner<T> {
+    primary: Option<T>,
+    secondary: Option<T>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+fn clear_pair_inner<T>(cell: &RefCell<OnceClosurePairInner<T>>) {
+    let removed = if let Ok(mut slot) = cell.try_borrow_mut() {
+        let first = slot.primary.take();
+        let second = slot.secondary.take();
+        if first.is_some() {
+            track_closure_dropped();
+        }
+        if second.is_some() {
+            track_closure_dropped();
+        }
+        Some((first, second))
+    } else {
+        None
+    };
+    // Drop removed callbacks after releasing `RefMut` to avoid re-entrant borrow panics.
+    drop(removed);
+}
+
+/// Non-`Clone` owner for a mutually exclusive pair of managed JS callbacks (`SPEC-V6-02-R5.4`).
+/// Clearing via either callback or dropping the owner releases both callbacks immediately.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) struct OnceClosurePair<T> {
+    inner: Rc<RefCell<OnceClosurePairInner<T>>>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl<T> OnceClosurePair<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(OnceClosurePairInner {
+                primary: None,
+                secondary: None,
+            })),
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> OnceClosurePairWeak<T> {
+        OnceClosurePairWeak {
+            inner: Rc::downgrade(&self.inner),
+        }
+    }
+
+    pub(crate) fn install(&self, primary: T, secondary: T) -> bool {
+        let Ok(mut slot) = self.inner.try_borrow_mut() else {
+            return false;
+        };
+        let prev_first = slot.primary.replace(primary);
+        let prev_second = slot.secondary.replace(secondary);
+        drop(slot);
+        if prev_first.is_some() {
+            track_closure_dropped();
+        }
+        if prev_second.is_some() {
+            track_closure_dropped();
+        }
+        track_closure_created();
+        track_closure_created();
+        drop((prev_first, prev_second));
+        true
+    }
+
+    pub(crate) fn inspect<R>(&self, f: impl FnOnce(Option<&T>, Option<&T>) -> R) -> Option<R> {
+        let slot = self.inner.try_borrow().ok()?;
+        Some(f(slot.primary.as_ref(), slot.secondary.as_ref()))
+    }
+
+    pub(crate) fn clear(&self) {
+        clear_pair_inner(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_count(&self) -> usize {
+        self.inner
+            .try_borrow()
+            .map(|slot| usize::from(slot.primary.is_some()) + usize::from(slot.secondary.is_some()))
+            .unwrap_or(0)
+    }
+}
+
+impl<T> Drop for OnceClosurePair<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) struct OnceClosurePairWeak<T> {
+    inner: Weak<RefCell<OnceClosurePairInner<T>>>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl<T> OnceClosurePairWeak<T> {
+    pub(crate) fn clear(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            clear_pair_inner(&inner);
+        }
+    }
+}
+
+/// Active presenter slot inside `WebGpuCanvasTarget` (independent of temporary `CpuPixels` 2D).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebNegotiationSlot {
+    Uninitialized,
+    WebGpu,
+    WebGl2,
+    Canvas2d,
+}
+
+/// Pure-Rust plan emitted by [`plan_web_negotiation`].
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebNegotiationPlan {
+    Skip,
+    Run(&'static [WebCanvasBackend]),
+}
+
+/// Single-tier probe/init outcome consumed by [`fold_web_negotiation_outcomes`].
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebTierOutcome {
+    Ready,
+    Unavailable,
+    Error(String),
+}
+
+/// Folded state transition produced by [`fold_web_negotiation_outcomes`].
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebNegotiationResult {
+    pub(crate) next_slot: WebNegotiationSlot,
+    pub(crate) active_backend: WebCanvasBackend,
+    pub(crate) implicit_canvas2d_from_cpu: bool,
+    pub(crate) last_negotiation_error: Option<String>,
+    pub(crate) mark_context_lost: Option<String>,
+    pub(crate) mark_context_restored: bool,
+}
+
+/// Single source of truth for Web canvas backend negotiation state (`SPEC-V6-02-R3`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebNegotiationState {
+    pub(crate) slot: WebNegotiationSlot,
+    pub(crate) active_backend: WebCanvasBackend,
+    pub(crate) implicit_canvas2d_from_cpu: bool,
+    pub(crate) last_negotiation_error: Option<String>,
+}
+
+impl Default for WebNegotiationState {
+    fn default() -> Self {
+        Self {
+            slot: WebNegotiationSlot::Uninitialized,
+            active_backend: WebCanvasBackend::Canvas2d,
+            implicit_canvas2d_from_cpu: false,
+            last_negotiation_error: None,
+        }
+    }
+}
+
+const TIERS_ALL: &[WebCanvasBackend] = &[
+    WebCanvasBackend::WebGpu,
+    WebCanvasBackend::WebGl2,
+    WebCanvasBackend::Canvas2d,
+];
+const TIERS_FROM_WEBGL2: &[WebCanvasBackend] =
+    &[WebCanvasBackend::WebGl2, WebCanvasBackend::Canvas2d];
+const TIERS_CANVAS2D_ONLY: &[WebCanvasBackend] = &[WebCanvasBackend::Canvas2d];
+
+/// Decide which fallback tiers should run for the current negotiation slot and loss state.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) const fn plan_web_negotiation(
+    slot: WebNegotiationSlot,
+    _implicit_canvas2d_from_cpu: bool,
+    context_lost: bool,
+) -> WebNegotiationPlan {
+    match (slot, context_lost) {
+        (WebNegotiationSlot::Uninitialized, false) => WebNegotiationPlan::Run(TIERS_ALL),
+        (WebNegotiationSlot::Uninitialized, true) => WebNegotiationPlan::Skip,
+        (WebNegotiationSlot::WebGpu, true) => WebNegotiationPlan::Run(TIERS_FROM_WEBGL2),
+        (WebNegotiationSlot::WebGl2, true) => WebNegotiationPlan::Run(TIERS_CANVAS2D_ONLY),
+        (WebNegotiationSlot::WebGpu, false)
+        | (WebNegotiationSlot::WebGl2, false)
+        | (WebNegotiationSlot::Canvas2d, _) => WebNegotiationPlan::Skip,
+    }
+}
+
+/// Fold ordered tier outcomes into the next negotiation state and loss-state transitions.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn fold_web_negotiation_outcomes(
+    current_slot: WebNegotiationSlot,
+    was_lost_gpu: bool,
+    prior_loss_message: Option<String>,
+    outcomes: &[(WebCanvasBackend, WebTierOutcome)],
+) -> WebNegotiationResult {
+    let mut last_error = prior_loss_message.filter(|s| !s.is_empty());
+    for (tier, outcome) in outcomes {
+        match outcome {
+            WebTierOutcome::Ready => {
+                let next_slot = match tier {
+                    WebCanvasBackend::WebGpu => WebNegotiationSlot::WebGpu,
+                    WebCanvasBackend::WebGl2 => WebNegotiationSlot::WebGl2,
+                    WebCanvasBackend::Canvas2d => WebNegotiationSlot::Canvas2d,
+                };
+                return WebNegotiationResult {
+                    next_slot,
+                    active_backend: *tier,
+                    implicit_canvas2d_from_cpu: false,
+                    last_negotiation_error: last_error,
+                    mark_context_lost: None,
+                    mark_context_restored: was_lost_gpu,
+                };
+            }
+            WebTierOutcome::Unavailable => {}
+            WebTierOutcome::Error(msg) => {
+                if !msg.is_empty() || last_error.is_none() {
+                    last_error = Some(msg.clone());
+                }
+                if *tier == WebCanvasBackend::Canvas2d {
+                    if current_slot == WebNegotiationSlot::WebGl2 {
+                        return WebNegotiationResult {
+                            next_slot: WebNegotiationSlot::WebGl2,
+                            active_backend: WebCanvasBackend::WebGl2,
+                            implicit_canvas2d_from_cpu: false,
+                            last_negotiation_error: last_error,
+                            mark_context_lost: Some(msg.clone()),
+                            mark_context_restored: false,
+                        };
+                    }
+                    return WebNegotiationResult {
+                        next_slot: WebNegotiationSlot::Uninitialized,
+                        active_backend: WebCanvasBackend::Canvas2d,
+                        implicit_canvas2d_from_cpu: false,
+                        last_negotiation_error: last_error,
+                        mark_context_lost: Some(msg.clone()),
+                        mark_context_restored: false,
+                    };
+                }
+            }
+        }
+    }
+    // Defensive fallback if a slice ends without `Ready` or a `Canvas2d` error.
+    let (next_slot, active_backend) = if current_slot == WebNegotiationSlot::WebGl2 {
+        (WebNegotiationSlot::WebGl2, WebCanvasBackend::WebGl2)
+    } else {
+        (
+            WebNegotiationSlot::Uninitialized,
+            WebCanvasBackend::Canvas2d,
+        )
+    };
+    WebNegotiationResult {
+        next_slot,
+        active_backend,
+        implicit_canvas2d_from_cpu: false,
+        last_negotiation_error: last_error,
+        mark_context_lost: None,
+        mark_context_restored: false,
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl WebNegotiationState {
+    pub(crate) const fn plan(&self, context_lost: bool) -> WebNegotiationPlan {
+        plan_web_negotiation(self.slot, self.implicit_canvas2d_from_cpu, context_lost)
+    }
+
+    pub(crate) fn on_cpu_pixels_present(&mut self) -> bool {
+        if self.slot == WebNegotiationSlot::Uninitialized {
+            self.implicit_canvas2d_from_cpu = true;
+            self.active_backend = WebCanvasBackend::Canvas2d;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn apply_result(&mut self, res: WebNegotiationResult, loss: &mut ContextLossState) {
+        let mark_lost = res.mark_context_lost;
+        let mark_restored = res.mark_context_restored;
+        self.slot = res.next_slot;
+        self.active_backend = res.active_backend;
+        self.implicit_canvas2d_from_cpu = res.implicit_canvas2d_from_cpu;
+        self.last_negotiation_error = res.last_negotiation_error;
+        if let Some(msg) = mark_lost {
+            loss.on_context_lost(Some(msg));
+        } else if mark_restored {
+            loss.on_context_restored();
+        }
+    }
+}
 
 /// Owned snapshot of all Web queues drained atomically for a single frame (`SPEC-V5-04-R3`, `IC-10`).
 #[derive(Clone, Debug, Default)]
@@ -902,5 +1233,251 @@ mod tests {
             ExtendedEngineInput::Scroll { delta, .. }
                 if (delta.dx - 16.0).abs() <= f32::EPSILON && (delta.dy - 40.0).abs() <= f32::EPSILON
         ));
+    }
+
+    #[test]
+    fn web_canvas_negotiation_falls_back_on_error_and_survives_early_cpu_pixels() {
+        use super::{
+            ContextLossState, WebCanvasBackend, WebNegotiationPlan, WebNegotiationSlot,
+            WebNegotiationState, WebTierOutcome, fold_web_negotiation_outcomes,
+        };
+
+        // 1. WebGPU Err -> WebGL2 Err -> Canvas2D Ready (no context_loss).
+        let mut state = WebNegotiationState::default();
+        let mut loss = ContextLossState::default();
+        assert_eq!(
+            state.plan(loss.is_lost()),
+            WebNegotiationPlan::Run(&[
+                WebCanvasBackend::WebGpu,
+                WebCanvasBackend::WebGl2,
+                WebCanvasBackend::Canvas2d,
+            ])
+        );
+        let res = fold_web_negotiation_outcomes(
+            state.slot,
+            false,
+            None,
+            &[
+                (
+                    WebCanvasBackend::WebGpu,
+                    WebTierOutcome::Error(String::from("adapter denied")),
+                ),
+                (
+                    WebCanvasBackend::WebGl2,
+                    WebTierOutcome::Error(String::from("gl init fail")),
+                ),
+                (WebCanvasBackend::Canvas2d, WebTierOutcome::Ready),
+            ],
+        );
+        state.apply_result(res, &mut loss);
+        assert_eq!(state.slot, WebNegotiationSlot::Canvas2d);
+        assert_eq!(state.active_backend, WebCanvasBackend::Canvas2d);
+        assert!(!state.implicit_canvas2d_from_cpu);
+        assert_eq!(
+            state.last_negotiation_error.as_deref(),
+            Some("gl init fail")
+        );
+        assert!(!loss.is_lost());
+
+        // Unavailable does not overwrite prior non-empty error.
+        let mut state_keep = WebNegotiationState::default();
+        let mut loss_keep = ContextLossState::default();
+        let res_keep = fold_web_negotiation_outcomes(
+            state_keep.slot,
+            false,
+            None,
+            &[
+                (
+                    WebCanvasBackend::WebGpu,
+                    WebTierOutcome::Error(String::from("gpu err")),
+                ),
+                (WebCanvasBackend::WebGl2, WebTierOutcome::Unavailable),
+                (WebCanvasBackend::Canvas2d, WebTierOutcome::Ready),
+            ],
+        );
+        state_keep.apply_result(res_keep, &mut loss_keep);
+        assert_eq!(
+            state_keep.last_negotiation_error.as_deref(),
+            Some("gpu err")
+        );
+        assert!(!loss_keep.is_lost());
+
+        // 2. Total Canvas2d failure from Uninitialized marks lost without implicit lock.
+        let mut state_fail = WebNegotiationState::default();
+        let mut loss_fail = ContextLossState::default();
+        let res_fail = fold_web_negotiation_outcomes(
+            state_fail.slot,
+            false,
+            None,
+            &[
+                (
+                    WebCanvasBackend::WebGpu,
+                    WebTierOutcome::Error(String::from("gpu err")),
+                ),
+                (
+                    WebCanvasBackend::WebGl2,
+                    WebTierOutcome::Error(String::from("gl err")),
+                ),
+                (
+                    WebCanvasBackend::Canvas2d,
+                    WebTierOutcome::Error(String::from("no 2d")),
+                ),
+            ],
+        );
+        state_fail.apply_result(res_fail, &mut loss_fail);
+        assert_eq!(state_fail.slot, WebNegotiationSlot::Uninitialized);
+        assert_eq!(state_fail.active_backend, WebCanvasBackend::Canvas2d);
+        assert!(!state_fail.implicit_canvas2d_from_cpu);
+        assert_eq!(state_fail.last_negotiation_error.as_deref(), Some("no 2d"));
+        assert!(loss_fail.is_lost());
+        assert_eq!(
+            state_fail.plan(loss_fail.is_lost()),
+            WebNegotiationPlan::Skip
+        );
+
+        // 3. Early CpuPixels while Uninitialized does not lock out later negotiation.
+        let mut state_cpu = WebNegotiationState::default();
+        let mut loss_cpu = ContextLossState::default();
+        assert!(state_cpu.on_cpu_pixels_present());
+        assert!(state_cpu.implicit_canvas2d_from_cpu);
+        assert_eq!(state_cpu.active_backend, WebCanvasBackend::Canvas2d);
+        assert_eq!(state_cpu.slot, WebNegotiationSlot::Uninitialized);
+        // Repeated CpuPixels remains idempotent and upgradable.
+        assert!(state_cpu.on_cpu_pixels_present());
+        assert!(state_cpu.implicit_canvas2d_from_cpu);
+        assert_eq!(
+            state_cpu.plan(loss_cpu.is_lost()),
+            WebNegotiationPlan::Run(&[
+                WebCanvasBackend::WebGpu,
+                WebCanvasBackend::WebGl2,
+                WebCanvasBackend::Canvas2d,
+            ])
+        );
+        let upgrade = fold_web_negotiation_outcomes(
+            state_cpu.slot,
+            false,
+            None,
+            &[(WebCanvasBackend::WebGpu, WebTierOutcome::Ready)],
+        );
+        state_cpu.apply_result(upgrade, &mut loss_cpu);
+        assert_eq!(state_cpu.slot, WebNegotiationSlot::WebGpu);
+        assert_eq!(state_cpu.active_backend, WebCanvasBackend::WebGpu);
+        assert!(!state_cpu.implicit_canvas2d_from_cpu);
+        assert!(!state_cpu.on_cpu_pixels_present());
+
+        // 4. Lost WebGPU downgrades to WebGL2 and clears lost; lost WebGL2 stays recoverable on 2D error.
+        let mut state_gpu_lost = WebNegotiationState {
+            slot: WebNegotiationSlot::WebGpu,
+            active_backend: WebCanvasBackend::WebGpu,
+            implicit_canvas2d_from_cpu: false,
+            last_negotiation_error: None,
+        };
+        let mut loss_gpu = ContextLossState::default();
+        loss_gpu.on_context_lost(Some(String::from("device lost")));
+        assert_eq!(
+            state_gpu_lost.plan(loss_gpu.is_lost()),
+            WebNegotiationPlan::Run(&[WebCanvasBackend::WebGl2, WebCanvasBackend::Canvas2d])
+        );
+        let downgrade = fold_web_negotiation_outcomes(
+            state_gpu_lost.slot,
+            true,
+            Some(loss_gpu.last_message()),
+            &[(WebCanvasBackend::WebGl2, WebTierOutcome::Ready)],
+        );
+        state_gpu_lost.apply_result(downgrade, &mut loss_gpu);
+        assert_eq!(state_gpu_lost.slot, WebNegotiationSlot::WebGl2);
+        assert_eq!(state_gpu_lost.active_backend, WebCanvasBackend::WebGl2);
+        assert_eq!(
+            state_gpu_lost.last_negotiation_error.as_deref(),
+            Some("device lost")
+        );
+        assert!(!loss_gpu.is_lost());
+        assert_eq!(loss_gpu.restored_count(), 1);
+        assert!(loss_gpu.take_restored());
+
+        // Lost WebGL2 where Canvas2d fails keeps WebGl2 recoverable.
+        loss_gpu.on_context_lost(Some(String::from("gl lost")));
+        assert_eq!(
+            state_gpu_lost.plan(loss_gpu.is_lost()),
+            WebNegotiationPlan::Run(&[WebCanvasBackend::Canvas2d])
+        );
+        let gl_keep = fold_web_negotiation_outcomes(
+            state_gpu_lost.slot,
+            true,
+            Some(loss_gpu.last_message()),
+            &[(
+                WebCanvasBackend::Canvas2d,
+                WebTierOutcome::Error(String::from("canvas locked")),
+            )],
+        );
+        state_gpu_lost.apply_result(gl_keep, &mut loss_gpu);
+        assert_eq!(state_gpu_lost.slot, WebNegotiationSlot::WebGl2);
+        assert_eq!(state_gpu_lost.active_backend, WebCanvasBackend::WebGl2);
+        assert!(loss_gpu.is_lost());
+        assert_eq!(
+            state_gpu_lost.last_negotiation_error.as_deref(),
+            Some("canvas locked")
+        );
+    }
+
+    #[test]
+    fn web_canvas_negotiation_closure_pair_releases_both_on_settle_and_drop() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct DropProbe(Rc<Cell<usize>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_add(1));
+            }
+        }
+
+        for _ in 0..100 {
+            let drops = Rc::new(Cell::new(0usize));
+
+            // (a) Dropping an unsettled pair releases both probes.
+            {
+                let pair = super::OnceClosurePair::new();
+                assert!(pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops))));
+                assert_eq!(pair.live_count(), 2);
+                assert_eq!(drops.get(), 0);
+            }
+            assert_eq!(drops.get(), 2);
+
+            // (b) weak.clear() frees both immediately and Drop is a no-op (no double-drop).
+            {
+                let pair = super::OnceClosurePair::new();
+                let weak = pair.downgrade();
+                assert!(pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops))));
+                weak.clear();
+                assert_eq!(pair.live_count(), 0);
+                assert_eq!(drops.get(), 4);
+            }
+            assert_eq!(drops.get(), 4);
+
+            // (c) Calling install twice replaces and drops the first pair cleanly.
+            {
+                let pair = super::OnceClosurePair::new();
+                assert!(pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops))));
+                assert!(pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops))));
+                assert_eq!(pair.live_count(), 2);
+                assert_eq!(drops.get(), 6);
+            }
+            assert_eq!(drops.get(), 8);
+
+            // (d) install returns false while inspect holds a borrow, without leaking or mutating.
+            {
+                let pair = super::OnceClosurePair::new();
+                assert!(pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops))));
+                let busy = pair.inspect(|_, _| {
+                    pair.install(DropProbe(Rc::clone(&drops)), DropProbe(Rc::clone(&drops)))
+                });
+                assert_eq!(busy, Some(false));
+                // Rejected pair dropped immediately; original 2 remain live until owner drops.
+                assert_eq!(drops.get(), 10);
+                assert_eq!(pair.live_count(), 2);
+            }
+            assert_eq!(drops.get(), 12);
+        }
     }
 }
