@@ -34,6 +34,27 @@ const MAX_WIDE_COLOR_UNIFORMS: usize = 256;
 const EXT_TEX_UBO_BYTES: u64 = 64 + (MAX_SHADER_OCCLUDERS as u64) * 16;
 const WIDE_COLOR_UBO_BYTES: u64 = 80;
 
+/// Required offscreen texture usages for promoting to `Rgba16Float` (deliberately excludes
+/// `STORAGE_BINDING` because `vello 0.9.0` renders into `Rgba8Unorm` `overlay_pool`).
+pub(crate) const REQUIRED_OFFSCREEN_HDR_USAGES: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT
+        .union(wgpu::TextureUsages::TEXTURE_BINDING)
+        .union(wgpu::TextureUsages::COPY_SRC)
+        .union(wgpu::TextureUsages::COPY_DST);
+
+/// Probes whether `Rgba16Float` is filterable and supports [`REQUIRED_OFFSCREEN_HDR_USAGES`].
+pub(crate) fn rgba16f_format_usable(adapter: &wgpu::Adapter) -> (bool, bool) {
+    let features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    let filterable = features
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+    let usable = filterable
+        && features
+            .allowed_usages
+            .contains(REQUIRED_OFFSCREEN_HDR_USAGES);
+    (filterable, usable)
+}
+
 /// Configuration passed to [`GpuBackend::new_with_config`] (`SPEC-V5-06-R2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuBackendConfig {
@@ -289,6 +310,41 @@ impl ExternalTextureTable {
         (slot.generation == view_id.generation && entry.generation == view_id.generation)
             .then_some(entry)
     }
+
+    /// Drops all live GPU textures/bind groups after device loss while preserving tombstones
+    /// and `(retired_floor_generation, evicted_index_range)` so pre-loss `NativeViewId`s
+    /// deterministically return `Err(FormaError::StaleNode)`. Returns the dropped entry count.
+    pub(crate) fn clear_for_device_lost(&mut self) -> usize {
+        let mut dropped = 0usize;
+        let mut batch_seq: Option<u64> = None;
+        for slot in self.slots.values_mut() {
+            if slot.entry.take().is_some() {
+                let seq = *batch_seq.get_or_insert_with(|| {
+                    self.next_retired_seq = self.next_retired_seq.saturating_add(1);
+                    self.next_retired_seq
+                });
+                slot.retired_seq = seq;
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        self.live_count = 0;
+        dropped
+    }
+
+    /// Sum of resident bytes for all currently live imported external textures.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.entry.as_ref())
+            .map(|entry| {
+                crate::common::texture_bytes(
+                    entry._texture.width(),
+                    entry._texture.height(),
+                    entry._texture.format(),
+                ) as u64
+            })
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 const EXT_TEX_WGSL: &str = r#"
@@ -386,7 +442,7 @@ pub(crate) struct ExternalTexturePipeline {
 }
 
 impl ExternalTexturePipeline {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let ext_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("forma-ext-tex-bgl"),
             entries: &[
@@ -511,7 +567,7 @@ impl ExternalTexturePipeline {
         );
     }
 
-    fn allocated_bytes(&self) -> u64 {
+    pub(crate) fn allocated_bytes(&self) -> u64 {
         self.uniforms
             .iter()
             .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
@@ -529,30 +585,30 @@ impl ExternalTexturePipeline {
         op: &ExternalTextureOp,
         dirty_rect: Option<forma_kernel::Rect>,
         slot_cursor: &mut usize,
-    ) {
+    ) -> bool {
         if *slot_cursor >= MAX_EXT_DRAW_UNIFORMS {
-            return;
+            return false;
         }
         let Some(entry) = table.get_live(op.view_id) else {
-            return;
+            return false;
         };
         let eff_clip = match dirty_rect {
             Some(d) => match op.clip_rect.intersect(d) {
                 Some(c) => c,
-                None => return,
+                None => return false,
             },
             None => op.clip_rect,
         };
         let (w, h) = (target.width(), target.height());
         if w == 0 || h == 0 {
-            return;
+            return false;
         }
         let x0 = (eff_clip.x.floor().max(0.0) as u32).min(w);
         let y0 = (eff_clip.y.floor().max(0.0) as u32).min(h);
         let x1 = ((eff_clip.x + eff_clip.width).ceil().max(0.0) as u32).min(w);
         let y1 = ((eff_clip.y + eff_clip.height).ceil().max(0.0) as u32).min(h);
         if x1 <= x0 || y1 <= y0 {
-            return;
+            return false;
         }
         let slot = *slot_cursor;
         *slot_cursor += 1;
@@ -615,7 +671,7 @@ impl ExternalTexturePipeline {
         } else {
             self.pipeline_sdr.as_ref()
         }) else {
-            return;
+            return false;
         };
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -639,6 +695,7 @@ impl ExternalTexturePipeline {
         rpass.set_bind_group(1, &params_bg, &[]);
         rpass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
         rpass.draw(0..3, 0..1);
+        true
     }
 }
 
@@ -774,7 +831,7 @@ impl WideColorPipeline {
         self.pipeline = Some(pipe);
     }
 
-    fn allocated_bytes(&self) -> u64 {
+    pub(crate) fn allocated_bytes(&self) -> u64 {
         self.uniforms
             .iter()
             .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
@@ -791,14 +848,14 @@ impl WideColorPipeline {
         ops: &[WideRectOp],
         dirty_rect: Option<forma_kernel::Rect>,
         slot_cursor: &mut usize,
-    ) {
+    ) -> u32 {
         let (w, h) = (target.width(), target.height());
         if ops.is_empty() || w == 0 || h == 0 {
-            return;
+            return 0;
         }
         self.ensure_pipeline(device, target_format);
         let (Some(bgl), Some(pipe)) = (self.bgl.as_ref(), self.pipeline.as_ref()) else {
-            return;
+            return 0;
         };
         let mut prepared: Vec<(wgpu::BindGroup, (u32, u32, u32, u32))> =
             Vec::with_capacity(ops.len());
@@ -877,7 +934,7 @@ impl WideColorPipeline {
             prepared.push((bg, (x0, y0, x1 - x0, y1 - y0)));
         }
         if prepared.is_empty() {
-            return;
+            return 0;
         }
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -902,6 +959,7 @@ impl WideColorPipeline {
             rpass.set_scissor_rect(*sx, *sy, *sw, *sh);
             rpass.draw(0..3, 0..1);
         }
+        prepared.len() as u32
     }
 }
 
@@ -921,6 +979,10 @@ pub struct GpuFrameCounters {
     pub vello_internal_submits_per_frame: u32,
     /// Dual-Kawase blur ops encoded after dirty-rect / validity / capacity culling.
     pub encoded_blurs_per_frame: u32,
+    /// External GPU texture composite draws actually encoded in the last frame.
+    pub encoded_ext_textures: u32,
+    /// `SceneItem::WideRect` draws actually encoded through `WideColorPipeline` in the last frame.
+    pub encoded_wide_rects: u32,
 }
 
 /// 根据 `gles` 可用性与目标平台(`wasm32`)选择启用的 `wgpu::Backends`（`SPEC-V4-03-R3`）。
@@ -2489,7 +2551,7 @@ pub(crate) fn render_items_with_blur_batched(
     let mut comp_slot = 0usize;
     let ext_arg = ext_pipeline.zip(ext_table);
     let wide_arg = wide_pipeline.map(|p| (p, plan.wide_ops.as_slice()));
-    counters.encoded_blurs_per_frame = blur.encode_all(
+    let encoded = blur.encode_all(
         device,
         queue,
         &mut encoder,
@@ -2501,8 +2563,133 @@ pub(crate) fn render_items_with_blur_batched(
         ext_arg,
         wide_arg,
     );
+    counters.encoded_blurs_per_frame = encoded.blurs;
+    counters.encoded_ext_textures = encoded.ext_textures;
+    counters.encoded_wide_rects = encoded.wide_rects;
     submit_counted_encoder(queue, encoder, &mut counters);
     Ok((plan.draw_calls, counters))
+}
+
+/// Validates and registers a zero-copy external GPU texture inside a `wgpu` validation scope
+/// while keeping `ext_table` unlocked across `pollster::block_on(scope.pop())`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_external_texture_checked(
+    device: &wgpu::Device,
+    ext_table: &std::sync::Mutex<ExternalTextureTable>,
+    ext_pipeline: &ExternalTexturePipeline,
+    rgba16f_filterable: bool,
+    texture_counters: &forma_kernel::ExternalTextureCounters,
+    view_id: forma_kernel::NativeViewId,
+    texture: &wgpu::Texture,
+) -> Result<(), FormaError> {
+    if view_id.generation == 0 {
+        return Err(FormaError::StaleNode);
+    }
+    if texture.width() == 0 || texture.height() == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture dimensions must be non-zero"),
+        });
+    }
+    if texture.dimension() != wgpu::TextureDimension::D2 {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture must be 2D"),
+        });
+    }
+    if !texture
+        .usage()
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture must include TEXTURE_BINDING usage"),
+        });
+    }
+    let format = texture.format();
+    let Some(src_kind) = external_source_kind(format) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported external texture format: {format:?}"),
+        });
+    };
+    if format == wgpu::TextureFormat::Rgba16Float && !rgba16f_filterable {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("Rgba16Float external texture is not filterable on adapter"),
+        });
+    }
+    {
+        let guard = ext_table.lock().map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("external texture registry mutex poisoned"),
+        })?;
+        guard.precheck_register(view_id)?;
+    }
+    // Create view + bind group outside the mutex so `pollster::block_on(scope.pop())` never holds a lock.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("forma-ext-tex-view"),
+        format: Some(format),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        aspect: wgpu::TextureAspect::All,
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        usage: None,
+    });
+    let bind_group = ext_pipeline.create_entry_bind_group(device, &view);
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("external texture validation failed: {err}"),
+        });
+    }
+    {
+        let mut guard = ext_table.lock().map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("external texture registry mutex poisoned"),
+        })?;
+        guard.commit_register(
+            view_id,
+            ExternalTextureEntry {
+                generation: view_id.generation,
+                _texture: texture.clone(),
+                _view: view,
+                bind_group,
+                src_kind,
+            },
+        )?;
+    }
+    texture_counters.record_gpu_import();
+    Ok(())
+}
+
+/// Scans all `NativeViewSlot` items against `ext_table` and returns whether any live external
+/// texture intersects `initial_bbox`. Always finishes the scan so later tombstoned slots still
+/// fail closed with [`FormaError::StaleNode`].
+pub(crate) fn damage_touches_live_ext_texture(
+    items: &[forma_kernel::SceneItem],
+    ext_table: &ExternalTextureTable,
+    initial_bbox: forma_kernel::Rect,
+) -> Result<bool, FormaError> {
+    let mut layer_stack = Vec::new();
+    let mut hit = false;
+    for item in items {
+        match item {
+            forma_kernel::SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            } => push_layer_to_stack(&mut layer_stack, *clip, *opacity, *transform),
+            forma_kernel::SceneItem::PopLayer => {
+                let _ = layer_stack.pop();
+            }
+            forma_kernel::SceneItem::NativeViewSlot(slot) => {
+                if ext_table.lookup_status(slot.view_id)?
+                    && let Some(ext_op) = classify_external_texture_op(&layer_stack, slot)?
+                    && ext_op.clip_rect.intersect(initial_bbox).is_some()
+                {
+                    hit = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(hit)
 }
 
 impl GpuBackend {
@@ -2539,23 +2726,13 @@ impl GpuBackend {
                 reason: format!("adapter request failed: {e}"),
             }
         })?;
-        let f16_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
-        let rgba16f_filterable = f16_features
-            .flags
-            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
-        let required_hdr_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST;
+        let (rgba16f_filterable, rgba16f_usable) = rgba16f_format_usable(&adapter);
         let wants_hdr = matches!(
             config.color_space,
             crate::gpu_window::ColorSpacePreference::HdrExtendedLinear
                 | crate::gpu_window::ColorSpacePreference::DisplayP3
         );
-        let offscreen_format = if wants_hdr
-            && rgba16f_filterable
-            && f16_features.allowed_usages.contains(required_hdr_usages)
-        {
+        let offscreen_format = if wants_hdr && rgba16f_usable {
             wgpu::TextureFormat::Rgba16Float
         } else {
             wgpu::TextureFormat::Rgba8Unorm
@@ -2717,7 +2894,8 @@ impl GpuBackend {
     /// or `memcpy`.
     ///
     /// # Errors
-    /// - [`FormaError::StaleNode`] if `view_id.generation == 0`, `< slot.generation`, or tombstoned.
+    /// - [`FormaError::StaleNode`] if `view_id.generation == 0`, `< slot.generation`, tombstoned,
+    ///   or absent inside `[min_evicted_idx, max_evicted_idx]` at `generation <= retired_floor_generation`.
     /// - [`FormaError::InvalidOperation`] if dimensions are zero, dimension != D2, `TEXTURE_BINDING`
     ///   is missing, format is unsupported/non-filterable, table cap is exceeded, or `wgpu` reports
     ///   a validation error (e.g., cross-device or already-destroyed texture).
@@ -2726,88 +2904,15 @@ impl GpuBackend {
         view_id: forma_kernel::NativeViewId,
         texture: &wgpu::Texture,
     ) -> Result<(), FormaError> {
-        if view_id.generation == 0 {
-            return Err(FormaError::StaleNode);
-        }
-        if texture.width() == 0 || texture.height() == 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture dimensions must be non-zero"),
-            });
-        }
-        if texture.dimension() != wgpu::TextureDimension::D2 {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture must be 2D"),
-            });
-        }
-        if !texture
-            .usage()
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-        {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture must include TEXTURE_BINDING usage"),
-            });
-        }
-        let format = texture.format();
-        let Some(src_kind) = external_source_kind(format) else {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("unsupported external texture format: {format:?}"),
-            });
-        };
-        if format == wgpu::TextureFormat::Rgba16Float && !self.rgba16f_filterable {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("Rgba16Float external texture is not filterable on adapter"),
-            });
-        }
-        {
-            let guard =
-                self.external_textures
-                    .lock()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: String::from("external texture registry mutex poisoned"),
-                    })?;
-            guard.precheck_register(view_id)?;
-        }
-        // Create view + bind group outside the mutex so `pollster::block_on(scope.pop())` never holds a lock.
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("forma-ext-tex-view"),
-            format: Some(format),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            usage: None,
-        });
-        let bind_group = self
-            .external_pipeline
-            .create_entry_bind_group(&self.device, &view);
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("external texture validation failed: {err}"),
-            });
-        }
-        {
-            let mut guard =
-                self.external_textures
-                    .lock()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: String::from("external texture registry mutex poisoned"),
-                    })?;
-            guard.commit_register(
-                view_id,
-                ExternalTextureEntry {
-                    generation: view_id.generation,
-                    _texture: texture.clone(),
-                    _view: view,
-                    bind_group,
-                    src_kind,
-                },
-            )?;
-        }
-        self.texture_counters.record_gpu_import();
-        Ok(())
+        register_external_texture_checked(
+            &self.device,
+            &self.external_textures,
+            &self.external_pipeline,
+            self.rgba16f_filterable,
+            &self.texture_counters,
+            view_id,
+            texture,
+        )
     }
 
     /// Detach and drop the retained texture for `view_id`, leaving a generation tombstone (`SPEC-V5-06-R2`).
@@ -3061,35 +3166,13 @@ impl GpuBackend {
             height: bh as f32,
         };
         let is_hdr = self.offscreen_format == wgpu::TextureFormat::Rgba16Float;
-        let mut touches_special = is_hdr;
-        {
+        let touches_special = {
             let ext_table = self
                 .external_textures
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut layer_stack = Vec::new();
-            for item in &frame.items {
-                match item {
-                    forma_kernel::SceneItem::PushLayer {
-                        clip,
-                        opacity,
-                        transform,
-                    } => push_layer_to_stack(&mut layer_stack, *clip, *opacity, *transform),
-                    forma_kernel::SceneItem::PopLayer => {
-                        let _ = layer_stack.pop();
-                    }
-                    forma_kernel::SceneItem::NativeViewSlot(slot) => {
-                        if ext_table.lookup_status(slot.view_id)?
-                            && let Some(ext_op) = classify_external_texture_op(&layer_stack, slot)?
-                            && ext_op.clip_rect.intersect(initial_bbox).is_some()
-                        {
-                            touches_special = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+            is_hdr || damage_touches_live_ext_texture(&frame.items, ext_table, initial_bbox)?
+        };
         let blurs = collect_blur_ops(&frame.items);
         let (expanded_bbox, any_hit) = expand_dirty_for_blurs(initial_bbox, &blurs);
         let offscreen =
@@ -4243,7 +4326,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(encoded, 1);
+        assert_eq!(encoded.blurs, 1);
         gpu.queue.submit([encoder.finish()]);
         let out = crate::common::readback_texture(
             &gpu.device,

@@ -298,8 +298,17 @@ pub(crate) struct DualKawasePipelines {
     blit_ubo: wgpu::Buffer,
 }
 
+/// Counts of composite ops actually encoded into the caller's `CommandEncoder`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EncodeAllCounts {
+    pub(crate) blurs: u32,
+    pub(crate) ext_textures: u32,
+    pub(crate) wide_rects: u32,
+}
+
 impl DualKawasePipelines {
     /// 构建针对 `Rgba8Unorm` 目标的 Dual-Kawase 管线。
+    #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self::new_for_format(device, wgpu::TextureFormat::Rgba8Unorm)
     }
@@ -1125,8 +1134,8 @@ impl DualKawasePipelines {
             &crate::gpu::ExternalTextureTable,
         )>,
         mut wide: Option<(&mut crate::gpu::WideColorPipeline, &[WideRectOp])>,
-    ) -> u32 {
-        let mut encoded_blurs = 0u32;
+    ) -> EncodeAllCounts {
+        let mut counts = EncodeAllCounts::default();
         let mut ext_slot_cursor = 0usize;
         let mut wide_slot_cursor = 0usize;
         for op in ops {
@@ -1152,12 +1161,12 @@ impl DualKawasePipelines {
                         blur_slot_cursor,
                         comp_slot_cursor,
                     ) {
-                        encoded_blurs = encoded_blurs.saturating_add(1);
+                        counts.blurs = counts.blurs.saturating_add(1);
                     }
                 }
                 FrameCompositeOp::ExternalTexture(ext_op) => {
-                    if let Some((pipe, table)) = ext.as_mut() {
-                        pipe.encode_op(
+                    if let Some((pipe, table)) = ext.as_mut()
+                        && pipe.encode_op(
                             device,
                             queue,
                             encoder,
@@ -1167,14 +1176,16 @@ impl DualKawasePipelines {
                             ext_op,
                             dirty_rect,
                             &mut ext_slot_cursor,
-                        );
+                        )
+                    {
+                        counts.ext_textures = counts.ext_textures.saturating_add(1);
                     }
                 }
                 FrameCompositeOp::WideRectBatch { start, len } => {
                     if let Some((pipe, batch_ops)) = wide.as_mut()
                         && let Some(slice) = batch_ops.get(*start..start.saturating_add(*len))
                     {
-                        pipe.encode_batch(
+                        counts.wide_rects = counts.wide_rects.saturating_add(pipe.encode_batch(
                             device,
                             queue,
                             encoder,
@@ -1183,11 +1194,11 @@ impl DualKawasePipelines {
                             slice,
                             dirty_rect,
                             &mut wide_slot_cursor,
-                        );
+                        ));
                     }
                 }
             }
         }
-        encoded_blurs
+        counts
     }
 }
