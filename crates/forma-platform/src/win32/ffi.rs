@@ -152,19 +152,25 @@ use crate::win32::decode::{
     TOGGLE_STATE_OFF, TOGGLE_STATE_ON, TsfCompositionTracker, TsfImeTransition,
     UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID, UIA_TOGGLE_PATTERN_ID,
     UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind, Utf16CharDecoder,
+    WIN32_E_FAIL, WIN32_E_INVALIDARG, WIN32_RPC_E_CHANGED_MODE, WIN32_S_FALSE, WIN32_S_OK,
     Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32UiaRelationKind,
     build_win32_toast_xml, classify_imm_buffer_bytes, classify_setting_change,
     classify_uia_pattern_id, decode_apps_use_light_theme, decode_bounded_utf16_z,
     decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
     dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
     map_open_file_dialog_result, map_save_dialog_show_hresult, push_bounded_fifo,
-    resolve_ime_cursor_rect, resolve_tray_callback, setting_change_events, signed_hiword,
-    signed_loword, take_ime_end_should_cancel, uia_control_type_id,
-    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states, uia_relation_targets,
-    uia_toggle_state_from_ax_states,
+    replace_retained_sink_slot, resolve_ime_cursor_rect, resolve_tray_callback,
+    setting_change_events, should_ro_uninitialize, signed_hiword, signed_loword,
+    take_ime_end_should_cancel, uia_control_type_id, uia_is_read_only_from_ax_states,
+    uia_is_selected_from_ax_states, uia_relation_targets, uia_toggle_state_from_ax_states,
 };
 
 const _: () = {
+    assert!(WIN32_S_OK == S_OK);
+    assert!(WIN32_S_FALSE == S_FALSE);
+    assert!(WIN32_RPC_E_CHANGED_MODE == RPC_E_CHANGED_MODE);
+    assert!(WIN32_E_INVALIDARG == E_INVALIDARG);
+    assert!(WIN32_E_FAIL == E_FAIL);
     assert!(dwm_backdrop_value(NativeBackdrop::None) == DWMSBT_NONE);
     assert!(dwm_backdrop_value(NativeBackdrop::Mica) == DWMSBT_MAINWINDOW);
     assert!(dwm_backdrop_value(NativeBackdrop::Acrylic) == DWMSBT_TRANSIENTWINDOW);
@@ -2430,6 +2436,7 @@ const IID_IXML_DOCUMENT_IO: GUID = GUID::from_u128(0x6cd0_e74e_ee65_4489_9ebf_ca
 
 type HString = *mut core::ffi::c_void;
 type RoInitializeFn = unsafe extern "system" fn(i32) -> HRESULT;
+type RoUninitializeFn = unsafe extern "system" fn();
 type RoGetActivationFactoryFn =
     unsafe extern "system" fn(HString, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
 type RoActivateInstanceFn =
@@ -2439,6 +2446,7 @@ type WindowsDeleteStringFn = unsafe extern "system" fn(HString) -> HRESULT;
 
 struct CombaseFns {
     ro_initialize: RoInitializeFn,
+    ro_uninitialize: RoUninitializeFn,
     ro_get_activation_factory: RoGetActivationFactoryFn,
     ro_activate_instance: RoActivateInstanceFn,
     windows_create_string: WindowsCreateStringFn,
@@ -2460,6 +2468,11 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
             // SAFETY: `module` is live and all symbol names are static NUL-terminated ASCII strings.
             unsafe {
                 let Some(ro_init) = GetProcAddress(module, c"RoInitialize".as_ptr().cast()) else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(ro_uninit) = GetProcAddress(module, c"RoUninitialize".as_ptr().cast())
+                else {
                     let _ = FreeLibrary(module);
                     return None;
                 };
@@ -2490,6 +2503,7 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
                 // Keep `combase.dll` loaded for process lifetime so function pointers stay valid.
                 Some(CombaseFns {
                     ro_initialize: core::mem::transmute::<_, RoInitializeFn>(ro_init),
+                    ro_uninitialize: core::mem::transmute::<_, RoUninitializeFn>(ro_uninit),
                     ro_get_activation_factory: core::mem::transmute::<_, RoGetActivationFactoryFn>(
                         ro_factory,
                     ),
@@ -2506,6 +2520,30 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
             }
         })
         .as_ref()
+}
+
+struct RoInitGuard {
+    active: bool,
+    uninit_fn: RoUninitializeFn,
+}
+
+impl RoInitGuard {
+    fn new(active: bool, uninit_fn: RoUninitializeFn) -> Self {
+        Self { active, uninit_fn }
+    }
+}
+
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: `self.active` is true iff `RoInitialize(0)` returned `S_OK` or
+            // `S_FALSE` on this thread; `self.uninit_fn` resides in permanently loaded
+            // `combase.dll`, and LIFO drop order releases all COM/HSTRING locals declared
+            // after `_ro_guard` before `RoUninitialize` runs.
+            unsafe { (self.uninit_fn)() };
+            self.active = false;
+        }
+    }
 }
 
 struct HStringGuard {
@@ -2669,6 +2707,8 @@ pub(crate) fn send_toast_notification(
             reason: format!("RoInitialize failed (hr=0x{:08x})", init_hr as u32),
         });
     }
+    // Declared before all HStringGuard/ComPtr locals so LIFO drop releases them before RoUninitialize.
+    let _ro_guard = RoInitGuard::new(should_ro_uninitialize(init_hr), fns.ro_uninitialize);
 
     let xml_cls = HStringGuard::new(fns, "Windows.Data.Xml.Dom.XmlDocument")?;
     let mut xml_doc_raw: *mut core::ffi::c_void = null_mut();
@@ -3391,6 +3431,8 @@ unsafe extern "system" fn comp_sink_on_end(
     })
 }
 
+type IUnknownAddRefFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+
 unsafe extern "system" fn ts_advise_sink(
     this: *mut core::ffi::c_void,
     _riid: *const GUID,
@@ -3401,18 +3443,41 @@ unsafe extern "system" fn ts_advise_sink(
         return E_INVALIDARG;
     }
     com_catch_hresult(|| {
-        // SAFETY: `this` is a live `FormaTextStore*`.
+        // SAFETY: `this` is checked non-null and points to a live `FormaTextStore*`.
         let store = unsafe { &*this.cast::<FormaTextStore>() };
-        release_retained_sink(store);
-        // SAFETY: retain caller-provided `ITextStoreACPSink` via COM `AddRef`.
-        unsafe {
-            let vtbl = *(punk.cast::<*const IUnknownVtbl>());
-            let _ = ((*vtbl).add_ref)(punk);
+        let vtbl_slot = punk.cast::<*const IUnknownVtbl>();
+        if !vtbl_slot.is_aligned() {
+            return E_INVALIDARG;
         }
-        if let Ok(mut slot) = store.sink.try_borrow_mut() {
-            *slot = Some(punk);
+        // SAFETY: `punk` is non-null and `vtbl_slot` is pointer-aligned; reads the vtable
+        // pointer before borrowing `store.sink` or releasing any retained sink.
+        let vtbl = unsafe { *vtbl_slot };
+        let add_ref_opt: Option<IUnknownAddRefFn> = if vtbl.is_null() || !vtbl.is_aligned() {
+            None
+        } else {
+            // SAFETY: `vtbl` is non-null and aligned to `IUnknownVtbl`; reading slot 1 as
+            // `Option<IUnknownAddRefFn>` avoids UB if a corrupt C vtable contains null.
+            unsafe {
+                (&raw const (*vtbl).add_ref)
+                    .cast::<Option<IUnknownAddRefFn>>()
+                    .read()
+            }
+        };
+        let add_ref_cb = add_ref_opt.map(|add_ref_fn| {
+            move |raw: *mut core::ffi::c_void| {
+                // SAFETY: `add_ref_fn` was read non-null from `punk`'s `IUnknownVtbl`; `raw` is
+                // the exact validated `punk` pointer passed to `replace_retained_sink_slot`.
+                let _ = unsafe { add_ref_fn(raw) };
+            }
+        });
+        match replace_retained_sink_slot(&store.sink, punk, add_ref_cb, |prev| {
+            // SAFETY: `prev` is an owned `ITextStoreACPSink` reference previously retained by
+            // `ts_advise_sink`; `store.sink`'s `RefCell` borrow has already been dropped.
+            unsafe { release_com_raw(prev) };
+        }) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
         }
-        S_OK
     })
 }
 

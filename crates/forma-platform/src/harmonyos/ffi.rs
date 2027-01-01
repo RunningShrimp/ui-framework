@@ -2084,20 +2084,21 @@ pub(crate) fn ohos_read_pasteboard_payload() -> Result<forma_kernel::ClipboardPa
         return Ok(forma_kernel::ClipboardPayload::default());
     }
     let mut status: c_int = 0;
-    // SAFETY: `pb.0` and `&mut status` are valid; returned `OH_UdmfData*` is owned by caller.
+    // SAFETY: `pb.0` and `&mut status` are valid; any non-null returned `OH_UdmfData*` is owned by
+    // the caller and immediately wrapped in `UdmfGuard` before inspecting `status`.
     let raw_data = unsafe { (pb_api.get_data)(pb.0, &mut status) };
-    if status != 0 {
-        return Err(crate::harmonyos::pc_ffi::map_pasteboard_err_code(
-            status,
-            "OH_Pasteboard_GetData",
-        ));
-    }
-    if raw_data.is_null() {
-        return Ok(forma_kernel::ClipboardPayload::default());
-    }
-    let data = UdmfGuard {
+    // Use lazy `.then` so a null pointer never constructs a dummy `UdmfGuard`.
+    let data_guard = (!raw_data.is_null()).then(|| UdmfGuard {
         ptr: raw_data,
         destroy: udmf.data_destroy,
+    });
+    let Some(data) = crate::harmonyos::pc_ffi::destroy_udmf_on_err_if_nonnull(
+        status,
+        data_guard,
+        "OH_Pasteboard_GetData",
+    )?
+    else {
+        return Ok(forma_kernel::ClipboardPayload::default());
     };
     let (plain_text, html, file_uris) =
         decode_udmf_data(udmf, data.ptr, forma_kernel::MAX_CLIPBOARD_FILE_URIS)?;

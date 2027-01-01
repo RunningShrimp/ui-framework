@@ -55,6 +55,27 @@ pub(crate) fn map_pasteboard_err_code(rc: i32, op: &str) -> FormaError {
     }
 }
 
+/// Guard-first outcome handler for `OH_Pasteboard_GetData` (`SPEC-V6-01-R6`).
+///
+/// If `status != 0`, drops `guard` (destroying any non-null `OH_UdmfData*`) before returning
+/// [`map_pasteboard_err_code`]. If `status == 0`, returns `Ok(None)` for null or `Ok(Some(guard))`
+/// for non-null data.
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn destroy_udmf_on_err_if_nonnull<G>(
+    status: i32,
+    guard: Option<G>,
+    op: &str,
+) -> Result<Option<G>, FormaError> {
+    if status != 0 {
+        drop(guard);
+        return Err(map_pasteboard_err_code(status, op));
+    }
+    Ok(guard)
+}
+
 /// Co-resident `(plain_text, html, file_uris)` extracted from UDMF records.
 #[cfg_attr(
     not(any(all(target_os = "linux", target_env = "ohos"), test)),
@@ -461,5 +482,56 @@ mod tests {
             uris2[MAX_CLIPBOARD_FILE_URIS - 1],
             format!("file://media/{}", MAX_CLIPBOARD_FILE_URIS + 1)
         );
+    }
+
+    #[test]
+    fn harmonyos_getdata_destroys_nonnull_on_error() {
+        use std::cell::Cell;
+
+        struct DropSpy<'a>(&'a Cell<usize>);
+        impl Drop for DropSpy<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        // Permission error (201) with non-null guard destroys before returning CapabilityDenied.
+        let dropped = Cell::new(0usize);
+        let res =
+            destroy_udmf_on_err_if_nonnull(201, Some(DropSpy(&dropped)), "OH_Pasteboard_GetData");
+        assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(dropped.get(), 1);
+
+        // Non-permission error with non-null guard destroys before returning InvalidOperation.
+        let dropped = Cell::new(0usize);
+        let res = destroy_udmf_on_err_if_nonnull(
+            12_900_003,
+            Some(DropSpy(&dropped)),
+            "OH_Pasteboard_GetData",
+        );
+        assert!(matches!(res, Err(FormaError::InvalidOperation { .. })));
+        assert_eq!(dropped.get(), 1);
+
+        // Permission error with null guard maps error without invoking drop.
+        let dropped = Cell::new(0usize);
+        let res: Result<Option<DropSpy<'_>>, FormaError> =
+            destroy_udmf_on_err_if_nonnull(201, None, "OH_Pasteboard_GetData");
+        assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(dropped.get(), 0);
+
+        // Success with null guard returns Ok(None).
+        let res: Result<Option<DropSpy<'_>>, FormaError> =
+            destroy_udmf_on_err_if_nonnull(0, None, "OH_Pasteboard_GetData");
+        assert!(matches!(res, Ok(None)));
+
+        // Success with non-null guard transfers ownership without premature drop.
+        let dropped = Cell::new(0usize);
+        let guard =
+            destroy_udmf_on_err_if_nonnull(0, Some(DropSpy(&dropped)), "OH_Pasteboard_GetData")
+                .unwrap();
+        assert!(guard.is_some());
+        assert_eq!(dropped.get(), 0);
+        drop(guard);
+        assert_eq!(dropped.get(), 1);
     }
 }

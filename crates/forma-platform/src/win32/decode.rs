@@ -651,6 +651,58 @@ pub fn win32_shell_capabilities(
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` (`0x8007_04C7`).
 pub const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
 
+/// Win32 `S_OK` (`0x0000_0000`, compile-time asserted against `windows-sys` in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WIN32_S_OK: i32 = 0;
+/// Win32 `S_FALSE` (`0x0000_0001`, compile-time asserted against `windows-sys` in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WIN32_S_FALSE: i32 = 1;
+/// Win32 `RPC_E_CHANGED_MODE` (`0x8001_0106`, compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WIN32_RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+/// Win32 `E_INVALIDARG` (`0x8007_0057`, compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WIN32_E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+/// Win32 `E_FAIL` (`0x8000_4005`, compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WIN32_E_FAIL: i32 = 0x8000_4005u32 as i32;
+
+/// Returns `true` iff `RoInitialize` acquired a WinRT apartment reference that must be
+/// balanced with `RoUninitialize` (`S_OK` or `S_FALSE`; `SPEC-V6-01-R6`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub(crate) const fn should_ro_uninitialize(hr: i32) -> bool {
+    hr == WIN32_S_OK || hr == WIN32_S_FALSE
+}
+
+/// Atomically replaces a retained COM sink slot without losing the old sink on missing
+/// `AddRef`, borrow conflicts, or `AddRef` panics (`SPEC-V6-01-R6`).
+///
+/// Drops the `RefCell` borrow before invoking `release` so re-entrant `IUnknown::Release`
+/// callbacks cannot trigger a `BorrowMutError`. Generic over `T: Copy` to preserve raw
+/// pointer provenance end-to-end without `usize` round-trips.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn replace_retained_sink_slot<T: Copy>(
+    slot: &std::cell::RefCell<Option<T>>,
+    new_sink: T,
+    add_ref: Option<impl FnOnce(T)>,
+    release: impl FnOnce(T),
+) -> Result<(), i32> {
+    let Some(add_ref_fn) = add_ref else {
+        return Err(WIN32_E_INVALIDARG);
+    };
+    let Ok(mut guard) = slot.try_borrow_mut() else {
+        return Err(WIN32_E_FAIL);
+    };
+    add_ref_fn(new_sink);
+    let old = guard.replace(new_sink);
+    drop(guard);
+    if let Some(prev) = old {
+        release(prev);
+    }
+    Ok(())
+}
+
 /// Distinguish user cancel (`Ok(false)`) from COM failure (`Err`) and selection (`Ok(true)`).
 ///
 /// # Errors
@@ -2338,5 +2390,96 @@ mod tests {
             uia_relation_targets(&rels, &live, Win32UiaRelationKind::ControllerFor),
             vec![40]
         );
+    }
+
+    #[test]
+    fn win32_ro_init_guard_balances_only_s_ok_and_s_false() {
+        assert!(should_ro_uninitialize(WIN32_S_OK));
+        assert!(should_ro_uninitialize(WIN32_S_FALSE));
+        assert!(!should_ro_uninitialize(WIN32_RPC_E_CHANGED_MODE));
+        assert!(!should_ro_uninitialize(WIN32_E_FAIL));
+        assert!(!should_ro_uninitialize(WIN32_E_INVALIDARG));
+        assert!(!should_ro_uninitialize(2));
+    }
+
+    #[test]
+    fn win32_advise_sink_validates_vtable_and_borrow_before_release() {
+        use std::cell::{Cell, RefCell};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // Missing AddRef (null vtable or null AddRef slot) keeps old sink untouched.
+        let slot = RefCell::new(Some(10u32));
+        let releases = Cell::new(0usize);
+        let res = replace_retained_sink_slot(&slot, 20u32, None::<fn(u32)>, |_| {
+            releases.set(releases.get() + 1);
+        });
+        assert_eq!(res, Err(WIN32_E_INVALIDARG));
+        assert_eq!(*slot.borrow(), Some(10));
+        assert_eq!(releases.get(), 0);
+
+        // Active borrow conflict fails before AddRef or Release.
+        let active_borrow = slot.borrow();
+        let add_refs = Cell::new(0usize);
+        let res = replace_retained_sink_slot(
+            &slot,
+            20u32,
+            Some(|_| add_refs.set(add_refs.get() + 1)),
+            |_| releases.set(releases.get() + 1),
+        );
+        assert_eq!(res, Err(WIN32_E_FAIL));
+        assert_eq!(add_refs.get(), 0);
+        assert_eq!(releases.get(), 0);
+        drop(active_borrow);
+        assert_eq!(*slot.borrow(), Some(10));
+
+        // AddRef panic preserves old sink and never calls Release.
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = replace_retained_sink_slot(
+                &slot,
+                20u32,
+                Some(|_| panic!("simulated AddRef unwind")),
+                |_| releases.set(releases.get() + 1),
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*slot.borrow(), Some(10));
+        assert_eq!(releases.get(), 0);
+
+        // Successful replacement calls AddRef before dropping borrow and calling Release.
+        let events = RefCell::new(Vec::new());
+        let res = replace_retained_sink_slot(
+            &slot,
+            20u32,
+            Some(|raw| events.borrow_mut().push(format!("add_ref:{raw}"))),
+            |prev| {
+                let unlocked = slot.try_borrow_mut().is_ok();
+                assert!(unlocked, "RefCell borrow must be dropped before Release");
+                events.borrow_mut().push(format!("release_unlocked:{prev}"));
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            *events.borrow(),
+            vec!["add_ref:20".to_owned(), "release_unlocked:10".to_owned()]
+        );
+        assert_eq!(*slot.borrow(), Some(20));
+
+        // Self-replacement calls AddRef(20) before Release(20) and retains Some(20).
+        events.borrow_mut().clear();
+        let res = replace_retained_sink_slot(
+            &slot,
+            20u32,
+            Some(|raw| events.borrow_mut().push(format!("add_ref:{raw}"))),
+            |prev| {
+                assert!(slot.try_borrow_mut().is_ok());
+                events.borrow_mut().push(format!("release_unlocked:{prev}"));
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            *events.borrow(),
+            vec!["add_ref:20".to_owned(), "release_unlocked:20".to_owned()]
+        );
+        assert_eq!(*slot.borrow(), Some(20));
     }
 }

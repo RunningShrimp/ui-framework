@@ -16,6 +16,49 @@ use forma_runtime::capability_denied;
 use crate::common::blit::convert_rgba_to_bgra_opaque;
 
 pub(crate) const EXT: &str = "shell.linux.x11";
+
+/// RAII guard for a `dlopen` handle during `OnceLock` symbol resolution (`SPEC-V6-01-R6`).
+///
+/// Invokes `close` on drop if initialization returns early. Call [`Self::into_raw`] once all
+/// symbols resolve to keep the shared library mapped for the process lifetime.
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+        test
+    )),
+    allow(dead_code)
+)]
+#[must_use = "guard closes handle immediately if dropped"]
+pub(super) struct DlCloseGuard<H, F: FnOnce(H)> {
+    inner: Option<(H, F)>,
+}
+
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+        test
+    )),
+    allow(dead_code)
+)]
+impl<H, F: FnOnce(H)> DlCloseGuard<H, F> {
+    pub(super) fn new(handle: H, close: F) -> Self {
+        Self {
+            inner: Some((handle, close)),
+        }
+    }
+
+    pub(super) fn into_raw(mut self) -> Option<H> {
+        self.inner.take().map(|(h, _)| h)
+    }
+}
+
+impl<H, F: FnOnce(H)> Drop for DlCloseGuard<H, F> {
+    fn drop(&mut self) {
+        if let Some((handle, close)) = self.inner.take() {
+            close(handle);
+        }
+    }
+}
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_PENDING_EVENTS: usize = 1024;
