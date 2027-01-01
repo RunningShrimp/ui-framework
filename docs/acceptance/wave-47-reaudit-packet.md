@@ -76,7 +76,7 @@
 | Track | Tally | Notes |
 | --- | --- | --- |
 | **Local/Dual-OS Code Status** | **`P0: 0 / P1: 0`** | `W47 Final Branch Reviewer`: `APPROVED_WITH_NOTES` (`0` Critical; all `33` deferred minors triaged `SAFE TO DEFER`; both Step-6 notes resolved by this stamp + Podman Lavapipe GPU `83/0` run) |
-| **Remote CI / Hardware / Owner Closure Status** | Explicit `PENDING-*` ledger (`R-CI-01`, `R-GLD-01`, `R-HW-01..04`, `R-W46-01`, `R-OWN-01`) | Never conflated with local green; zero fake-green entries |
+| **Remote CI / Hardware / Owner Closure Status** | Explicit `PENDING-*` ledger (`R-CI-01`, `R-GLD-01`, `R-HW-01..04`, `R-OWN-01`); separate `DEFERRED (Wave 46)` safety nits (`R-W46-01`, non-remote CI/hardware/owner item, scheduled for Wave 48) | Never conflated with local green or remote/hardware/owner blockers; zero fake-green entries |
 
 ---
 
@@ -93,7 +93,7 @@
 | `R-W46-01` | Deferred Safety Nits | Wave 46 deferred 3-line safety nits: `win32/ffi.rs:2659`, `win32/ffi.rs:3387`, `harmonyos/ffi.rs:2084` | `DEFERRED (Wave 46)` | Carried transparently; not modified in Wave 47 (`SAFETY_AUDIT total=793 missing=0`) |
 | `R-OWN-01` | `CapabilityDenied` Ledger | `grep -rn 'CapabilityDenied' crates/forma-platform/src/ \| wc -l` = `421` (`crates/` = `614`) vs Wave 46 `389364c` split ledger (`CAP_DENIED_UPPER=436` / `CAP_DENIED_LOWER=376`, `28` unconditional stubs eliminated) | `PENDING-OWNER-RULING` | Escalated rather than deleting genuine fail-closed guards to chase grep counts |
 | `R-WASM-01` | `full_demo` Headroom | `full_demo` gzip-9 = `1,258,035 / 1,258,291 B` (`+256 B` headroom; `concat_gz9 = 1,258,346 B`); `web_slim` = `412,820 / 1,192,755 B` (`+779,935 B` headroom; `concat_gz9 = 413,156 B`) | `PASS (dual budgets, tight follow-up)` | `subpixel.rs` and `FrameEngine::apply_text_key` visual BiDi stop-builder are gated `#[cfg(not(target_arch = "wasm32"))]` (`wasm32` keeps UAX #29 grapheme stepping + native DOM `<input>` BiDi); `intl.rs` and `apply_bytes_rollback_safe` dead-code-eliminate cleanly on `wasm32`. `+256 B` tight headroom on `full_demo` flagged for long-term ADR font/feature split if `>= 64 KiB` headroom is desired |
-| `R-PERF-01` | `collection-view` Peak RSS | Podman Linux release `bench --check` (`collection-view`): `peak_rss_bytes = 82,489,344` (`78.7 MiB` `VmHWM` vs `134,217,728 B` budget; steady `rss_bytes = 15,454,208`) | `PASS (within budget, follow-up)` | Tracked for follow-up (`78.7 MiB` `VmHWM` transient high-water mark vs `15.1 MiB` steady RSS); `variable-height 100k` `peak_rss_bytes = 6,963,200` (`<= 20,971,520`) |
+| `R-PERF-01` | `collection-view` Peak RSS | Podman Linux release `bench --check` (`collection-view`): `peak_rss_bytes = 82,489,344` (`78.7 MiB` `VmHWM` vs `134,217,728 B` budget; steady `rss_bytes = 15,454,208`) | `PASS (within budget, follow-up)` | Tracked for follow-up (`78.7 MiB` `VmHWM` transient high-water mark vs `14.74 MiB` steady RSS, `15,454,208 B`); `variable-height 100k` `peak_rss_bytes = 6,963,200` (`<= 20,971,520`) |
 | `R-FONT-01` | In-Tree Assets | `crates/forma-text/assets/` contains `NotoSans-Regular.ttf` and `NotoSansSC-Regular.otf` only (no bundled Arabic/Emoji `.ttf`/`.otf`) | `HONEST LIMITATION` | Packable `FontPackKind` loader API verified with embedded Latin+CJK + invalid/TTC/oversize rejection; Arabic/Emoji glyph pixels rely on system or caller-supplied packs |
 
 ### Wave 47 Final Verification Summary (Pre-Stamp HEAD `8e74ba9`)
@@ -107,7 +107,7 @@
 - `cargo test -p forma-runtime --lib`: `ir::tests` `31/0` (plus `apply_text_key_arrow_left_right` & `apply_bytes_rollback_safe` passing)
 - `cargo test -p forma-platform --features linux-wayland,linux-x11 --lib`: `328 passed; 0 failed; 2 ignored` (incl. `wayland_outbound_drag_*` & `x11_xdnd_source_*`)
 - `cargo test -p forma-platform --test macos_main_thread`: `16/16 passed`
-- `cargo test -p forma-cli --test live_ax_attach_e2e`: `2/2 passed` (macOS) / `1/1 passed` (Podman Linux, `dbus-run-session` absent locally; CI requires `FORMA_REQUIRE_LIVE_ATSPI=1`)
+- `cargo test -p forma-cli --test live_ax_attach_e2e`: `2/2 passed` (macOS) / `1/1 passed` (Podman Linux: TCP/Unix/pipe bridge only, live AT-SPI probe skipped — `dbus-run-session` absent locally; CI requires `FORMA_REQUIRE_LIVE_ATSPI=1`)
 - `cargo test -p forma-ax`: `252 passed; 0 failed` (incl. `dispatch_fuic_reload_rpc`)
 - `cargo test -p forma-cli --test dev_reload_e2e -- --test-threads=1`: `3 passed; 0 failed; 3 ignored`
 - `swift test --package-path examples/forma-ios-host`: `21 tests passed`
