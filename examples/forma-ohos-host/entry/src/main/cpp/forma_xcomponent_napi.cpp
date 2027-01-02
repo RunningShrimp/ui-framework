@@ -27,6 +27,7 @@ constexpr unsigned int kLogDomain = 0xF026;
 constexpr const char* kLogTag = "FORMA_OHOS";
 constexpr uint64_t kMaxSurfaceDim = 8192;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
+constexpr size_t kMaxFoldCreasesJsonLen = 2048;
 constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
 constexpr size_t kMaxAxSnapshotBytes = 1024 * 1024;
@@ -83,6 +84,9 @@ struct RustOhosApi {
     int32_t (*set_appearance)(uint32_t session_id, const FormaOhosAppearance* appearance) = nullptr;
     int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
     int32_t (*on_fold_posture)(uint32_t session_id, uint8_t is_foldable, uint8_t state, float x, float y, float width, float height) = nullptr;
+    int32_t (*on_fold_creases)(uint32_t session_id, uint8_t is_foldable, uint8_t state, const uint8_t* json_ptr, size_t json_len) = nullptr;
+    int32_t (*set_scale_factor)(uint32_t session_id, float scale_factor) = nullptr;
+    int32_t (*on_back_press)(uint32_t session_id) = nullptr;
     int32_t (*on_key)(uint32_t session_id, int32_t keycode, uint32_t modifiers, uint8_t pressed) = nullptr;
     int32_t (*on_composition)(uint32_t session_id, uint8_t phase, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
@@ -188,6 +192,15 @@ struct HostState {
     float pending_fold_w = 0.0f;
     float pending_fold_h = 0.0f;
     uint64_t pending_fold_seq = 0;
+    bool has_pending_fold_creases = false;
+    uint8_t pending_creases_is_foldable = 0;
+    uint8_t pending_creases_state = 0;
+    char pending_fold_creases[kMaxFoldCreasesJsonLen + 1] = {};
+    size_t pending_fold_creases_len = 0;
+    uint64_t pending_fold_creases_seq = 0;
+    bool has_pending_scale_factor = false;
+    float pending_scale_factor = 1.0f;
+    uint64_t pending_scale_seq = 0;
 };
 
 pthread_once_t g_rust_init_once = PTHREAD_ONCE_INIT;
@@ -214,6 +227,16 @@ bool LoadSym(void* handle, const char* name, Fn* out) {
     static_assert(sizeof(Fn) == sizeof(void*), "function pointer size mismatch");
     memcpy(out, &sym, sizeof(Fn));
     return true;
+}
+
+template <typename Fn>
+void OptionalSym(void* handle, const char* name, Fn* out) {
+    dlerror();
+    void* sym = dlsym(handle, name);
+    if (sym != nullptr) {
+        static_assert(sizeof(Fn) == sizeof(void*), "function pointer size mismatch");
+        memcpy(out, &sym, sizeof(Fn));
+    }
 }
 
 static void InitRustApiOnce() {
@@ -270,6 +293,9 @@ static void InitRustApiOnce() {
         LoadSym(handle, "forma_ohos_node_content_unmount", &api.node_content_unmount);
     bool ok = false;
     if (syms_ok) {
+        OptionalSym(handle, "forma_ohos_session_on_fold_creases", &api.on_fold_creases);
+        OptionalSym(handle, "forma_ohos_session_set_scale_factor", &api.set_scale_factor);
+        OptionalSym(handle, "forma_ohos_session_on_back_press", &api.on_back_press);
         const int32_t hs = api.abi_handshake(kExpectedRustAbiVersion);
         if (hs == 0) {
             ok = true;
@@ -669,6 +695,16 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     float pending_fold_w = 0.0f;
     float pending_fold_h = 0.0f;
     uint64_t copied_fold_seq = 0;
+    OwnedArray<char> pending_creases;
+    const bool pending_creases_buf_ok = pending_creases.alloc(kMaxFoldCreasesJsonLen + 1);
+    bool has_pending_creases = false;
+    uint8_t pending_creases_is_foldable = 0;
+    uint8_t pending_creases_state = 0;
+    size_t pending_creases_len = 0;
+    uint64_t copied_creases_seq = 0;
+    bool has_pending_scale = false;
+    float pending_scale = 1.0f;
+    uint64_t copied_scale_seq = 0;
     {
         MutexGuard lock(g_mutex);
         old_sid = g_state.session_id;
@@ -701,6 +737,25 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             pending_fold_w = g_state.pending_fold_w;
             pending_fold_h = g_state.pending_fold_h;
             copied_fold_seq = g_state.pending_fold_seq;
+        }
+        if (g_state.has_pending_fold_creases && pending_creases_buf_ok) {
+            has_pending_creases = true;
+            pending_creases_is_foldable = g_state.pending_creases_is_foldable;
+            pending_creases_state = g_state.pending_creases_state;
+            const size_t copy_len = g_state.pending_fold_creases_len <= kMaxFoldCreasesJsonLen
+                ? g_state.pending_fold_creases_len
+                : kMaxFoldCreasesJsonLen;
+            if (copy_len > 0) {
+                memcpy(pending_creases.data(), g_state.pending_fold_creases, copy_len);
+            }
+            pending_creases.data()[copy_len] = '\0';
+            pending_creases_len = copy_len;
+            copied_creases_seq = g_state.pending_fold_creases_seq;
+        }
+        if (g_state.has_pending_scale_factor) {
+            has_pending_scale = true;
+            pending_scale = g_state.pending_scale_factor;
+            copied_scale_seq = g_state.pending_scale_seq;
         }
     }
     if (!pending_buf_ok) {
@@ -802,6 +857,21 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             FORMA_LOGW("replaying pending FoldPosture returned %{public}d", fold_rc);
         }
     }
+    if (has_pending_creases && api->on_fold_creases != nullptr) {
+        const uint8_t* ptr =
+            pending_creases_len > 0 ? reinterpret_cast<const uint8_t*>(pending_creases.data()) : nullptr;
+        const int32_t creases_rc = api->on_fold_creases(
+            sid, pending_creases_is_foldable, pending_creases_state, ptr, pending_creases_len);
+        if (creases_rc != 0) {
+            FORMA_LOGW("replaying pending FoldCreases returned %{public}d", creases_rc);
+        }
+    }
+    if (has_pending_scale && api->set_scale_factor != nullptr) {
+        const int32_t scale_rc = api->set_scale_factor(sid, pending_scale);
+        if (scale_rc != 0) {
+            FORMA_LOGW("replaying pending scale_factor returned %{public}d", scale_rc);
+        }
+    }
 
     {
         MutexGuard lock(g_mutex);
@@ -824,6 +894,14 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         }
         if (has_pending_fold && g_state.pending_fold_seq == copied_fold_seq) {
             g_state.has_pending_fold_posture = false;
+        }
+        if (has_pending_creases && g_state.pending_fold_creases_seq == copied_creases_seq) {
+            g_state.has_pending_fold_creases = false;
+            g_state.pending_fold_creases[0] = '\0';
+            g_state.pending_fold_creases_len = 0;
+        }
+        if (has_pending_scale && g_state.pending_scale_seq == copied_scale_seq) {
+            g_state.has_pending_scale_factor = false;
         }
     }
     *out_rw = rw;
@@ -1374,6 +1452,112 @@ napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsOnFoldCreases(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 3) {
+        return MakeBool(env, false);
+    }
+    bool is_foldable = false;
+    double raw_state = 0.0;
+    if (napi_get_value_bool(env, args[0], &is_foldable) != napi_ok ||
+        napi_get_value_double(env, args[1], &raw_state) != napi_ok) {
+        return MakeBool(env, false);
+    }
+    if (!(raw_state == 0.0 || raw_state == 1.0 || raw_state == 2.0 || raw_state == 3.0)) {
+        return MakeBool(env, false);
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, args[2], nullptr, 0, &len) != napi_ok ||
+        len == 0 || len > kMaxFoldCreasesJsonLen) {
+        return MakeBool(env, false);
+    }
+    OwnedArray<char> buf;
+    if (!buf.alloc(len + 1)) {
+        return MakeBool(env, false);
+    }
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, args[2], buf.data(), buf.size(), &written) != napi_ok ||
+        written == 0 || written > kMaxFoldCreasesJsonLen) {
+        return MakeBool(env, false);
+    }
+    buf.data()[written] = '\0';
+
+    const uint8_t foldable = is_foldable ? 1 : 0;
+    const uint8_t state = static_cast<uint8_t>(raw_state);
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+        if (sid == 0) {
+            g_state.has_pending_fold_creases = true;
+            g_state.pending_creases_is_foldable = foldable;
+            g_state.pending_creases_state = state;
+            memcpy(g_state.pending_fold_creases, buf.data(), written);
+            g_state.pending_fold_creases[written] = '\0';
+            g_state.pending_fold_creases_len = written;
+            g_state.pending_fold_creases_seq += 1;
+            return MakeBool(env, true);
+        }
+    }
+    if (api == nullptr || api->on_fold_creases == nullptr) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->on_fold_creases(
+        sid, foldable, state, reinterpret_cast<const uint8_t*>(buf.data()), written);
+    return MakeBool(env, rc == 0);
+}
+
+napi_value JsOnDisplayScale(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeBool(env, false);
+    }
+    double raw_scale = 0.0;
+    if (napi_get_value_double(env, args[0], &raw_scale) != napi_ok ||
+        !isfinite(raw_scale) || raw_scale <= 0.0 || raw_scale > 32.0) {
+        return MakeBool(env, false);
+    }
+    const float scale = static_cast<float>(raw_scale);
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+        if (sid == 0) {
+            g_state.has_pending_scale_factor = true;
+            g_state.pending_scale_factor = scale;
+            g_state.pending_scale_seq += 1;
+            return MakeBool(env, true);
+        }
+    }
+    if (api == nullptr || api->set_scale_factor == nullptr) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->set_scale_factor(sid, scale);
+    return MakeBool(env, rc == 0);
+}
+
+napi_value JsOnBackPress(napi_env env, napi_callback_info info) {
+    (void)info;
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || api->on_back_press == nullptr || sid == 0) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->on_back_press(sid);
+    return MakeBool(env, rc == 1);
+}
+
 napi_value JsOnKey(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {};
@@ -1909,6 +2093,9 @@ napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"onAvoidArea", nullptr, JsOnAvoidArea, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onFoldPosture", nullptr, JsOnFoldPosture, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onFoldCreases", nullptr, JsOnFoldCreases, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onDisplayScale", nullptr, JsOnDisplayScale, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onBackPress", nullptr, JsOnBackPress, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onKey", nullptr, JsOnKey, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onComposition", nullptr, JsOnComposition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -1,5 +1,8 @@
 export const onAvoidArea: (rectJson: string) => boolean;
 export const onFoldPosture: (isFoldable: boolean, state: number, x: number, y: number, width: number, height: number) => boolean;
+export const onFoldCreases: (isFoldable: boolean, state: number, creasesJson: string) => boolean;
+export const onDisplayScale: (densityPixels: number) => boolean;
+export const onBackPress: () => boolean;
 export const onWindowResize: (width: number, height: number) => boolean;
 export const setAppearance: (isPc: boolean, dark: boolean, contrastMode: number, reducedMotion: boolean) => boolean;
 export const setDarkMode: (dark: boolean) => boolean;

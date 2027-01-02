@@ -102,6 +102,7 @@ enum NodeContentGeomSlot {
 }
 
 const MAX_AVOID_AREA_JSON_LEN: usize = 4096;
+const MAX_FOLD_CREASES_JSON_LEN: usize = 2048;
 const MAX_TEXT_INPUT_LEN: usize = 4096;
 const ALLOWED_ROUTES: &[&str] = &["/", "/home", "/detail"];
 
@@ -405,6 +406,84 @@ pub unsafe extern "C" fn forma_ohos_session_on_fold_posture(
     };
     match crate::on_fold_posture(session_id, posture) {
         Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Update multi-crease foldable posture from a UTF-8 JSON array of crease rectangles.
+///
+/// `is_foldable`: `0` or `1`; `state`: `0=Unknown`, `1=Flat`, `2=HalfOpened`, `3=Closed`.
+/// Allows `(null, 0)` as empty `"[]"`. Returns `0` on success or `< 0` on error.
+///
+/// # Safety
+/// When `json_len > 0`, `json_ptr` must point to at least `json_len` readable bytes.
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_fold_creases(
+    session_id: u32,
+    is_foldable: u8,
+    state: u8,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    let Some(foldable) = decode_bool_flag(is_foldable) else {
+        return ERR_INVALID_ARG;
+    };
+    let fold_state = match state {
+        0 => forma_kernel::FoldState::Unknown,
+        1 => forma_kernel::FoldState::Flat,
+        2 => forma_kernel::FoldState::HalfOpened,
+        3 => forma_kernel::FoldState::Closed,
+        _ => return ERR_INVALID_ARG,
+    };
+    let json_str = if json_len == 0 {
+        "[]"
+    } else {
+        let bytes = match validate_read_slice(json_ptr, json_len, MAX_FOLD_CREASES_JSON_LEN) {
+            Ok(slice) => slice,
+            Err(code) => return code,
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => return ERR_INVALID_UTF8,
+        }
+    };
+    if forma_platform::harmonyos::parse_fold_creases_json(json_str).is_err() {
+        return ERR_INVALID_ARG;
+    }
+    match crate::on_fold_creases(session_id, foldable, fold_state, json_str) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Update dynamic display scale factor (`densityPixels`) on a live session.
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_set_scale_factor(
+    session_id: u32,
+    scale_factor: f32,
+) -> i32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return ERR_INVALID_ARG;
+    }
+    match crate::set_scale_factor(session_id, scale_factor) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Forward predictive back / navigate-back to a live session (`1` if consumed, `0` if unhandled, `< 0` on error).
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_back_press(session_id: u32) -> i32 {
+    match crate::on_back_press(session_id) {
+        Ok(true) => 1,
+        Ok(false) => 0,
         Err(_) => ERR_RUNTIME,
     }
 }
@@ -1898,6 +1977,48 @@ mod tests {
                 ]
             );
             assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
+            assert_eq!(forma_ohos_session_close(sid), 0);
+        }
+    }
+
+    #[test]
+    fn capi_multi_crease_scale_factor_and_back_press_contract() {
+        // SAFETY: Test owns its thread-local host session and passes valid local buffers/scalars.
+        unsafe {
+            let sid_raw = forma_ohos_session_create(390, 844, 0xCAFE);
+            assert!(sid_raw > 0);
+            let sid = u32::try_from(sid_raw).unwrap();
+            assert_eq!(forma_ohos_session_mount_demo(sid, 0), 0);
+
+            let creases = br#"[{"left":360,"top":0,"width":24,"height":2200},{"left":744,"top":0,"width":24,"height":2200}]"#;
+            assert_eq!(
+                forma_ohos_session_on_fold_creases(sid, 1, 2, creases.as_ptr(), creases.len()),
+                0
+            );
+            let preserved = crate::fold_creases(sid).unwrap();
+            assert_eq!(preserved.crease_rects.len(), 2);
+            assert_eq!(
+                forma_ohos_session_on_fold_creases(sid, 1, 2, ptr::null(), 10),
+                ERR_NULL_PTR
+            );
+            let bad_utf8 = [0xFFu8, 0xFEu8];
+            assert_eq!(
+                forma_ohos_session_on_fold_creases(sid, 1, 2, bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+
+            assert_eq!(forma_ohos_session_set_scale_factor(sid, 2.5), 0);
+            assert_eq!(
+                forma_ohos_session_set_scale_factor(sid, 0.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_set_scale_factor(sid, f32::NAN),
+                ERR_INVALID_ARG
+            );
+
+            assert_eq!(forma_ohos_session_on_back_press(sid), 0);
+            assert_eq!(forma_ohos_session_on_back_press(u32::MAX), ERR_RUNTIME);
             assert_eq!(forma_ohos_session_close(sid), 0);
         }
     }

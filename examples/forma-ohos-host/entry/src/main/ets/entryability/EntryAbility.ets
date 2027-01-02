@@ -21,6 +21,21 @@ interface PcChildWindowOptions {
   displayId?: number;
 }
 
+interface AppearanceProbeResult {
+  contrastMode: number;
+  reducedMotion: boolean;
+  apiLevel: number;
+  contrastSupported: boolean;
+  reducedMotionSupported: boolean;
+}
+
+interface FoldCreaseRectPayload {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -70,6 +85,8 @@ export default class EntryAbility extends UIAbility {
   private contentLoaded: boolean = false;
   private pcDecorConfigured: boolean = false;
   private foldListenerRegistered: boolean = false;
+  private displayListenerRegistered: boolean = false;
+  private lastDensityPixels: number | undefined = undefined;
   private childWindows: Map<string, window.Window> = new Map();
   private pendingChildWindows: Set<string> = new Set();
   private windowStageEpoch: number = 0;
@@ -77,7 +94,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.isPcFormFactor = isPcDeviceType(deviceInfo.deviceType);
     const isDark = this.context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    this.syncAppearance(isDark);
+    this.syncAppearance(isDark, this.context?.config);
     hilog.warn(
       LOG_DOMAIN,
       LOG_TAG,
@@ -111,22 +128,86 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnContinueResult.REJECT;
   }
 
-  // DevEco SDK @ohos.app.ability.Configuration exposes colorMode only (no contrastMode or
-  // reducedMotion getters/observers), so contrastMode=0 (Standard) and reducedMotion=false
-  // are passed honestly until OHOS exposes OS getters.
-  private syncAppearance(dark: boolean): void {
-    formaHost.setAppearance(this.isPcFormFactor, dark, 0, false);
+  private probeAppearanceCapabilities(config?: Configuration): AppearanceProbeResult {
+    const apiLevel: number = typeof deviceInfo.sdkApiVersion === 'number' ? deviceInfo.sdkApiVersion : 0;
+    const cfg = (config ?? this.context?.config) as Object | undefined;
+    const cfgMap = cfg as Record<string, Object> | undefined;
+    let contrastMode: number = 0;
+    let contrastSupported: boolean = false;
+    let reducedMotion: boolean = false;
+    let reducedMotionSupported: boolean = false;
+
+    if (cfgMap) {
+      const rawContrast = cfgMap['contrastMode'];
+      if (typeof rawContrast === 'number' && (rawContrast === 0 || rawContrast === 1 || rawContrast === 2)) {
+        contrastMode = rawContrast;
+        contrastSupported = true;
+      } else {
+        const rawHighContrast = cfgMap['highContrastText'];
+        if (typeof rawHighContrast === 'boolean') {
+          contrastMode = rawHighContrast ? 1 : 0;
+          contrastSupported = true;
+        }
+      }
+
+      const rawReducedMotion = cfgMap['reducedMotion'];
+      if (typeof rawReducedMotion === 'boolean') {
+        reducedMotion = rawReducedMotion;
+        reducedMotionSupported = true;
+      } else {
+        const rawAnimationEnabled = cfgMap['animationEnabled'];
+        if (typeof rawAnimationEnabled === 'boolean') {
+          reducedMotion = !rawAnimationEnabled;
+          reducedMotionSupported = true;
+        }
+      }
+    }
+
+    return {
+      contrastMode,
+      reducedMotion,
+      apiLevel,
+      contrastSupported,
+      reducedMotionSupported
+    };
+  }
+
+  private syncAppearance(dark: boolean, config?: Configuration): void {
+    const probe = this.probeAppearanceCapabilities(config);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_APPEARANCE apiLevel=%{public}d dark=%{public}d contrast=%{public}d contrastSupported=%{public}d reducedMotion=%{public}d reducedMotionSupported=%{public}d',
+      probe.apiLevel,
+      dark ? 1 : 0,
+      probe.contrastMode,
+      probe.contrastSupported ? 1 : 0,
+      probe.reducedMotion ? 1 : 0,
+      probe.reducedMotionSupported ? 1 : 0
+    );
+    formaHost.setAppearance(this.isPcFormFactor, dark, probe.contrastMode, probe.reducedMotion);
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
     const isDark = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    this.syncAppearance(isDark);
+    this.syncAppearance(isDark, newConfig);
+    this.syncDisplayDensity();
     hilog.warn(LOG_DOMAIN, LOG_TAG, 'ConfigurationUpdate dark=%{public}s', String(isDark));
+  }
+
+  onBackPress(): boolean {
+    const handled = formaHost.onBackPress();
+    hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_BACK_PRESS handled=%{public}s', String(handled));
+    return handled;
+  }
+
+  onBackPressed(): boolean {
+    return this.onBackPress();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     const isDark = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    this.syncAppearance(isDark);
+    this.syncAppearance(isDark, this.context.config);
 
     windowStage.getMainWindow((err, win) => {
       if (err.code !== 0 || !win) {
@@ -146,6 +227,7 @@ export default class EntryAbility extends UIAbility {
         formaHost.onWindowResize(size.width, size.height);
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'windowSizeChange %{public}dx%{public}d', size.width, size.height);
       });
+      this.setupDisplayDensityListener();
       this.setupFoldPostureListener();
       this.applyPcWindowChrome();
     });
@@ -183,6 +265,15 @@ export default class EntryAbility extends UIAbility {
       }
       this.foldListenerRegistered = false;
     }
+    if (this.displayListenerRegistered) {
+      try {
+        display.off('change');
+      } catch (err) {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'display.off change failed: %{public}s', String(err));
+      }
+      this.displayListenerRegistered = false;
+    }
+    this.lastDensityPixels = undefined;
     if (this.mainWindow) {
       this.mainWindow.off('avoidAreaChange');
       this.mainWindow.off('windowSizeChange');
@@ -377,6 +468,65 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private setupDisplayDensityListener(): void {
+    this.syncDisplayDensity();
+    if (this.displayListenerRegistered) {
+      return;
+    }
+    try {
+      display.on('change', (displayId: number) => {
+        this.syncDisplayDensity(displayId);
+      });
+      this.displayListenerRegistered = true;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'display.on change setup failed: %{public}s', String(err));
+    }
+  }
+
+  private syncDisplayDensity(changedDisplayId?: number): void {
+    let targetDisplayId: number | undefined = changedDisplayId;
+    if (targetDisplayId === undefined && this.mainWindow) {
+      try {
+        targetDisplayId = this.mainWindow.getWindowProperties().displayId;
+      } catch (err) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties displayId failed: %{public}s', String(err));
+      }
+    }
+    display.getAllDisplays().then((displays) => {
+      if (!displays || displays.length === 0) {
+        return;
+      }
+      let matched = displays[0];
+      if (targetDisplayId !== undefined) {
+        for (let i = 0; i < displays.length; i += 1) {
+          if (displays[i].id === targetDisplayId) {
+            matched = displays[i];
+            break;
+          }
+        }
+      }
+      const densityPixels = matched.densityPixels;
+      if (!Number.isFinite(densityPixels) || densityPixels <= 0) {
+        return;
+      }
+      if (this.lastDensityPixels === densityPixels) {
+        return;
+      }
+      this.lastDensityPixels = densityPixels;
+      const ok = formaHost.onDisplayScale(densityPixels);
+      hilog.warn(
+        LOG_DOMAIN,
+        LOG_TAG,
+        'FORMA_OHOS_DISPLAY_DPI displayId=%{public}d densityPixels=%{public}.3f ok=%{public}s',
+        matched.id,
+        densityPixels,
+        String(ok)
+      );
+    }).catch((err: Object) => {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'display.getAllDisplays failed: %{public}s', String(err));
+    });
+  }
+
   private setupFoldPostureListener(): void {
     try {
       if (!display.isFoldable()) {
@@ -398,15 +548,32 @@ export default class EntryAbility extends UIAbility {
       let y = 0;
       let width = 0;
       let height = 0;
+      const creases: FoldCreaseRectPayload[] = [];
       const region = display.getCurrentFoldCreaseRegion();
       if (region && region.creaseRects && region.creaseRects.length > 0) {
-        const first = region.creaseRects[0];
-        x = first.left;
-        y = first.top;
-        width = first.width;
-        height = first.height;
+        for (let i = 0; i < region.creaseRects.length; i += 1) {
+          const rect = region.creaseRects[i];
+          if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top) &&
+              Number.isFinite(rect.width) && Number.isFinite(rect.height) &&
+              rect.width > 0 && rect.height > 0) {
+            creases.push({
+              left: rect.left,
+              top: rect.top,
+              width: rect.width,
+              height: rect.height
+            });
+          }
+        }
+        if (creases.length > 0) {
+          x = creases[0].left;
+          y = creases[0].top;
+          width = creases[0].width;
+          height = creases[0].height;
+        }
       }
-      formaHost.onFoldPosture(true, foldStateCode(status), x, y, width, height);
+      const state = foldStateCode(status);
+      formaHost.onFoldPosture(true, state, x, y, width, height);
+      formaHost.onFoldCreases(true, state, JSON.stringify(creases));
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'pushFoldPosture failed: %{public}s', String(err));
     }

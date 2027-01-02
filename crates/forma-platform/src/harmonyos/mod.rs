@@ -48,8 +48,9 @@ pub use ime_a11y::{
     project_accesskit_to_ohos_elements, scale_a11y_rect_to_px, validate_ime_commit_v3,
 };
 pub use stage::{
-    HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,
-    HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosPresentPath, TitlebarAvoidRect,
+    HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonyFoldPosture, HarmonySafeInsets,
+    HarmonySurfaceAdapter, HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosPresentPath,
+    TitlebarAvoidRect, parse_fold_creases_json,
 };
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]

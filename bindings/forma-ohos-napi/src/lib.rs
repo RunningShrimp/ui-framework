@@ -14,12 +14,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FoldPosture, FormaError,
-    InputSource, KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect, Role,
+    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FoldPosture, FoldState,
+    FormaError, InputSource, Key, KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph,
+    Rect, Role,
 };
 use forma_platform::harmonyos::{
-    CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonyFormFactor,
-    HarmonySafeInsets, HarmonySurfaceAdapter, keymap::map_harmonyos_key, validate_ime_commit_v3,
+    CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonyFoldPosture,
+    HarmonyFormFactor, HarmonySafeInsets, HarmonySurfaceAdapter, keymap::map_harmonyos_key,
+    parse_fold_creases_json, validate_ime_commit_v3,
 };
 use forma_render::CpuBackend;
 use forma_runtime::{
@@ -42,6 +44,7 @@ pub struct OhosNapiSession {
     graph: ReactiveGraph,
     surface: HarmonySurfaceAdapter,
     fold_posture: FoldPosture,
+    fold_posture_creases: HarmonyFoldPosture,
     pending_extended: Vec<ExtendedEngineInput>,
     last_route: String,
     last_state_json: Vec<u8>,
@@ -131,6 +134,7 @@ impl OhosNapiHost {
                 graph: ReactiveGraph::new(),
                 surface,
                 fold_posture: FoldPosture::default(),
+                fold_posture_creases: HarmonyFoldPosture::default(),
                 pending_extended: Vec::new(),
                 last_route: "/".to_owned(),
                 last_state_json: b"{}".to_vec(),
@@ -713,11 +717,82 @@ impl OhosNapiHost {
     ) -> Result<(), FormaError> {
         posture.validate()?;
         let canonical = posture.canonicalized();
+        let creases = canonical.hinge_rect.into_iter().collect();
+        let multi = HarmonyFoldPosture::new(canonical.is_foldable, canonical.state, creases)?;
         let session = self.session_mut(session_id)?;
         session.fold_posture = canonical;
+        session.fold_posture_creases = multi;
         sync_surface_insets(session)?;
         session.needs_tick = true;
         Ok(())
+    }
+
+    /// Update multi-crease foldable posture from a JSON array of HarmonyOS crease rectangles.
+    ///
+    /// Preserves all valid non-zero-area creases in [`HarmonyFoldPosture::crease_rects`] and
+    /// syncs the primary crease into `FrameEngine`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session ID or malformed/invalid creases.
+    pub fn on_fold_creases(
+        &mut self,
+        session_id: u32,
+        is_foldable: bool,
+        state: FoldState,
+        creases_json: &str,
+    ) -> Result<(), FormaError> {
+        let rects = parse_fold_creases_json(creases_json)?;
+        let posture = HarmonyFoldPosture::new(is_foldable, state, rects)?;
+        let kernel_posture = posture.to_kernel_posture();
+        let session = self.session_mut(session_id)?;
+        session.fold_posture_creases = posture;
+        session.fold_posture = kernel_posture;
+        sync_surface_insets(session)?;
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Update display scale factor (`densityPixels`) on a live session (`FrameEngine`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or `scale_factor` is
+    /// non-finite or `<= 0.0`.
+    pub fn set_scale_factor(
+        &mut self,
+        session_id: u32,
+        scale_factor: f32,
+    ) -> Result<(), FormaError> {
+        let session = self.session_mut(session_id)?;
+        session.engine.set_scale_factor(scale_factor)?;
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Forward predictive-back / navigate-back to a live session (`onBackPress`).
+    ///
+    /// Returns `true` when an active overlay or focus trap consumed the back press.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn on_back_press(&mut self, session_id: u32) -> Result<bool, FormaError> {
+        let consumed = {
+            let session = self.session_mut(session_id)?;
+            let had_modal =
+                session.engine.overlay_count() > 0 || session.engine.active_focus_trap().is_some();
+            for pressed in [true, false] {
+                session.pending_extended.push(ExtendedEngineInput::Key {
+                    key: Some(Key::Escape),
+                    key_name: Some("Back".to_owned()),
+                    modifiers: KeyModifiers::default(),
+                    pressed,
+                    source: InputSource::Human,
+                });
+            }
+            session.needs_tick = true;
+            had_modal
+        };
+        let _ = self.tick_session(session_id)?;
+        Ok(consumed)
     }
 
     /// Read the current canonicalized foldable posture for `session_id`.
@@ -726,6 +801,14 @@ impl OhosNapiHost {
     /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
     pub fn fold_posture(&self, session_id: u32) -> Result<FoldPosture, FormaError> {
         Ok(self.session_ref(session_id)?.fold_posture)
+    }
+
+    /// Read all preserved crease rectangles for `session_id` (`HarmonyFoldPosture`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn fold_creases(&self, session_id: u32) -> Result<HarmonyFoldPosture, FormaError> {
+        Ok(self.session_ref(session_id)?.fold_posture_creases.clone())
     }
 
     /// Read the active root node's `(left, top)` content inset from `GeometryIndex`.
@@ -976,6 +1059,59 @@ pub fn on_fold_posture(session_id: u32, posture: FoldPosture) -> Result<(), Form
         host.try_borrow_mut()
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .on_fold_posture(session_id, posture)
+    })
+}
+
+/// Apply multi-crease foldable posture JSON through the thread-local host singleton (`onFoldCreases`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid crease JSON.
+pub fn on_fold_creases(
+    session_id: u32,
+    is_foldable: bool,
+    state: FoldState,
+    creases_json: &str,
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .on_fold_creases(session_id, is_foldable, state, creases_json)
+    })
+}
+
+/// Query preserved multi-crease posture through the thread-local host singleton (`foldCreases`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn fold_creases(session_id: u32) -> Result<HarmonyFoldPosture, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .fold_creases(session_id)
+    })
+}
+
+/// Update display scale factor (`densityPixels`) through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid scale factor.
+pub fn set_scale_factor(session_id: u32, scale_factor: f32) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .set_scale_factor(session_id, scale_factor)
+    })
+}
+
+/// Forward predictive back / navigate-back through the thread-local host singleton (`onBackPress`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn on_back_press(session_id: u32) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .on_back_press(session_id)
     })
 }
 
