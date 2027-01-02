@@ -879,6 +879,163 @@ fn validate_surface_size(width: u32, height: u32) -> Result<(), FormaError> {
     Ok(())
 }
 
+/// Single HarmonyOS multi-touch contact point (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosTouchPoint {
+    /// Unique finger/pointer contact identifier.
+    pub pointer_id: u32,
+    /// X coordinate in logical/render space.
+    pub x: f32,
+    /// Y coordinate in logical/render space.
+    pub y: f32,
+    /// Contact pressure normalized/clamped to `0.0..=1.0`.
+    pub pressure: f32,
+    /// Touch phase (`0 = down`, `1 = move`, `2 = up`, `3 = cancel`).
+    pub kind: u8,
+}
+
+impl OhosTouchPoint {
+    /// Validate finite coordinates/pressure and `kind <= 3`, clamping `pressure` into `0.0..=1.0`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if coordinates/pressure are non-finite or `kind > 3`.
+    pub fn sanitized(self) -> Result<Self, FormaError> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.pressure.is_finite() {
+            return Err(invalid_stage(format!(
+                "OHOS touch point has non-finite values: id={} ({}, {}) p={}",
+                self.pointer_id, self.x, self.y, self.pressure
+            )));
+        }
+        if self.kind > 3 {
+            return Err(invalid_stage(format!(
+                "OHOS touch point has invalid kind={}",
+                self.kind
+            )));
+        }
+        Ok(Self {
+            pointer_id: self.pointer_id,
+            x: self.x,
+            y: self.y,
+            pressure: self.pressure.clamp(0.0, 1.0),
+            kind: self.kind,
+        })
+    }
+}
+
+/// HarmonyOS two-axis wheel/scroll event (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosAxisEvent {
+    /// Horizontal axis delta.
+    pub delta_x: f32,
+    /// Vertical axis delta.
+    pub delta_y: f32,
+}
+
+/// HarmonyOS pointer hover state transition (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosHoverEvent {
+    /// `true` when pointer enters hover, `false` when it exits.
+    pub is_hover: bool,
+    /// Pointer X coordinate.
+    pub x: f32,
+    /// Pointer Y coordinate.
+    pub y: f32,
+}
+
+/// Bounded pure-safe input queue shared across `HarmonyosSurface` and host tests (`SPEC-V6-03-R2`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OhosInputQueue {
+    touch_batches: Vec<(u64, Vec<OhosTouchPoint>)>,
+    axis_events: Vec<(u64, OhosAxisEvent)>,
+    hover_events: Vec<(u64, OhosHoverEvent)>,
+}
+
+const MAX_OHOS_INPUT_QUEUE_LEN: usize = 256;
+
+fn push_fifo_bounded<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_OHOS_INPUT_QUEUE_LEN {
+        let overflow = queue.len() + 1 - MAX_OHOS_INPUT_QUEUE_LEN;
+        queue.drain(..overflow);
+    }
+    queue.push(item);
+}
+
+impl OhosInputQueue {
+    /// Create an empty input queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            touch_batches: Vec::new(),
+            axis_events: Vec::new(),
+            hover_events: Vec::new(),
+        }
+    }
+
+    /// Validate and enqueue a multi-touch batch (`1..=MAX_TOUCH_POINTS`), returning sanitized points.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `points` is empty, exceeds
+    /// [`forma_kernel::MAX_TOUCH_POINTS`], or contains invalid/non-finite entries.
+    pub fn push_touch_batch(
+        &mut self,
+        window_id: u64,
+        points: &[OhosTouchPoint],
+    ) -> Result<Vec<OhosTouchPoint>, FormaError> {
+        if points.is_empty() || points.len() > forma_kernel::MAX_TOUCH_POINTS {
+            return Err(invalid_stage(format!(
+                "OHOS touch batch len={} out of range 1..={}",
+                points.len(),
+                forma_kernel::MAX_TOUCH_POINTS
+            )));
+        }
+        let mut clean = Vec::with_capacity(points.len());
+        for &pt in points {
+            clean.push(pt.sanitized()?);
+        }
+        push_fifo_bounded(&mut self.touch_batches, (window_id, clean.clone()));
+        Ok(clean)
+    }
+
+    /// Enqueue a finite two-axis scroll event; non-finite deltas are dropped safely.
+    pub fn push_axis(&mut self, window_id: u64, delta_x: f32, delta_y: f32) -> bool {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return false;
+        }
+        push_fifo_bounded(
+            &mut self.axis_events,
+            (window_id, OhosAxisEvent { delta_x, delta_y }),
+        );
+        true
+    }
+
+    /// Enqueue a finite hover transition event; non-finite coordinates are dropped safely.
+    pub fn push_hover(&mut self, window_id: u64, is_hover: bool, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        push_fifo_bounded(
+            &mut self.hover_events,
+            (window_id, OhosHoverEvent { is_hover, x, y }),
+        );
+        true
+    }
+
+    /// Drain queued multi-touch batches.
+    pub fn take_touch_batches(&mut self) -> Vec<(u64, Vec<OhosTouchPoint>)> {
+        std::mem::take(&mut self.touch_batches)
+    }
+
+    /// Drain queued axis events.
+    pub fn take_axis_events(&mut self) -> Vec<(u64, OhosAxisEvent)> {
+        std::mem::take(&mut self.axis_events)
+    }
+
+    /// Drain queued hover events.
+    pub fn take_hover_events(&mut self) -> Vec<(u64, OhosHoverEvent)> {
+        std::mem::take(&mut self.hover_events)
+    }
+}
+
 fn invalid_stage(reason: impl Into<String>) -> FormaError {
     FormaError::InvalidOperation {
         reason: reason.into(),

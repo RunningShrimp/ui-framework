@@ -14,14 +14,15 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FoldPosture, FoldState,
-    FormaError, InputSource, Key, KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph,
-    Rect, Role,
+    AxStates, ClipboardPayload, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType,
+    FoldPosture, FoldState, FormaError, ImageBuffer, InputSource, Key, KeyModifiers,
+    MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_IMAGE_DIM, Modifiers, MouseButton, NodeId, PixelBuffer,
+    PointerButton, PointerKind, PointerSample, ReactiveGraph, Rect, Role, ScrollDelta, ScrollPhase,
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonyFoldPosture,
-    HarmonyFormFactor, HarmonySafeInsets, HarmonySurfaceAdapter, keymap::map_harmonyos_key,
-    parse_fold_creases_json, validate_ime_commit_v3,
+    HarmonyFormFactor, HarmonySafeInsets, HarmonySurfaceAdapter, OhosTouchPoint, UdmfDropPayload,
+    keymap::map_harmonyos_key_full, parse_fold_creases_json, validate_ime_commit_v3,
 };
 use forma_render::CpuBackend;
 use forma_runtime::{
@@ -29,12 +30,13 @@ use forma_runtime::{
     LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Platform, Point,
     RadiusSpec, SafeAreaInsets, Size, SizeSpec, ThemeAppearance, ThemeProvider, UiCommand,
     UiCommandExecutor, decode_batch, encode_batch, encode_events, ir_schema::NodeKind,
+    native::NativeKey,
 };
 
 pub use capi::{
     FORMA_OHOS_ABI_VERSION, FORMA_OHOS_ERR_ABI_MISMATCH, FormaOhosAppearance, FormaOhosFormFactor,
     FormaOhosNodeContentHooks, FormaOhosNodeContentMountFn, FormaOhosNodeContentSyncFn,
-    FormaOhosNodeContentUnmountFn,
+    FormaOhosNodeContentUnmountFn, FormaOhosTouchPoint,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -54,6 +56,8 @@ pub struct OhosNapiSession {
     theme_provider: ThemeProvider,
     demo_root: Option<CommandNodeId>,
     next_demo_id: u32,
+    clipboard_image: Option<ImageBuffer>,
+    hover_state: (bool, f32, f32),
 }
 
 /// Hard cap on live NAPI sessions per thread-local host.
@@ -144,6 +148,8 @@ impl OhosNapiHost {
                 theme_provider,
                 demo_root: None,
                 next_demo_id: 1,
+                clipboard_image: None,
+                hover_state: (false, 0.0, 0.0),
             },
         );
         Ok(id)
@@ -243,7 +249,8 @@ impl OhosNapiHost {
 
     /// Queue an OHOS key event for the next [`Self::tick_session`] frame.
     ///
-    /// Unknown OHOS key codes are ignored safely rather than coerced to `Escape`.
+    /// Covers ASCII, function, navigation, editing, modifier, punctuation, and media keys with
+    /// non-empty `key_name`. Unknown OHOS key codes are ignored safely rather than coerced to `Escape`.
     ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
@@ -255,18 +262,208 @@ impl OhosNapiHost {
         pressed: bool,
     ) -> Result<(), FormaError> {
         let session = self.session_mut(session_id)?;
-        let Some(native_key) = map_harmonyos_key(key_code) else {
+        let Some(mapping) = map_harmonyos_key_full(key_code) else {
             return Ok(());
         };
         session.pending_extended.push(ExtendedEngineInput::Key {
-            key: Some(native_key.to_kernel()),
-            key_name: None,
+            key: mapping.key.map(NativeKey::to_kernel),
+            key_name: Some(mapping.key_name),
             modifiers: KeyModifiers::from_bits(modifiers_bits),
             pressed,
             source: InputSource::Human,
         });
         session.needs_tick = true;
         Ok(())
+    }
+
+    /// Queue a validated two-axis scroll/axis event (`SPEC-V6-03-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session or non-finite deltas.
+    pub fn dispatch_axis(
+        &mut self,
+        session_id: u32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<(), FormaError> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(invalid_napi(format!(
+                "non-finite axis deltas ({delta_x}, {delta_y})"
+            )));
+        }
+        let session = self.session_mut(session_id)?;
+        let at = Point {
+            x: session.hover_state.1,
+            y: session.hover_state.2,
+        };
+        session.pending_extended.push(ExtendedEngineInput::Scroll {
+            at,
+            delta: ScrollDelta {
+                dx: delta_x,
+                dy: delta_y,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: Modifiers::NONE,
+            source: InputSource::Human,
+        });
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Record pointer hover state and forward finite hover moves (`SPEC-V6-03-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session or non-finite coordinates.
+    pub fn dispatch_hover(
+        &mut self,
+        session_id: u32,
+        is_hover: bool,
+        x: f32,
+        y: f32,
+    ) -> Result<(), FormaError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(invalid_napi(format!(
+                "non-finite hover coordinates ({x}, {y})"
+            )));
+        }
+        let session = self.session_mut(session_id)?;
+        session.hover_state = (is_hover, x, y);
+        if is_hover {
+            session
+                .pending_extended
+                .push(ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: PointerSample {
+                        pointer_id: 0,
+                        kind: PointerKind::Mouse,
+                        button: None,
+                        buttons_mask: 0,
+                        x,
+                        y,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                    },
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                });
+            session.needs_tick = true;
+        }
+        Ok(())
+    }
+
+    /// Queue a validated multi-touch batch preserving per-point `pointer_id` and `pressure` (`SPEC-V6-03-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session, empty/oversized batch,
+    /// non-finite values, or invalid `kind`.
+    pub fn dispatch_pointer_batch(
+        &mut self,
+        session_id: u32,
+        points: &[OhosTouchPoint],
+    ) -> Result<(), FormaError> {
+        if points.is_empty() || points.len() > forma_kernel::MAX_TOUCH_POINTS {
+            return Err(invalid_napi(format!(
+                "touch batch len={} out of range 1..={}",
+                points.len(),
+                forma_kernel::MAX_TOUCH_POINTS
+            )));
+        }
+        let mut clean = Vec::with_capacity(points.len());
+        for &pt in points {
+            clean.push(pt.sanitized()?);
+        }
+        let session = self.session_mut(session_id)?;
+        for pt in clean {
+            let event_type = match pt.kind {
+                0 => EventType::PointerDown,
+                1 => EventType::PointerMove,
+                2 => EventType::PointerUp,
+                _ => {
+                    session
+                        .pending_extended
+                        .push(ExtendedEngineInput::CancelPointer {
+                            pointer_id: pt.pointer_id,
+                        });
+                    continue;
+                }
+            };
+            session
+                .pending_extended
+                .push(ExtendedEngineInput::PointerEvent {
+                    event_type,
+                    sample: PointerSample {
+                        pointer_id: pt.pointer_id,
+                        kind: PointerKind::Touch,
+                        button: (pt.kind != 1).then_some(MouseButton::Primary),
+                        buttons_mask: u16::from(pt.kind == 0 || pt.kind == 1),
+                        x: pt.x,
+                        y: pt.y,
+                        pressure: pt.pressure,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                    },
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                });
+        }
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Validate and store an RGBA8 image payload in the session clipboard slot (`SPEC-V6-03-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session, invalid/oversized dimensions,
+    /// overflow, or byte-length mismatch.
+    pub fn clipboard_set_image_rgba(
+        &mut self,
+        session_id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), FormaError> {
+        if width == 0
+            || height == 0
+            || width > MAX_CLIPBOARD_IMAGE_DIM
+            || height > MAX_CLIPBOARD_IMAGE_DIM
+        {
+            return Err(invalid_napi(format!(
+                "invalid clipboard image dimensions {width}x{height}"
+            )));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| invalid_napi("clipboard image size overflow"))?;
+        if expected > MAX_CLIPBOARD_BYTES || rgba.len() != expected {
+            return Err(invalid_napi(format!(
+                "clipboard image byte length invalid: got {}, expected {expected} (max {MAX_CLIPBOARD_BYTES})",
+                rgba.len()
+            )));
+        }
+        let img = ImageBuffer::new(width, height, rgba.to_vec());
+        ClipboardPayload {
+            image_rgba: Some(img.clone()),
+            ..ClipboardPayload::default()
+        }
+        .validate()?;
+        let session = self.session_mut(session_id)?;
+        session.clipboard_image = Some(img);
+        Ok(())
+    }
+
+    /// Read the stored RGBA8 image payload from the session clipboard slot.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn clipboard_get_image_rgba(
+        &self,
+        session_id: u32,
+    ) -> Result<Option<ImageBuffer>, FormaError> {
+        Ok(self.session_ref(session_id)?.clipboard_image.clone())
     }
 
     /// Insert committed text into the currently focused editable node.
@@ -972,6 +1169,105 @@ pub fn dispatch_key(
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .dispatch_key(session_id, key_code, modifiers_bits, pressed)
     })
+}
+
+/// Queue an axis scroll event through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or non-finite deltas.
+pub fn dispatch_axis(session_id: u32, delta_x: f32, delta_y: f32) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_axis(session_id, delta_x, delta_y)
+    })
+}
+
+/// Record pointer hover state through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or non-finite coordinates.
+pub fn dispatch_hover(session_id: u32, is_hover: bool, x: f32, y: f32) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_hover(session_id, is_hover, x, y)
+    })
+}
+
+/// Queue a multi-touch batch through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid touch points.
+pub fn dispatch_pointer_batch(
+    session_id: u32,
+    points: &[OhosTouchPoint],
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_pointer_batch(session_id, points)
+    })
+}
+
+/// Store a validated RGBA8 image in the session clipboard slot.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid image payload.
+pub fn clipboard_set_image_rgba(
+    session_id: u32,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .clipboard_set_image_rgba(session_id, width, height, rgba)
+    })
+}
+
+/// Read the session clipboard RGBA8 image slot.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn clipboard_get_image_rgba(session_id: u32) -> Result<Option<ImageBuffer>, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .clipboard_get_image_rgba(session_id)
+    })
+}
+
+/// Validate a UDMF drop payload honestly without claiming `UDMF_DRAG_DROP` on `Pc2In1`.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if text, URI, or coordinates are invalid.
+pub fn udmf_validate_payload(
+    text: Option<String>,
+    uri: Option<String>,
+    x: f32,
+    y: f32,
+) -> Result<(), FormaError> {
+    let mut mime_types = Vec::new();
+    if text.is_some() {
+        mime_types.push("text/plain".to_owned());
+    }
+    let uri_list = match uri {
+        Some(u) => {
+            mime_types.push("text/uri-list".to_owned());
+            vec![u]
+        }
+        None => Vec::new(),
+    };
+    let payload = UdmfDropPayload {
+        mime_types,
+        text,
+        uri_list,
+        point: (x, y),
+    };
+    let _ = payload.into_unified_drop()?;
+    Ok(())
 }
 
 /// Advance one frame through the thread-local host singleton (`tickSession`).

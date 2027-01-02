@@ -72,6 +72,17 @@ struct FormaOhosNodeContentHooks {
 static_assert(sizeof(FormaOhosNodeContentHooks) == 3 * sizeof(void*),
               "FormaOhosNodeContentHooks size mismatch");
 
+struct FormaOhosTouchPoint {
+    uint32_t pointer_id;
+    float x;
+    float y;
+    float pressure;
+    uint8_t kind;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(FormaOhosTouchPoint) == 20, "FormaOhosTouchPoint size mismatch");
+static_assert(alignof(FormaOhosTouchPoint) == 4, "FormaOhosTouchPoint align mismatch");
+
 struct RustOhosApi {
     uint32_t (*abi_version)(void) = nullptr;
     int32_t (*abi_handshake)(uint32_t expected_version) = nullptr;
@@ -79,6 +90,12 @@ struct RustOhosApi {
     int32_t (*close)(uint32_t session_id) = nullptr;
     int32_t (*resize)(uint32_t session_id, uint32_t width, uint32_t height) = nullptr;
     int32_t (*pointer)(uint32_t session_id, uint8_t kind, float x, float y, uint8_t button) = nullptr;
+    int32_t (*pointer_batch)(uint32_t session_id, const FormaOhosTouchPoint* points_ptr, size_t count) = nullptr;
+    int32_t (*on_axis)(uint32_t session_id, float delta_x, float delta_y) = nullptr;
+    int32_t (*on_hover)(uint32_t session_id, uint8_t is_hover, float x, float y) = nullptr;
+    int32_t (*clipboard_set_image_rgba)(uint32_t session_id, uint32_t width, uint32_t height, const uint8_t* rgba_ptr, size_t rgba_len) = nullptr;
+    int64_t (*clipboard_get_image_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
+    int32_t (*udmf_validate_payload)(const uint8_t* text_ptr, size_t text_len, const uint8_t* uri_ptr, size_t uri_len, float x, float y) = nullptr;
     int64_t (*tick)(uint32_t session_id) = nullptr;
     int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
     int32_t (*set_appearance)(uint32_t session_id, const FormaOhosAppearance* appearance) = nullptr;
@@ -176,6 +193,8 @@ struct HostState {
     uint64_t key_events = 0;
     uint64_t mouse_events = 0;
     uint64_t axis_events = 0;
+    float last_mouse_x = 0.0f;
+    float last_mouse_y = 0.0f;
     int64_t last_ax_count = 0;
     bool surface_attached = false;
     uint8_t* saved_fhmc = nullptr;
@@ -296,6 +315,12 @@ static void InitRustApiOnce() {
         OptionalSym(handle, "forma_ohos_session_on_fold_creases", &api.on_fold_creases);
         OptionalSym(handle, "forma_ohos_session_set_scale_factor", &api.set_scale_factor);
         OptionalSym(handle, "forma_ohos_session_on_back_press", &api.on_back_press);
+        OptionalSym(handle, "forma_ohos_session_pointer_batch", &api.pointer_batch);
+        OptionalSym(handle, "forma_ohos_session_on_axis", &api.on_axis);
+        OptionalSym(handle, "forma_ohos_session_on_hover", &api.on_hover);
+        OptionalSym(handle, "forma_ohos_session_clipboard_set_image_rgba", &api.clipboard_set_image_rgba);
+        OptionalSym(handle, "forma_ohos_session_clipboard_get_image_rgba", &api.clipboard_get_image_rgba);
+        OptionalSym(handle, "forma_ohos_udmf_validate_payload", &api.udmf_validate_payload);
         const int32_t hs = api.abi_handshake(kExpectedRustAbiVersion);
         if (hs == 0) {
             ok = true;
@@ -1057,6 +1082,40 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED");
 }
 
+bool MapTouchType(OH_NativeXComponent_TouchEventType type, uint8_t* out_kind, bool* out_should_tick) {
+    switch (type) {
+        case OH_NATIVEXCOMPONENT_DOWN:
+            *out_kind = 0;
+            *out_should_tick = true;
+            return true;
+        case OH_NATIVEXCOMPONENT_MOVE:
+            *out_kind = 1;
+            *out_should_tick = false;
+            return true;
+        case OH_NATIVEXCOMPONENT_UP:
+            *out_kind = 2;
+            *out_should_tick = true;
+            return true;
+        case OH_NATIVEXCOMPONENT_CANCEL:
+            *out_kind = 3;
+            *out_should_tick = true;
+            return true;
+        default:
+            return false;
+    }
+}
+
+float ClampUnitForce(float raw, float fallback) {
+    float p = isfinite(raw) ? raw : (isfinite(fallback) ? fallback : 0.0f);
+    if (p < 0.0f) {
+        return 0.0f;
+    }
+    if (p > 1.0f) {
+        return 1.0f;
+    }
+    return p;
+}
+
 void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
     if (component == nullptr || window == nullptr) {
         return;
@@ -1065,30 +1124,10 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
     if (OH_NativeXComponent_GetTouchEvent(component, window, &touch) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
         return;
     }
-    if (!isfinite(touch.x) || !isfinite(touch.y)) {
-        return;
-    }
-
-    uint8_t kind = 0;
+    uint8_t top_kind = 0;
     bool should_tick = false;
-    switch (touch.type) {
-        case OH_NATIVEXCOMPONENT_DOWN:
-            kind = 0;
-            should_tick = true;
-            break;
-        case OH_NATIVEXCOMPONENT_MOVE:
-            kind = 1;
-            break;
-        case OH_NATIVEXCOMPONENT_UP:
-            kind = 2;
-            should_tick = true;
-            break;
-        case OH_NATIVEXCOMPONENT_CANCEL:
-            kind = 3;
-            should_tick = true;
-            break;
-        default:
-            return;
+    if (!MapTouchType(touch.type, &top_kind, &should_tick)) {
+        return;
     }
 
     const RustOhosApi* api = EnsureRustApiLoaded();
@@ -1108,21 +1147,61 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
         rh = g_state.render_h;
     }
 
-    float sx = touch.x;
-    float sy = touch.y;
-    if (surf_w > 0 && surf_h > 0 && rw > 0 && rh > 0) {
-        sx = touch.x * (static_cast<float>(rw) / static_cast<float>(surf_w));
-        sy = touch.y * (static_cast<float>(rh) / static_cast<float>(surf_h));
-    }
+    const float scale_x = (surf_w > 0 && rw > 0) ? (static_cast<float>(rw) / static_cast<float>(surf_w)) : 1.0f;
+    const float scale_y = (surf_h > 0 && rh > 0) ? (static_cast<float>(rh) / static_cast<float>(surf_h)) : 1.0f;
     if (api != nullptr && sid != 0) {
-        (void)api->pointer(sid, kind, sx, sy, 0);
-        if (should_tick) {
-            (void)api->tick(sid);
+        if (api->pointer_batch != nullptr) {
+            FormaOhosTouchPoint batch[OH_MAX_TOUCH_POINTS_NUMBER] = {};
+            size_t batch_len = 0;
+            uint32_t raw_count = touch.numPoints;
+            if (raw_count > OH_MAX_TOUCH_POINTS_NUMBER) {
+                raw_count = OH_MAX_TOUCH_POINTS_NUMBER;
+            }
+            for (uint32_t i = 0; i < raw_count; ++i) {
+                const OH_NativeXComponent_TouchPoint& tp = touch.touchPoints[i];
+                if (!isfinite(tp.x) || !isfinite(tp.y)) {
+                    continue;
+                }
+                uint8_t pt_kind = top_kind;
+                bool pt_tick = false;
+                if (MapTouchType(tp.type, &pt_kind, &pt_tick)) {
+                    should_tick = should_tick || pt_tick;
+                }
+                batch[batch_len].pointer_id = static_cast<uint32_t>(tp.id);
+                batch[batch_len].x = tp.x * scale_x;
+                batch[batch_len].y = tp.y * scale_y;
+                batch[batch_len].pressure = ClampUnitForce(tp.force, touch.force);
+                batch[batch_len].kind = pt_kind;
+                batch[batch_len].reserved[0] = 0;
+                batch[batch_len].reserved[1] = 0;
+                batch[batch_len].reserved[2] = 0;
+                batch_len += 1;
+            }
+            if (batch_len == 0 && isfinite(touch.x) && isfinite(touch.y)) {
+                batch[0].pointer_id = static_cast<uint32_t>(touch.id);
+                batch[0].x = touch.x * scale_x;
+                batch[0].y = touch.y * scale_y;
+                batch[0].pressure = ClampUnitForce(touch.force, 0.0f);
+                batch[0].kind = top_kind;
+                batch_len = 1;
+            }
+            if (batch_len > 0) {
+                (void)api->pointer_batch(sid, batch, batch_len);
+                if (should_tick) {
+                    (void)api->tick(sid);
+                }
+            }
+        } else if (isfinite(touch.x) && isfinite(touch.y)) {
+            (void)api->pointer(sid, top_kind, touch.x * scale_x, touch.y * scale_y, 0);
+            if (should_tick) {
+                (void)api->tick(sid);
+            }
         }
     }
     if (should_tick) {
-        FORMA_LOGW("FORMA_OHOS_TOUCH type=%{public}d x=%{public}.1f y=%{public}.1f",
+        FORMA_LOGW("FORMA_OHOS_TOUCH type=%{public}d points=%{public}u x=%{public}.1f y=%{public}.1f",
                    static_cast<int>(touch.type),
+                   touch.numPoints,
                    touch.x,
                    touch.y);
     }
@@ -1286,6 +1365,11 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
         sx = mouse.x * (static_cast<float>(rw) / static_cast<float>(surf_w));
         sy = mouse.y * (static_cast<float>(rh) / static_cast<float>(surf_h));
     }
+    {
+        MutexGuard lock(g_mutex);
+        g_state.last_mouse_x = sx;
+        g_state.last_mouse_y = sy;
+    }
     if (api != nullptr && sid != 0) {
         (void)api->pointer(sid, kind, sx, sy, button);
         if (should_tick) {
@@ -1296,7 +1380,24 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
 
 void DispatchHoverEventCB(OH_NativeXComponent* component, bool is_hover) {
     (void)component;
-    FORMA_LOGW("FORMA_OHOS_HOVER hover=%{public}d", is_hover ? 1 : 0);
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    float hx = 0.0f;
+    float hy = 0.0f;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+        hx = g_state.last_mouse_x;
+        hy = g_state.last_mouse_y;
+    }
+    if (api != nullptr && api->on_hover != nullptr && sid != 0) {
+        (void)api->on_hover(sid, is_hover ? 1 : 0, hx, hy);
+    }
+    FORMA_LOGW("FORMA_OHOS_HOVER hover=%{public}d x=%{public}.1f y=%{public}.1f",
+               is_hover ? 1 : 0,
+               hx,
+               hy);
 }
 
 OH_NativeXComponent_MouseEvent_Callback g_mouse_callback = {
@@ -1315,9 +1416,19 @@ void DispatchAxisEventCB(OH_NativeXComponent* component,
     if (!isfinite(vy) || !isfinite(vx)) {
         return;
     }
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
         g_state.axis_events += 1;
+        sid = g_state.session_id;
+    }
+    if (api != nullptr && api->on_axis != nullptr && sid != 0) {
+        const int32_t rc = api->on_axis(sid, static_cast<float>(vx), static_cast<float>(vy));
+        if (rc == 0) {
+            (void)api->tick(sid);
+        }
     }
     FORMA_LOGW("FORMA_OHOS_AXIS vx=%{public}.2f vy=%{public}.2f", vx, vy);
 }

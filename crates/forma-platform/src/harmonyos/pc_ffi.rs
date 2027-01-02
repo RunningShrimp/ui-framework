@@ -136,6 +136,23 @@ pub fn validate_udmf_drag_allowed(
     Ok(())
 }
 
+fn validate_ohos_image_rgba_budget(
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    if let Some(img) = payload.image_rgba.as_ref()
+        && img.rgba.len() > forma_kernel::MAX_CLIPBOARD_BYTES
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "OHOS clipboard image exceeds MAX_CLIPBOARD_BYTES ({} > {})",
+                img.rgba.len(),
+                forma_kernel::MAX_CLIPBOARD_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Read HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
 ///
 /// # Errors
@@ -148,6 +165,7 @@ pub fn read_pasteboard_payload_with(
     if let Some(b) = bridge {
         let payload = b.read_payload()?;
         crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+        validate_ohos_image_rgba_budget(&payload)?;
         return Ok(payload);
     }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
@@ -172,29 +190,32 @@ pub fn read_pasteboard_payload(
 
 /// Write HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
 ///
-/// Supports plain text, API 12 HTML (`OH_UdsHtml`), and API 13+ file URIs (`OH_UdsFileUri`);
-/// `image_rgba` remains honestly denied until `OH_PixelmapNative` conversion is bridged.
+/// Supports plain text, API 12 HTML (`OH_UdsHtml`), API 13+ file URIs (`OH_UdsFileUri`),
+/// and validated `image_rgba` (`<= MAX_CLIPBOARD_BYTES`) when a host/test
+/// [`OhosClipboardBridge`] is supplied; unbridged native `OH_Pasteboard` still honestly
+/// denies `image_rgba` until `OH_PixelmapNative` conversion is wired.
 ///
 /// # Errors
 /// Invalid/NUL/oversized payloads return [`FormaError::InvalidOperation`];
-/// `image_rgba`, missing symbols, or off-OHOS detached calls return [`FormaError::CapabilityDenied`].
+/// unbridged `image_rgba`, missing symbols, or off-OHOS detached calls return [`FormaError::CapabilityDenied`].
 pub fn write_pasteboard_payload_with(
     _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
     payload: &forma_kernel::ClipboardPayload,
     bridge: Option<&dyn OhosClipboardBridge>,
 ) -> Result<(), FormaError> {
     crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
-    if payload.image_rgba.is_some() {
-        return Err(capability_denied(
-            OHOS_PASTEBOARD_EXT,
-            "OH_UdsPixelMap requires OH_PixelmapNative bridge",
-        ));
-    }
+    validate_ohos_image_rgba_budget(payload)?;
     if let Some(b) = bridge {
         return b.write_payload(payload);
     }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
     {
+        if payload.image_rgba.is_some() {
+            return Err(capability_denied(
+                OHOS_PASTEBOARD_EXT,
+                "OH_UdsPixelMap requires OH_PixelmapNative bridge",
+            ));
+        }
         crate::harmonyos::ffi::ohos_write_pasteboard_payload(payload)
     }
     #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
@@ -397,9 +418,25 @@ mod tests {
             image_rgba: Some(ImageBuffer::new(1, 1, vec![255, 0, 0, 255])),
             file_uris: Vec::new(),
         };
+        // Bridged image_rgba validates and round-trips losslessly.
+        write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, Some(&mock)).unwrap();
+        assert_eq!(
+            read_pasteboard_payload_with(HarmonyFormFactor::Mobile, Some(&mock)).unwrap(),
+            img
+        );
+        // Unattached non-OHOS image write remains honest CapabilityDenied.
         assert!(matches!(
-            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, Some(&mock)),
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, None),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+        // Oversized image (> MAX_CLIPBOARD_BYTES) rejected even with bridge.
+        let huge_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(1025, 1025, vec![0; 1025 * 1025 * 4])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &huge_img, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
         ));
         // NUL in plain_text/html and control chars in file_uris + oversized payloads rejected.
         let nul_plain = ClipboardPayload::from_plain_text("bad\0text");

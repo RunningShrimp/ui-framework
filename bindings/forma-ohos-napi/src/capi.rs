@@ -18,8 +18,13 @@ use std::ptr;
 use std::slice;
 use std::sync::{Mutex, PoisonError};
 
-use forma_kernel::{ColorScheme, ContrastMode};
-use forma_platform::harmonyos::{HarmonyFormFactor, MAX_CONTINUITY_BYTES, validate_ime_commit_v3};
+use forma_kernel::{
+    ColorScheme, ContrastMode, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    MAX_CLIPBOARD_URI_BYTES, MAX_TOUCH_POINTS,
+};
+use forma_platform::harmonyos::{
+    HarmonyFormFactor, MAX_CONTINUITY_BYTES, OhosTouchPoint, validate_ime_commit_v3,
+};
 use forma_runtime::ThemeAppearance;
 
 const ERR_NULL_PTR: i32 = -1;
@@ -81,6 +86,34 @@ pub type FormaOhosNodeContentSyncFn = FormaOhosNodeContentMountFn;
 /// Host callback unmounting a previously mounted `ArkUI_NodeContent` view.
 pub type FormaOhosNodeContentUnmountFn =
     unsafe extern "C" fn(content_handle: u64, window_id: u64, view_id: u64) -> i32;
+
+/// 20 bytes, align 4, zero implicit padding (`SPEC-V6-03-R2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FormaOhosTouchPoint {
+    /// Unique finger/pointer contact ID.
+    pub pointer_id: u32,
+    /// X coordinate in render/logical space.
+    pub x: f32,
+    /// Y coordinate in render/logical space.
+    pub y: f32,
+    /// Normalized contact pressure (validated finite, clamped to `0.0..=1.0`).
+    pub pressure: f32,
+    /// Touch phase (`0 = down`, `1 = move`, `2 = up`, `3 = cancel`).
+    pub kind: u8,
+    /// Explicit padding bytes for stable 4-byte alignment.
+    pub reserved: [u8; 3],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FormaOhosTouchPoint>() == 20);
+    assert!(core::mem::align_of::<FormaOhosTouchPoint>() == 4);
+    assert!(core::mem::offset_of!(FormaOhosTouchPoint, pointer_id) == 0);
+    assert!(core::mem::offset_of!(FormaOhosTouchPoint, x) == 4);
+    assert!(core::mem::offset_of!(FormaOhosTouchPoint, y) == 8);
+    assert!(core::mem::offset_of!(FormaOhosTouchPoint, pressure) == 12);
+    assert!(core::mem::offset_of!(FormaOhosTouchPoint, kind) == 16);
+};
 
 /// `3 * sizeof(usize)`, zero implicit padding. All 3 slots must be non-null to register.
 #[repr(C)]
@@ -925,6 +958,255 @@ pub unsafe extern "C" fn forma_ohos_node_content_sync(
         z_order,
         hidden,
     )
+}
+
+/// Forward an OHOS axis/scroll delta event to a live session (`0` on success, `< 0` on error).
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_axis(
+    session_id: u32,
+    delta_x: f32,
+    delta_y: f32,
+) -> i32 {
+    if !delta_x.is_finite() || !delta_y.is_finite() {
+        return ERR_INVALID_ARG;
+    }
+    match crate::dispatch_axis(session_id, delta_x, delta_y) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Forward an OHOS pointer hover state event to a live session (`0` on success, `< 0` on error).
+///
+/// `is_hover`: `0` = exit hover, `1` = enter/active hover.
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_hover(
+    session_id: u32,
+    is_hover: u8,
+    x: f32,
+    y: f32,
+) -> i32 {
+    let Some(hovering) = decode_bool_flag(is_hover) else {
+        return ERR_INVALID_ARG;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return ERR_INVALID_ARG;
+    }
+    match crate::dispatch_hover(session_id, hovering, x, y) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Forward a batch of OHOS multi-touch points preserving `pointer_id` and `pressure`.
+///
+/// # Safety
+/// `points_ptr` must be valid for reads of `count` initialized [`FormaOhosTouchPoint`] entries
+/// for the duration of this call. Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_pointer_batch(
+    session_id: u32,
+    points_ptr: *const FormaOhosTouchPoint,
+    count: usize,
+) -> i32 {
+    if points_ptr.is_null() {
+        return ERR_NULL_PTR;
+    }
+    if !points_ptr.is_aligned() {
+        return ERR_INVALID_ARG;
+    }
+    if count == 0 || count > MAX_TOUCH_POINTS {
+        return ERR_INVALID_ARG;
+    }
+    let Some(byte_len) = count.checked_mul(core::mem::size_of::<FormaOhosTouchPoint>()) else {
+        return ERR_OVERFLOW;
+    };
+    if byte_len > isize::MAX as usize {
+        return ERR_OVERFLOW;
+    }
+    // SAFETY: `points_ptr` was checked non-null and aligned, `0 < count <= MAX_TOUCH_POINTS`,
+    // `count * size_of::<FormaOhosTouchPoint>() <= isize::MAX`, and caller guarantees readability.
+    let raw = unsafe { slice::from_raw_parts(points_ptr, count) };
+    let mut converted = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if !pt.x.is_finite() || !pt.y.is_finite() || !pt.pressure.is_finite() || pt.kind > 3 {
+            return ERR_INVALID_ARG;
+        }
+        converted.push(OhosTouchPoint {
+            pointer_id: pt.pointer_id,
+            x: pt.x,
+            y: pt.y,
+            pressure: pt.pressure.clamp(0.0, 1.0),
+            kind: pt.kind,
+        });
+    }
+    match crate::dispatch_pointer_batch(session_id, &converted) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Validate and store an RGBA8 image buffer in the session clipboard slot (`0` on success, `< 0` on error).
+///
+/// Enforces non-zero dimensions `<= MAX_CLIPBOARD_IMAGE_DIM`, checked `width * height * 4 <= MAX_CLIPBOARD_BYTES`,
+/// and exact `rgba_len == width * height * 4`.
+///
+/// # Safety
+/// `rgba_ptr` must point to at least `rgba_len` readable bytes for the duration of this call.
+/// Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_clipboard_set_image_rgba(
+    session_id: u32,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> i32 {
+    if rgba_ptr.is_null() {
+        return ERR_NULL_PTR;
+    }
+    if width == 0 || height == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return ERR_OVERFLOW;
+    };
+    if expected > MAX_CLIPBOARD_BYTES {
+        return ERR_OVERFLOW;
+    }
+    if width > MAX_CLIPBOARD_IMAGE_DIM || height > MAX_CLIPBOARD_IMAGE_DIM {
+        return ERR_INVALID_ARG;
+    }
+    if rgba_len != expected || rgba_len > isize::MAX as usize {
+        return ERR_INVALID_ARG;
+    }
+    // SAFETY: `rgba_ptr` is non-null, `rgba_len == expected <= MAX_CLIPBOARD_BYTES <= isize::MAX`,
+    // and caller guarantees `rgba_len` readable bytes.
+    let bytes = unsafe { slice::from_raw_parts(rgba_ptr, rgba_len) };
+    match crate::clipboard_set_image_rgba(session_id, width, height, bytes) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Read the session clipboard RGBA8 image into `out_buf`, writing `(width, height)` on success.
+///
+/// Pass `(null, 0)` for `out_buf`/`out_cap` to query required byte length without copying.
+/// Returns `0` when no image is stored (`out_w = 0, out_h = 0`), or negative error codes
+/// without mutating output buffers on error.
+///
+/// # Safety
+/// `out_w` and `out_h` must be aligned, non-overlapping writable pointers to `u32`.
+/// When `out_buf` is non-null, it must be writable for `out_cap` bytes.
+/// Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_clipboard_get_image_rgba(
+    session_id: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> i64 {
+    if out_w.is_null() || out_h.is_null() || (out_buf.is_null() && out_cap > 0) {
+        return i64::from(ERR_NULL_PTR);
+    }
+    if out_cap > isize::MAX as usize {
+        return i64::from(ERR_INVALID_ARG);
+    }
+    let maybe_img = match crate::clipboard_get_image_rgba(session_id) {
+        Ok(img) => img,
+        Err(_) => return i64::from(ERR_RUNTIME),
+    };
+    let Some(img) = maybe_img else {
+        // SAFETY: `out_w` and `out_h` were verified non-null and caller guarantees valid writable pointers.
+        unsafe {
+            ptr::write(out_w, 0);
+            ptr::write(out_h, 0);
+        }
+        return 0;
+    };
+    let req = match i64::try_from(img.rgba.len()) {
+        Ok(n) => n,
+        Err(_) => return i64::from(ERR_OVERFLOW),
+    };
+    if out_buf.is_null() {
+        // SAFETY: `out_w` and `out_h` were verified non-null and caller guarantees valid writable pointers.
+        unsafe {
+            ptr::write(out_w, img.width);
+            ptr::write(out_h, img.height);
+        }
+        return req;
+    }
+    let written = match copy_to_out_buf(&img.rgba, out_buf, out_cap) {
+        Ok(n) => n,
+        Err(code) => return i64::from(code),
+    };
+    // SAFETY: `out_w` and `out_h` were verified non-null and caller guarantees distinct writable pointers.
+    unsafe {
+        ptr::write(out_w, img.width);
+        ptr::write(out_h, img.height);
+    }
+    written
+}
+
+/// Validate a UDMF drop payload honestly without claiming `UDMF_DRAG_DROP` on `Pc2In1`.
+///
+/// Null pointers with `len == 0` are treated as absent. Returns `0` when valid, `-1` for null
+/// pointer with non-zero length, `-2` for invalid/oversized/non-finite/NUL payload, or `-7` for
+/// invalid UTF-8.
+///
+/// # Safety
+/// When `text_len > 0`, `text_ptr` must point to at least `text_len` readable bytes.
+/// When `uri_len > 0`, `uri_ptr` must point to at least `uri_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_udmf_validate_payload(
+    text_ptr: *const u8,
+    text_len: usize,
+    uri_ptr: *const u8,
+    uri_len: usize,
+    x: f32,
+    y: f32,
+) -> i32 {
+    if !x.is_finite() || !y.is_finite() {
+        return ERR_INVALID_ARG;
+    }
+    let text = if text_len == 0 {
+        None
+    } else {
+        let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+            Ok(slice) => slice,
+            Err(code) => return code,
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return ERR_INVALID_UTF8;
+        };
+        Some(s.to_owned())
+    };
+    let uri = if uri_len == 0 {
+        None
+    } else {
+        let bytes = match validate_read_slice(uri_ptr, uri_len, MAX_CLIPBOARD_URI_BYTES) {
+            Ok(slice) => slice,
+            Err(code) => return code,
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return ERR_INVALID_UTF8;
+        };
+        Some(s.to_owned())
+    };
+    match crate::udmf_validate_payload(text, uri, x, y) {
+        Ok(()) => 0,
+        Err(_) => ERR_INVALID_ARG,
+    }
 }
 
 /// Forward a native `ArkUI_NodeContent` unmount request to the registered host hook.
@@ -2019,6 +2301,249 @@ mod tests {
 
             assert_eq!(forma_ohos_session_on_back_press(sid), 0);
             assert_eq!(forma_ohos_session_on_back_press(u32::MAX), ERR_RUNTIME);
+            assert_eq!(forma_ohos_session_close(sid), 0);
+        }
+    }
+
+    #[test]
+    fn capi_v3_extensions_reject_null_and_preserve_error_codes() {
+        const RETIRED_PANIC_CODE: i32 = -6;
+        assert_eq!(ERR_INVALID_UTF8, -7);
+        assert_eq!(FORMA_OHOS_ERR_ABI_MISMATCH, -10);
+        assert_eq!(forma_ohos_abi_version(), 3);
+
+        // SAFETY: Test passes valid stack/heap pointers and explicit null/bounds guards.
+        unsafe {
+            let sid_raw = forma_ohos_session_create(320, 240, 0xCAFE);
+            assert!(sid_raw > 0);
+            let sid = u32::try_from(sid_raw).unwrap();
+            assert_eq!(forma_ohos_session_mount_demo(sid, 0), 0);
+
+            // Axis & Hover validation + dispatch.
+            assert_eq!(
+                forma_ohos_session_on_axis(sid, f32::NAN, 1.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_axis(sid, 1.0, f32::INFINITY),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(forma_ohos_session_on_axis(sid, 2.5, -10.0), 0);
+            assert_eq!(forma_ohos_session_on_axis(u32::MAX, 1.0, 1.0), ERR_RUNTIME);
+
+            assert_eq!(
+                forma_ohos_session_on_hover(sid, 2, 10.0, 20.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_hover(sid, 1, f32::NAN, 20.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(forma_ohos_session_on_hover(sid, 1, 12.0, 24.0), 0);
+            assert_eq!(forma_ohos_session_on_hover(sid, 0, 12.0, 24.0), 0);
+            assert_eq!(
+                forma_ohos_session_on_hover(u32::MAX, 1, 0.0, 0.0),
+                ERR_RUNTIME
+            );
+
+            // Multi-touch pointer_batch validation + round-trip.
+            assert_eq!(
+                forma_ohos_session_pointer_batch(sid, ptr::null(), 1),
+                ERR_NULL_PTR
+            );
+            let pts = [
+                FormaOhosTouchPoint {
+                    pointer_id: 1,
+                    x: 10.0,
+                    y: 20.0,
+                    pressure: 1.4,
+                    kind: 0,
+                    reserved: [0; 3],
+                },
+                FormaOhosTouchPoint {
+                    pointer_id: 2,
+                    x: 80.0,
+                    y: 90.0,
+                    pressure: -0.2,
+                    kind: 1,
+                    reserved: [0; 3],
+                },
+            ];
+            assert_eq!(
+                forma_ohos_session_pointer_batch(sid, pts.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_pointer_batch(
+                    sid,
+                    pts.as_ptr(),
+                    forma_kernel::MAX_TOUCH_POINTS + 1
+                ),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_pointer_batch(sid, pts.as_ptr(), pts.len()),
+                0
+            );
+            let bad_pt = [FormaOhosTouchPoint {
+                pointer_id: 3,
+                x: 10.0,
+                y: 20.0,
+                pressure: f32::NAN,
+                kind: 0,
+                reserved: [0; 3],
+            }];
+            assert_eq!(
+                forma_ohos_session_pointer_batch(sid, bad_pt.as_ptr(), 1),
+                ERR_INVALID_ARG
+            );
+
+            // Clipboard image_rgba validation + round-trip.
+            let img = [255u8, 0, 128, 255, 10, 20, 30, 255];
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(sid, 2, 1, ptr::null(), img.len()),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(sid, 0, 1, img.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(sid, 2, 1, img.as_ptr(), 4),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(
+                    sid,
+                    u32::MAX,
+                    u32::MAX,
+                    img.as_ptr(),
+                    img.len()
+                ),
+                ERR_OVERFLOW
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(
+                    sid,
+                    1025,
+                    1025,
+                    img.as_ptr(),
+                    img.len()
+                ),
+                ERR_OVERFLOW
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_set_image_rgba(sid, 2, 1, img.as_ptr(), img.len()),
+                0
+            );
+
+            let mut out_w = 0u32;
+            let mut out_h = 0u32;
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    ptr::null_mut(),
+                    8,
+                    &mut out_w,
+                    &mut out_h
+                ),
+                i64::from(ERR_NULL_PTR)
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut out_h
+                ),
+                i64::from(ERR_NULL_PTR)
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    ptr::null_mut(),
+                    0,
+                    &mut out_w,
+                    &mut out_h
+                ),
+                8
+            );
+            assert_eq!((out_w, out_h), (2, 1));
+            let mut short_buf = [0xAAu8; 4];
+            let mut sw = 99u32;
+            let mut sh = 99u32;
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    short_buf.as_mut_ptr(),
+                    short_buf.len(),
+                    &mut sw,
+                    &mut sh
+                ),
+                i64::from(ERR_BUFFER_TOO_SMALL)
+            );
+            assert_eq!((sw, sh), (99, 99));
+            assert!(short_buf.iter().all(|&b| b == 0xAA));
+            let mut out_buf = [0u8; 8];
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut out_w,
+                    &mut out_h
+                ),
+                8
+            );
+            assert_eq!(out_buf, img);
+            assert_eq!((out_w, out_h), (2, 1));
+
+            // UDMF payload validation helper (honest: does not claim UDMF_DRAG_DROP capability).
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(ptr::null(), 4, ptr::null(), 0, 0.0, 0.0),
+                ERR_NULL_PTR
+            );
+            let bad_utf8 = [0xFFu8, 0xFEu8];
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(
+                    bad_utf8.as_ptr(),
+                    bad_utf8.len(),
+                    ptr::null(),
+                    0,
+                    0.0,
+                    0.0
+                ),
+                ERR_INVALID_UTF8
+            );
+            let text = b"drag";
+            let uri = b"file:///tmp/demo.txt";
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(
+                    text.as_ptr(),
+                    text.len(),
+                    uri.as_ptr(),
+                    uri.len(),
+                    10.0,
+                    20.0
+                ),
+                0
+            );
+            let codes = [
+                forma_ohos_session_on_axis(sid, f32::NAN, 0.0),
+                forma_ohos_session_pointer_batch(sid, ptr::null(), 1),
+                forma_ohos_session_clipboard_set_image_rgba(sid, 1025, 1025, img.as_ptr(), 8),
+                forma_ohos_udmf_validate_payload(
+                    bad_utf8.as_ptr(),
+                    bad_utf8.len(),
+                    ptr::null(),
+                    0,
+                    0.0,
+                    0.0,
+                ),
+                forma_ohos_abi_handshake(2),
+            ];
+            assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
             assert_eq!(forma_ohos_session_close(sid), 0);
         }
     }
