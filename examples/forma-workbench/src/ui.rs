@@ -950,6 +950,22 @@ impl WorkbenchApp {
         self.sync_shell()
     }
 
+    /// Forward OS glass-opacity preference (`0.0..=1.0`) into both preview and shell engines.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `opacity` is non-finite or outside `0.0..=1.0`.
+    pub fn set_glass_opacity(&mut self, opacity: f32) -> Result<(), FormaError> {
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("glass_opacity must be finite and within 0.0..=1.0"),
+            });
+        }
+        let mut addons = self.preview.addons();
+        addons.glass_opacity = Some(opacity);
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
     /// Apply theme mode, reduced-motion, and dynamic accent together in one rebuild/sync pass.
     ///
     /// # Errors

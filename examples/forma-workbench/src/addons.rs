@@ -1080,6 +1080,8 @@ pub struct AddonState {
     pub dynamic_accent: Option<[u8; 4]>,
     /// OS reduced-motion preference (`EI-05`).
     pub reduced_motion: bool,
+    /// Optional OS glass-opacity override (`0.0..=1.0`); `None` keeps `AdaptiveEnvironment` default.
+    pub glass_opacity: Option<f32>,
 }
 
 impl Default for AddonState {
@@ -1097,6 +1099,7 @@ impl Default for AddonState {
             alignment: AlignmentOption::Center,
             dynamic_accent: None,
             reduced_motion: false,
+            glass_opacity: None,
         }
     }
 }
@@ -1178,6 +1181,12 @@ impl AddonState {
             theme.focus_style.color = opaque_accent;
         }
         env.reduced_motion = self.reduced_motion;
+        if let Some(opacity) = self.glass_opacity
+            && opacity.is_finite()
+            && (0.0..=1.0).contains(&opacity)
+        {
+            env.glass_opacity = opacity;
+        }
         if self.reduced_motion {
             theme.tokens.motion.standard_ms = 0;
             theme.tokens.motion.emphasized_ms = 0;

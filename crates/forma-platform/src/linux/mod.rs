@@ -68,13 +68,15 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
 /// Bounded FIFO capacity for queued Linux appearance preference updates (matches Win32 `MAX_ENV_EVENT_QUEUE`).
 pub const MAX_APPEARANCE_EVENT_QUEUE: usize = 256;
 
-/// Appearance preference update surfaced by Wayland/X11 from `org.freedesktop.appearance` (`SPEC-V5-04-R2`).
+/// Appearance preference update surfaced by Wayland/X11 from `org.freedesktop.appearance` (`SPEC-V5-04-R2`, `SPEC-V6-04-R4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinuxAppearanceEvent {
     /// OS light/dark preference changed.
     ColorSchemeChanged(forma_kernel::ColorScheme),
     /// OS high-contrast preference changed.
     ContrastModeChanged(forma_kernel::ContrastMode),
+    /// OS reduced-motion preference changed.
+    ReducedMotionChanged(bool),
 }
 
 /// Shared deduplicating cache + bounded drop-oldest FIFO for Linux surfaces (`ADR-017`).
@@ -82,6 +84,7 @@ pub enum LinuxAppearanceEvent {
 pub(crate) struct LinuxAppearanceState {
     color_scheme: Option<forma_kernel::ColorScheme>,
     contrast: Option<forma_kernel::ContrastMode>,
+    reduced_motion: Option<bool>,
     pending: std::collections::VecDeque<LinuxAppearanceEvent>,
 }
 
@@ -97,6 +100,11 @@ impl LinuxAppearanceState {
         Option<forma_kernel::ContrastMode>,
     ) {
         (self.color_scheme, self.contrast)
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn reduced_motion(&self) -> Option<bool> {
+        self.reduced_motion
     }
 
     #[cfg(any(
@@ -148,6 +156,23 @@ impl LinuxAppearanceState {
         true
     }
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub(crate) fn record_reduced_motion(&mut self, reduced: bool) -> bool {
+        if self.reduced_motion == Some(reduced) {
+            return false;
+        }
+        self.reduced_motion = Some(reduced);
+        self.push_bounded(LinuxAppearanceEvent::ReducedMotionChanged(reduced));
+        true
+    }
+
     #[cfg(all(
         target_os = "linux",
         not(target_env = "ohos"),
@@ -179,6 +204,9 @@ impl LinuxAppearanceState {
         match event {
             portal::PortalAppearanceEvent::ColorScheme(scheme) => self.record_color_scheme(scheme),
             portal::PortalAppearanceEvent::Contrast(contrast) => self.record_contrast(contrast),
+            portal::PortalAppearanceEvent::ReducedMotion(reduced) => {
+                self.record_reduced_motion(reduced)
+            }
         }
     }
 
@@ -316,6 +344,7 @@ mod tests {
 
         let mut st = LinuxAppearanceState::new();
         assert_eq!(st.current(), (None, None));
+        assert_eq!(st.reduced_motion(), None);
         assert!(st.take_events().is_empty());
 
         assert!(st.record_color_scheme(ColorScheme::Dark));
@@ -324,10 +353,13 @@ mod tests {
         assert!(st.record_contrast(ContrastMode::Standard));
         assert!(!st.record_contrast(ContrastMode::Standard));
         assert!(st.record_contrast(ContrastMode::High));
+        assert!(st.record_reduced_motion(true));
+        assert!(!st.record_reduced_motion(true));
         assert_eq!(
             st.current(),
             (Some(ColorScheme::Light), Some(ContrastMode::High))
         );
+        assert_eq!(st.reduced_motion(), Some(true));
         assert_eq!(
             st.take_events(),
             vec![
@@ -335,6 +367,7 @@ mod tests {
                 LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Light),
                 LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::Standard),
                 LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::High),
+                LinuxAppearanceEvent::ReducedMotionChanged(true),
             ]
         );
         assert!(st.take_events().is_empty());

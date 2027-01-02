@@ -401,6 +401,7 @@ pub struct WaylandWindowSurface {
     pending_tray_removals: Arc<Mutex<Vec<u64>>>,
     pending_hotkey_removals: Arc<Mutex<Vec<u64>>>,
     pending_hotkey_triggers: VecDeque<u64>,
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     #[cfg_attr(
         not(all(
             target_os = "linux",
@@ -496,6 +497,7 @@ impl WaylandWindowSurface {
             pending_tray_removals: Arc::new(Mutex::new(Vec::new())),
             pending_hotkey_removals: Arc::new(Mutex::new(Vec::new())),
             pending_hotkey_triggers: VecDeque::new(),
+            pending_shell_events: VecDeque::new(),
             next_shell_id: 1,
         }
     }
@@ -558,6 +560,11 @@ impl WaylandWindowSurface {
                 return;
             };
             self.appearance.record_snapshot(snapshot);
+            if let Ok(Some(reduced)) =
+                crate::linux::portal::read_reduced_motion_setting_until(deadline)
+            {
+                self.appearance.record_reduced_motion(reduced);
+            }
             if let Ok(listener) =
                 crate::linux::portal::PortalAppearanceListener::connect_from_env_until(deadline)
             {
@@ -620,6 +627,12 @@ impl WaylandWindowSurface {
         Option<forma_kernel::ContrastMode>,
     ) {
         self.appearance.current()
+    }
+
+    /// Returns the latest cached `reduced-motion` from `org.freedesktop.appearance` (`None` if absent).
+    #[must_use]
+    pub fn reduced_motion(&self) -> Option<bool> {
+        self.appearance.reduced_motion()
     }
 
     /// Drains deduplicated Linux appearance preference events queued since the last call.
@@ -1842,6 +1855,10 @@ impl crate::shell::OsShell for WaylandWindowSurface {
             "Wayland outbound drag requires target_os=linux and feature linux-wayland",
         ))
     }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.pending_shell_events.drain(..).collect()
+    }
 }
 
 impl WaylandWindowSurface {
@@ -1885,8 +1902,25 @@ impl WaylandWindowSurface {
         feature = "linux-portal"
     ))]
     fn pump_tray_and_hotkey_events(&mut self) {
-        for client in self.tray_items.values() {
+        for (&tray_id, client) in &self.tray_items {
             for ev in client.take_events() {
+                let shell_ev = match &ev {
+                    crate::linux::tray::LinuxTrayEvent::Activate { .. } => {
+                        Some(crate::shell::ShellEvent::TrayActivated { tray_id })
+                    }
+                    crate::linux::tray::LinuxTrayEvent::MenuActivated { id } => {
+                        u64::try_from(*id).ok().filter(|v| *v > 0).map(|item_id| {
+                            crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(shell_ev) = shell_ev {
+                    if self.pending_shell_events.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
+                        let _ = self.pending_shell_events.pop_front();
+                    }
+                    self.pending_shell_events.push_back(shell_ev);
+                }
                 if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
                     let _ = self.pending_tray_events.pop_front();
                 }
@@ -1896,6 +1930,11 @@ impl WaylandWindowSurface {
         for (&id, hk) in &mut self.hotkey_items {
             let hits = hk.poll_activated();
             for _ in 0..hits {
+                if self.pending_shell_events.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
+                    let _ = self.pending_shell_events.pop_front();
+                }
+                self.pending_shell_events
+                    .push_back(crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id: id });
                 if self.pending_hotkey_triggers.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
                     let _ = self.pending_hotkey_triggers.pop_front();
                 }
