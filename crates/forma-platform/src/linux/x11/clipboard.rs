@@ -493,6 +493,10 @@ impl X11ClipboardState {
         max_wire_bytes: usize,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, FormaError> {
+        // Sync and discard any trailing `PropertyNotify` left on `(window, atoms.property)` by a
+        // prior transfer's `DeleteProperty` (terminator or error/timeout abort) so it cannot
+        // prematurely clear `awaiting_delete` on this transfer.
+        drain_stale_property_events(conn, window, atoms.property)?;
         conn.convert_selection(window, atoms.clipboard, target, atoms.property, 0)?;
         let mut deferred = VecDeque::new();
         let mut result_prop: Option<u32> = None;
@@ -544,6 +548,33 @@ impl X11ClipboardState {
         )?;
         Ok(Some(bytes))
     }
+}
+
+/// Performs a sync barrier and discards any queued `PropertyNotify` matching `(window, property)`,
+/// preserving all unrelated core events in original arrival order.
+fn drain_stale_property_events(
+    conn: &mut X11Connection,
+    window: u32,
+    property: u32,
+) -> Result<(), FormaError> {
+    conn.sync_input_focus()?;
+    conn.drain_available_nonblocking()?;
+    let mut deferred = VecDeque::new();
+    while let Some(pkt) = conn.pop_event() {
+        let code = pkt[0] & 0x7F;
+        if code == EV_PROPERTY_NOTIFY {
+            let ev_win = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+            let ev_prop = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            if ev_win == window && ev_prop == property {
+                continue;
+            }
+        }
+        push_bounded_deferred(&mut deferred, pkt);
+    }
+    for pkt in deferred.into_iter().rev() {
+        conn.requeue_event_front(pkt);
+    }
+    Ok(())
 }
 
 /// Reads an X11 selection property, completing bounded ICCCM inbound `INCR` transfers when the

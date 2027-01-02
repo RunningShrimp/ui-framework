@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -96,6 +96,7 @@ struct MockIncrScript {
     hint_bytes: u32,
     chunks: Vec<Vec<u8>>,
     send_terminator: bool,
+    delay_first_chunk: bool,
 }
 
 #[derive(Clone)]
@@ -140,6 +141,7 @@ struct MockConfig {
     translate_coords: Option<TranslateCoordsFn>,
     window_props: BTreeMap<(u32, String), (u32, Vec<u8>)>,
     incr_script: Option<MockIncrScript>,
+    incr_scripts: Arc<Mutex<VecDeque<MockIncrScript>>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,7 @@ fn read_exact_retry(
     stop: &AtomicBool,
     queued: Option<&Mutex<Vec<[u8; 32]>>>,
     queued_raw: Option<&Mutex<Vec<Vec<u8>>>>,
+    mut on_idle: impl FnMut(&mut UnixStream),
 ) -> bool {
     let mut off = 0;
     while off < buf.len() {
@@ -229,6 +232,7 @@ fn read_exact_retry(
                     if let Some(qr) = queued_raw {
                         flush_queued_raw_events(stream, qr);
                     }
+                    on_idle(stream);
                 }
                 continue;
             }
@@ -367,15 +371,15 @@ impl MockX11Server {
 
             // Setup request
             let mut hdr = [0u8; 12];
-            if !read_exact_retry(&mut stream, &mut hdr, &stop_flag, None, None) {
+            if !read_exact_retry(&mut stream, &mut hdr, &stop_flag, None, None, |_| {}) {
                 return;
             }
             let auth_name_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
             let auth_data_len = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
             let mut auth_name = vec![0u8; auth_name_len + pad4(auth_name_len)];
             let mut auth_data = vec![0u8; auth_data_len + pad4(auth_data_len)];
-            if !read_exact_retry(&mut stream, &mut auth_name, &stop_flag, None, None)
-                || !read_exact_retry(&mut stream, &mut auth_data, &stop_flag, None, None)
+            if !read_exact_retry(&mut stream, &mut auth_name, &stop_flag, None, None, |_| {})
+                || !read_exact_retry(&mut stream, &mut auth_data, &stop_flag, None, None, |_| {})
             {
                 return;
             }
@@ -410,20 +414,50 @@ impl MockX11Server {
             let randr_major = 140u8;
             let xi_major = 131u8;
             let mut get_prop_calls = 0usize;
-            let mut incr_active_prop: Option<(u32, u32, String, usize)> = None;
+            let mut incr_active_prop: Option<(u32, u32, String, usize, MockIncrScript)> = None;
             let mut incr_current_chunk: Option<Vec<u8>> = None;
+            let mut incr_pending_chunk: Option<(u32, u32, Vec<u8>, std::time::Instant)> = None;
             let mut incr_deleted = false;
 
             loop {
+                if let Some((_, _, _, ready_at)) = incr_pending_chunk.as_ref()
+                    && std::time::Instant::now() >= *ready_at
+                    && let Some((pw, pp, chunk, _)) = incr_pending_chunk.take()
+                {
+                    incr_current_chunk = Some(chunk);
+                    incr_deleted = false;
+                    let mut ev = [0u8; 32];
+                    ev[0] = 28; // PropertyNotify
+                    ev[4..8].copy_from_slice(&pw.to_le_bytes());
+                    ev[8..12].copy_from_slice(&pp.to_le_bytes());
+                    ev[16] = 0; // NewValue
+                    let _ = stream.write_all(&ev);
+                }
                 flush_queued_events(&mut stream, &cfg.queued_events);
                 flush_queued_raw_events(&mut stream, &cfg.queued_raw_events);
                 let mut req_hdr = [0u8; 4];
+                let mut flush_pending = |s: &mut UnixStream| {
+                    if let Some((_, _, _, ready_at)) = incr_pending_chunk.as_ref()
+                        && std::time::Instant::now() >= *ready_at
+                        && let Some((pw, pp, chunk, _)) = incr_pending_chunk.take()
+                    {
+                        incr_current_chunk = Some(chunk);
+                        incr_deleted = false;
+                        let mut ev = [0u8; 32];
+                        ev[0] = 28; // PropertyNotify
+                        ev[4..8].copy_from_slice(&pw.to_le_bytes());
+                        ev[8..12].copy_from_slice(&pp.to_le_bytes());
+                        ev[16] = 0; // NewValue
+                        let _ = s.write_all(&ev);
+                    }
+                };
                 if !read_exact_retry(
                     &mut stream,
                     &mut req_hdr,
                     &stop_flag,
                     Some(&cfg.queued_events),
                     Some(&cfg.queued_raw_events),
+                    &mut flush_pending,
                 ) {
                     return;
                 }
@@ -434,7 +468,7 @@ impl MockX11Server {
                     return;
                 }
                 let mut payload = vec![0u8; (len_words - 1) * 4];
-                if !read_exact_retry(&mut stream, &mut payload, &stop_flag, None, None) {
+                if !read_exact_retry(&mut stream, &mut payload, &stop_flag, None, None, |_| {}) {
                     return;
                 }
                 seq = seq.wrapping_add(1);
@@ -576,8 +610,7 @@ impl MockX11Server {
                             .unwrap()
                             .deleted_properties
                             .push((wid, prop_name.clone()));
-                        if let (Some(script), Some((iw, ip, iname, step))) =
-                            (&cfg.incr_script, incr_active_prop.as_mut())
+                        if let Some((iw, ip, iname, step, script)) = incr_active_prop.as_mut()
                             && *iw == wid
                             && *ip == prop
                             && *iname == prop_name
@@ -601,14 +634,27 @@ impl MockX11Server {
                                 None
                             };
                             if let Some(chunk) = next_data {
-                                incr_current_chunk = Some(chunk);
-                                incr_deleted = false;
-                                let mut ev = [0u8; 32];
-                                ev[0] = 28; // PropertyNotify
-                                ev[4..8].copy_from_slice(&wid.to_le_bytes());
-                                ev[8..12].copy_from_slice(&prop.to_le_bytes());
-                                ev[16] = 0; // NewValue
-                                let _ = stream.write_all(&ev);
+                                if *step == 1 && script.delay_first_chunk {
+                                    // Defer chunk 1 asynchronously so a client that wakes on a
+                                    // stale PropertyDelete + initial INCR NewValue hits ATOM_NONE.
+                                    incr_current_chunk = None;
+                                    incr_deleted = true;
+                                    incr_pending_chunk = Some((
+                                        wid,
+                                        prop,
+                                        chunk,
+                                        std::time::Instant::now() + Duration::from_millis(25),
+                                    ));
+                                } else {
+                                    incr_current_chunk = Some(chunk);
+                                    incr_deleted = false;
+                                    let mut ev = [0u8; 32];
+                                    ev[0] = 28; // PropertyNotify
+                                    ev[4..8].copy_from_slice(&wid.to_le_bytes());
+                                    ev[8..12].copy_from_slice(&prop.to_le_bytes());
+                                    ev[16] = 0; // NewValue
+                                    let _ = stream.write_all(&ev);
+                                }
                             } else {
                                 incr_current_chunk = None;
                                 incr_deleted = true;
@@ -636,17 +682,32 @@ impl MockX11Server {
                                 *guard.get("INCR").unwrap_or(&200),
                             )
                         };
-                        let (val_type, bytes_after, data) = if let Some(script) = &cfg.incr_script
-                            && (prop_name == "FORMA_CLIPBOARD" || prop_name == "CLIP_REPLY")
+                        let next_incr_script = if incr_current_chunk.is_none() && !incr_deleted {
+                            cfg.incr_scripts
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .or_else(|| cfg.incr_script.clone())
+                        } else {
+                            None
+                        };
+                        let (val_type, bytes_after, data) = if (prop_name == "FORMA_CLIPBOARD"
+                            || prop_name == "CLIP_REPLY")
+                            && (incr_current_chunk.is_some()
+                                || incr_deleted
+                                || next_incr_script.is_some())
                         {
                             if let Some(chunk) = incr_current_chunk.as_ref() {
                                 (utf8_atom, 0u32, chunk.clone())
                             } else if incr_deleted {
                                 // Property was deleted and no replacement chunk exists yet.
                                 (0u32, 0u32, Vec::new())
+                            } else if let Some(script) = next_incr_script {
+                                let hint = script.hint_bytes;
+                                incr_active_prop = Some((wid, prop, prop_name.clone(), 0, script));
+                                (incr_atom, 0u32, hint.to_le_bytes().to_vec())
                             } else {
-                                incr_active_prop = Some((wid, prop, prop_name.clone(), 0));
-                                (incr_atom, 0u32, script.hint_bytes.to_le_bytes().to_vec())
+                                (0u32, 0u32, Vec::new())
                             }
                         } else if let Some((ty, bytes)) =
                             cfg.window_props.get(&(wid, prop_name.clone()))
@@ -746,8 +807,13 @@ impl MockX11Server {
                         } else {
                             // Real X11 emits PropertyNotify(NewValue) for the initial INCR write
                             // strictly BEFORE SelectionNotify arrives.
-                            if cfg.incr_script.is_some() && sel_name == "CLIPBOARD" && prop != 0 {
+                            let has_incr = cfg.incr_script.is_some()
+                                || !cfg.incr_scripts.lock().unwrap().is_empty();
+                            if has_incr && sel_name == "CLIPBOARD" && prop != 0 {
+                                incr_current_chunk = None;
+                                incr_pending_chunk = None;
                                 incr_deleted = false;
+                                incr_active_prop = None;
                                 let mut pn = [0u8; 32];
                                 pn[0] = 28; // PropertyNotify
                                 pn[4..8].copy_from_slice(&req_win.to_le_bytes());
@@ -1307,6 +1373,7 @@ fn default_mock_config() -> MockConfig {
         translate_coords: None,
         window_props: BTreeMap::new(),
         incr_script: None,
+        incr_scripts: Arc::new(Mutex::new(VecDeque::new())),
     }
 }
 
@@ -3854,6 +3921,7 @@ fn x11_clipboard_inbound_incr() {
         hint_bytes: 18,
         chunks: vec![b"hello-".to_vec(), b"incr-".to_vec(), b"world!".to_vec()],
         send_terminator: true,
+        delay_first_chunk: false,
     });
     let srv = MockX11Server::start(cfg);
     let mut x11 = srv.connect();
@@ -3881,6 +3949,7 @@ fn x11_clipboard_inbound_incr() {
         hint_bytes: 0,
         chunks: vec![vec![b'a'; 16], vec![b'b'; 16]],
         send_terminator: true,
+        delay_first_chunk: false,
     });
     let ov_srv = MockX11Server::start(ov_cfg);
     let mut ov_x11 = ov_srv.connect();
@@ -3916,6 +3985,7 @@ fn x11_clipboard_inbound_incr() {
         hint_bytes: (MAX_CLIPBOARD_BYTES + 1) as u32,
         chunks: Vec::new(),
         send_terminator: false,
+        delay_first_chunk: false,
     });
     let hint_srv = MockX11Server::start(hint_cfg);
     let mut hint_x11 = hint_srv.connect();
@@ -3931,6 +4001,7 @@ fn x11_clipboard_inbound_incr() {
         hint_bytes: 12,
         chunks: vec![b"partial".to_vec()],
         send_terminator: false,
+        delay_first_chunk: false,
     });
     let ab_srv = MockX11Server::start(ab_cfg);
     let mut ab_x11 = ab_srv.connect();
@@ -3953,6 +4024,76 @@ fn x11_clipboard_inbound_incr() {
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "abandoned INCR timeout did not honor deadline"
+    );
+
+    // 5. Back-to-back INCR transfers on the SAME (window, property) with no intervening poll():
+    //    (a) valid INCR -> trailing PropertyDelete must not poison transfer 2's awaiting_delete;
+    //    (b) aborted oversized INCR -> trailing PropertyDelete/NewValue must not poison transfer 3.
+    let b2b_cfg = default_mock_config();
+    *b2b_cfg.incr_scripts.lock().unwrap() = VecDeque::from([
+        MockIncrScript {
+            hint_bytes: 5,
+            chunks: vec![b"fi".to_vec(), b"rst".to_vec()],
+            send_terminator: true,
+            delay_first_chunk: false,
+        },
+        MockIncrScript {
+            hint_bytes: 6,
+            chunks: vec![b"sec".to_vec(), b"ond".to_vec()],
+            send_terminator: true,
+            delay_first_chunk: true,
+        },
+        MockIncrScript {
+            hint_bytes: 0,
+            chunks: vec![vec![b'x'; 16], vec![b'y'; 16]],
+            send_terminator: true,
+            delay_first_chunk: false,
+        },
+        MockIncrScript {
+            hint_bytes: 5,
+            chunks: vec![b"th".to_vec(), b"ird".to_vec()],
+            send_terminator: true,
+            delay_first_chunk: true,
+        },
+    ]);
+    let b2b_srv = MockX11Server::start(b2b_cfg);
+    let mut b2b_x11 = b2b_srv.connect();
+    let b2b_id = b2b_x11.open(&WindowSpec::new("IncrB2b", 16, 16)).unwrap();
+    let b2b_wid = b2b_x11.window_xid(b2b_id).unwrap();
+    let b2b_atoms = super::clipboard::ClipboardAtoms::intern(b2b_x11.conn_mut()).unwrap();
+    let mut b2b_clip = super::clipboard::X11ClipboardState::new();
+    // (a) valid -> valid immediately without poll().
+    assert_eq!(
+        b2b_x11.request_clipboard_text().unwrap().as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        b2b_x11.request_clipboard_text().unwrap().as_deref(),
+        Some("second")
+    );
+    // (b) aborted oversized -> valid immediately without poll().
+    assert!(matches!(
+        b2b_clip.request_text_bounded(
+            b2b_x11.conn_mut(),
+            b2b_atoms,
+            b2b_wid,
+            24,
+            Duration::from_millis(200),
+        ),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(
+        b2b_clip
+            .request_text_bounded(
+                b2b_x11.conn_mut(),
+                b2b_atoms,
+                b2b_wid,
+                1024,
+                Duration::from_millis(200),
+            )
+            .unwrap()
+            .as_deref(),
+        Some("third")
     );
 }
 
