@@ -484,26 +484,36 @@ export default class EntryAbility extends UIAbility {
   }
 
   private syncDisplayDensity(changedDisplayId?: number): void {
-    let targetDisplayId: number | undefined = changedDisplayId;
-    if (targetDisplayId === undefined && this.mainWindow) {
-      try {
-        targetDisplayId = this.mainWindow.getWindowProperties().displayId;
-      } catch (err) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties displayId failed: %{public}s', String(err));
-      }
+    if (!this.mainWindow) {
+      return;
     }
+    let mainDisplayId: number | undefined = undefined;
+    try {
+      mainDisplayId = this.mainWindow.getWindowProperties().displayId;
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties displayId failed: %{public}s', String(err));
+      return;
+    }
+    if (mainDisplayId === undefined || !Number.isFinite(mainDisplayId)) {
+      return;
+    }
+    if (changedDisplayId !== undefined && changedDisplayId !== mainDisplayId) {
+      return;
+    }
+    const epoch: number = this.windowStageEpoch;
     display.getAllDisplays().then((displays) => {
-      if (!displays || displays.length === 0) {
+      if (!this.mainWindow || this.windowStageEpoch !== epoch || !displays || displays.length === 0) {
         return;
       }
-      let matched = displays[0];
-      if (targetDisplayId !== undefined) {
-        for (let i = 0; i < displays.length; i += 1) {
-          if (displays[i].id === targetDisplayId) {
-            matched = displays[i];
-            break;
-          }
+      let matched: display.Display | undefined = undefined;
+      for (let i = 0; i < displays.length; i += 1) {
+        if (displays[i].id === mainDisplayId) {
+          matched = displays[i];
+          break;
         }
+      }
+      if (!matched) {
+        return;
       }
       const densityPixels = matched.densityPixels;
       if (!Number.isFinite(densityPixels) || densityPixels <= 0) {
@@ -512,8 +522,10 @@ export default class EntryAbility extends UIAbility {
       if (this.lastDensityPixels === densityPixels) {
         return;
       }
-      this.lastDensityPixels = densityPixels;
       const ok = formaHost.onDisplayScale(densityPixels);
+      if (ok) {
+        this.lastDensityPixels = densityPixels;
+      }
       hilog.warn(
         LOG_DOMAIN,
         LOG_TAG,
