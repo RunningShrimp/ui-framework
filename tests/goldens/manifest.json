@@ -352,16 +352,16 @@
     },
     "ios-sim/sim/default": {
       "backend": "sim",
-      "capture_host": null,
+      "capture_host": "macos-aarch64",
       "color_space": "srgb",
       "dpr": 1.0,
       "height": 240,
-      "path": null,
+      "path": "ios-sim/sim/default.png",
       "platform": "ios-sim",
-      "renderer": "none",
+      "renderer": "metal-sim",
       "scene": "default",
-      "sha256": null,
-      "status": "PENDING-CI-REMOTE",
+      "sha256": "50f610b54a776dc81621063d57b5139b065b103a8506b577176da3a25e04de20",
+      "status": "verified",
       "width": 320
     },
     "linux-wayland/cpu/backdrop_blur": {
@@ -1081,7 +1081,7 @@
       "gpu_driver": "metal-sim",
       "os": "ios",
       "runner": "macos-latest",
-      "status": "PENDING-CI-REMOTE"
+      "status": "verified"
     },
     "linux-wayland": {
       "arch": "x86_64",
