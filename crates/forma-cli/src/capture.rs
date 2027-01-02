@@ -69,6 +69,8 @@ pub const KNOWN_PLATFORMS: &[&str] = &[
     "web-chromium",
     "ios-sim",
     "android-emu",
+    "harmonyos-pc",
+    "harmonyos-mobile",
 ];
 const WIDE_COLOR_PRECISION_NOTE: &str = "PNG stores 8-bit sRGB tone-mapped/gamut-mapped projection; unclamped FP16 headroom verified by Task 2 GPU test";
 
@@ -4083,5 +4085,60 @@ mod tests {
             (640, 480)
         );
         assert_eq!(dpr_frame.buffer.rgba.len(), 640 * 480 * 4);
+    }
+
+    #[test]
+    fn manifest_includes_harmonyos_pc_and_mobile_slots() {
+        for platform in ["harmonyos-pc", "harmonyos-mobile"] {
+            assert!(
+                KNOWN_PLATFORMS.contains(&platform),
+                "KNOWN_PLATFORMS must contain `{platform}`"
+            );
+        }
+
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/goldens/manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let manifest: Value = serde_json::from_str(&raw).unwrap();
+
+        let platforms = manifest["platforms"].as_object().unwrap();
+        let entries = manifest["entries"].as_object().unwrap();
+
+        for (platform, expected_runner) in [
+            ("harmonyos-pc", "self-hosted,ohos,pc-2in1"),
+            ("harmonyos-mobile", "self-hosted,ohos,mobile"),
+        ] {
+            let plat_obj = platforms
+                .get(platform)
+                .unwrap_or_else(|| panic!("manifest .platforms missing `{platform}`"));
+            assert_eq!(
+                plat_obj["status"],
+                Value::String("PENDING-CI-REMOTE".into())
+            );
+            assert_eq!(plat_obj["os"], Value::String("harmonyos".into()));
+            assert_eq!(plat_obj["arch"], Value::String("aarch64".into()));
+            assert_eq!(plat_obj["gpu_driver"], Value::String("oh-vulkan".into()));
+            assert_eq!(plat_obj["runner"], Value::String(expected_runner.into()));
+
+            let expected_keys = expected_entry_keys_for_platform(platform);
+            assert_eq!(expected_keys.len(), CPU_GPU_SCENES.len() * 2);
+            for key in expected_keys {
+                let entry = entries
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("manifest .entries missing `{key}`"));
+                let scene = entry["scene"].as_str().unwrap();
+                let meta = scene_metadata(scene);
+                assert_eq!(entry["platform"], Value::String(platform.into()));
+                assert_eq!(entry["status"], Value::String("PENDING-CI-REMOTE".into()));
+                assert_eq!(entry["path"], Value::Null);
+                assert_eq!(entry["sha256"], Value::Null);
+                assert_eq!(entry["capture_host"], Value::Null);
+                assert_eq!(entry["width"], Value::from(meta.width));
+                assert_eq!(entry["height"], Value::from(meta.height));
+                assert_eq!(entry["dpr"], Value::from(f64::from(meta.dpr)));
+                assert_eq!(entry["color_space"], Value::String(meta.color_space.into()));
+            }
+        }
     }
 }

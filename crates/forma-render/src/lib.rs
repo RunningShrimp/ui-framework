@@ -13,6 +13,80 @@ pub mod cache;
 #[cfg(feature = "std")]
 pub use cache::ByteBudgetLru;
 
+/// Validates SFNT/TTC font headers and table directory bounds (`SPEC-V6-03-R4`).
+///
+/// Prevents downstream `skrifa::FontRef::from_index` panics and rejects malformed deferred font
+/// registrations before mutating surface or GPU caches.
+#[must_use]
+pub fn is_valid_font_bytes(bytes: &[u8], font_index: u32) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let tag = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if &tag == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let Some(entry_end) = 12usize.checked_add((num_fonts as usize).saturating_mul(4)) else {
+            return false;
+        };
+        if font_index >= num_fonts || bytes.len() < entry_end {
+            return false;
+        }
+        let off_pos = 12 + (font_index as usize) * 4;
+        let sub_off = u32::from_be_bytes([
+            bytes[off_pos],
+            bytes[off_pos + 1],
+            bytes[off_pos + 2],
+            bytes[off_pos + 3],
+        ]) as usize;
+        return is_valid_sfnt_offset_table(bytes, sub_off);
+    }
+    font_index == 0 && is_valid_sfnt_offset_table(bytes, 0)
+}
+
+fn is_valid_sfnt_offset_table(file_bytes: &[u8], header_off: usize) -> bool {
+    let Some(header_end) = header_off.checked_add(12) else {
+        return false;
+    };
+    let Some(header) = file_bytes.get(header_off..header_end) else {
+        return false;
+    };
+    let tag = [header[0], header[1], header[2], header[3]];
+    let valid_sfnt = matches!(&tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1");
+    if !valid_sfnt {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let dir_end = match num_tables
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(header_end))
+    {
+        Some(end) if end <= file_bytes.len() => end,
+        _ => return false,
+    };
+    let mut i = header_end;
+    while i < dir_end {
+        // SFNT table offsets in a TTC are measured from the start of the TTC file.
+        let off = u32::from_be_bytes([
+            file_bytes[i + 8],
+            file_bytes[i + 9],
+            file_bytes[i + 10],
+            file_bytes[i + 11],
+        ]) as usize;
+        let len = u32::from_be_bytes([
+            file_bytes[i + 12],
+            file_bytes[i + 13],
+            file_bytes[i + 14],
+            file_bytes[i + 15],
+        ]) as usize;
+        match off.checked_add(len) {
+            Some(end) if end <= file_bytes.len() => {}
+            _ => return false,
+        }
+        i += 16;
+    }
+    true
+}
+
 #[cfg(feature = "vello-cpu")]
 pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
@@ -684,8 +758,8 @@ mod cpu_backend {
                 {
                     scratch.deterministic_frame_sig == Some(sig)
                         && frame_map
-                            .keys()
-                            .all(|k| scratch.active_atlas_map.peek(k).is_some())
+                            .iter()
+                            .all(|(k, _)| scratch.active_atlas_map.peek(k).is_some())
                 } else {
                     scratch.deterministic_frame_sig == Some(sig)
                 };
@@ -713,7 +787,7 @@ mod cpu_backend {
                 scratch.deterministic_frame_sig = Some(sig);
                 return true;
             }
-            let mut unseen = std::collections::BTreeMap::new();
+            let mut unseen: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
             for (k, v) in frame_map {
                 if scratch.active_atlas_map.get(&k).is_none() {
                     let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
@@ -721,15 +795,15 @@ mod cpu_backend {
                         .active_atlas_map
                         .insert_with_bytes(k.clone(), v, cost)
                     {
-                        unseen.insert(k, v);
+                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut unseen, k, v);
                     }
                 }
             }
             if !unseen.is_empty() {
-                let mut retained = std::collections::BTreeMap::new();
+                let mut retained: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
                 for (k, v) in unseen {
                     if scratch.active_atlas_map.peek(&k).is_some() {
-                        retained.insert(k, v);
+                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut retained, k, v);
                     }
                 }
                 crate::glyph_atlas::preheat_resources(

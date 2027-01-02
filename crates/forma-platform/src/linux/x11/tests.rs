@@ -3553,3 +3553,55 @@ fn x11_xdnd_source_incr_sets_property_change_mask_discovers_proxy_handles_self_d
     }
     assert_eq!(reassembled, big_text.as_bytes());
 }
+
+#[test]
+fn x11_dlclose_on_init_failure() {
+    use std::cell::{Cell, RefCell};
+
+    use super::wire::DlCloseGuard;
+
+    let run_init = |xcb_ok: bool, vk_ok: bool, syms_ok: bool| {
+        let closed = RefCell::new(Vec::<&'static str>::new());
+        let vk_opened = Cell::new(false);
+        let out = (|| -> Option<(&'static str, &'static str)> {
+            if !xcb_ok {
+                return None;
+            }
+            let xcb_guard = DlCloseGuard::new("xcb", |h| closed.borrow_mut().push(h));
+            vk_opened.set(true);
+            if !vk_ok {
+                return None;
+            }
+            let vk_guard = DlCloseGuard::new("vk", |h| closed.borrow_mut().push(h));
+            if !syms_ok {
+                return None;
+            }
+            Some((xcb_guard.into_raw()?, vk_guard.into_raw()?))
+        })();
+        (out, closed.into_inner(), vk_opened.get())
+    };
+
+    // xcb dlopen failure skips opening libvulkan.so.1.
+    let (out, closed, vk_opened) = run_init(false, true, true);
+    assert_eq!(out, None);
+    assert!(closed.is_empty());
+    assert!(!vk_opened);
+
+    // vk dlopen failure closes xcb handle.
+    let (out, closed, vk_opened) = run_init(true, false, true);
+    assert_eq!(out, None);
+    assert!(vk_opened);
+    assert_eq!(closed, vec!["xcb"]);
+
+    // load_sym failure closes both handles in LIFO order.
+    let (out, closed, vk_opened) = run_init(true, true, false);
+    assert_eq!(out, None);
+    assert!(vk_opened);
+    assert_eq!(closed, vec!["vk", "xcb"]);
+
+    // Full success disarms both guards via into_raw().
+    let (out, closed, vk_opened) = run_init(true, true, true);
+    assert_eq!(out, Some(("xcb", "vk")));
+    assert!(vk_opened);
+    assert!(closed.is_empty());
+}

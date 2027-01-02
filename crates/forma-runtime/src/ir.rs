@@ -5,7 +5,6 @@
 //! 并在 [`UiCommandExecutor::apply_batch`] 中于任何引擎变更前完成整批预检与 P3 守卫校验。
 
 use core::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use forma_design::{BoxShadowSpec, SpringSpec};
@@ -2279,14 +2278,172 @@ fn map_layout_align(a: LayoutAlign) -> AlignItems {
     }
 }
 
+#[inline]
+const fn pack_node_ord(id: NodeId) -> u64 {
+    ((id.index as u64) << 32) | (id.generation as u64)
+}
+
+#[inline(never)]
+fn find_u32_key(keys: &[u32], key: u32) -> Result<usize, usize> {
+    keys.binary_search(&key)
+}
+
+#[inline(never)]
+fn find_u64_key(keys: &[u64], key: u64) -> Result<usize, usize> {
+    keys.binary_search(&key)
+}
+
+#[derive(Clone, Debug, Default)]
+struct U32Set(Vec<u32>);
+
+impl U32Set {
+    fn from_sorted_slice(keys: &[u32]) -> Self {
+        Self(keys.to_vec())
+    }
+
+    fn contains(&self, key: u32) -> bool {
+        find_u32_key(&self.0, key).is_ok()
+    }
+
+    fn insert(&mut self, key: u32) -> bool {
+        match find_u32_key(&self.0, key) {
+            Ok(_) => false,
+            Err(idx) => {
+                self.0.insert(idx, key);
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, key: u32) -> bool {
+        match find_u32_key(&self.0, key) {
+            Ok(idx) => {
+                self.0.remove(idx);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct U32Map<V> {
+    keys: Vec<u32>,
+    vals: Vec<V>,
+}
+
+impl<V> Default for U32Map<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> U32Map<V> {
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn keys(&self) -> &[u32] {
+        &self.keys
+    }
+
+    fn contains_key(&self, key: u32) -> bool {
+        find_u32_key(&self.keys, key).is_ok()
+    }
+
+    fn get(&self, key: u32) -> Option<&V> {
+        let idx = find_u32_key(&self.keys, key).ok()?;
+        self.vals.get(idx)
+    }
+
+    fn get_mut(&mut self, key: u32) -> Option<&mut V> {
+        let idx = find_u32_key(&self.keys, key).ok()?;
+        self.vals.get_mut(idx)
+    }
+
+    fn insert(&mut self, key: u32, val: V) -> Option<V> {
+        match find_u32_key(&self.keys, key) {
+            Ok(idx) => Some(core::mem::replace(&mut self.vals[idx], val)),
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, val);
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: u32) -> Option<V> {
+        let idx = find_u32_key(&self.keys, key).ok()?;
+        self.keys.remove(idx);
+        Some(self.vals.remove(idx))
+    }
+
+    fn get_or_insert_default(&mut self, key: u32) -> &mut V
+    where
+        V: Default,
+    {
+        let idx = match find_u32_key(&self.keys, key) {
+            Ok(idx) => idx,
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, V::default());
+                idx
+            }
+        };
+        &mut self.vals[idx]
+    }
+}
+
+#[derive(Clone, Debug)]
+struct U64Map<V> {
+    keys: Vec<u64>,
+    vals: Vec<V>,
+}
+
+impl<V> U64Map<V> {
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+
+    fn contains_key(&self, key: u64) -> bool {
+        find_u64_key(&self.keys, key).is_ok()
+    }
+
+    fn insert(&mut self, key: u64, val: V) {
+        match find_u64_key(&self.keys, key) {
+            Ok(idx) => {
+                self.vals[idx] = val;
+            }
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, val);
+            }
+        }
+    }
+}
+
 fn check_dynamic_paint_callbacks(
     ops: &[ModifierOp],
-    callbacks: &BTreeMap<CallbackId, CustomPaintFn>,
+    callbacks: &U32Map<CustomPaintFn>,
 ) -> Result<(), FormaError> {
     for op in ops {
         match op {
             ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
-                if !callbacks.contains_key(cb_id) {
+                if !callbacks.contains_key(cb_id.0) {
                     return Err(invalid_ir(format!(
                         "unbound CustomPaintSpec::DynamicRef({})",
                         cb_id.0
@@ -2371,17 +2528,17 @@ pub struct FuicReloadReport {
 
 /// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
 pub struct UiCommandExecutor {
-    id_to_node: BTreeMap<CommandNodeId, NodeId>,
+    id_to_node: U32Map<NodeId>,
     node_to_id: NodeTable<CommandNodeId>,
-    node_kinds: BTreeMap<CommandNodeId, NodeKind>,
+    node_kinds: U32Map<NodeKind>,
     listeners: NodeTable<Vec<ListenerId>>,
     gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
     unapplied_modifiers: NodeTable<Vec<&'static str>>,
     env_scopes: NodeTable<Vec<EnvOverride>>,
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
-    custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
-    active_drags: BTreeMap<CommandNodeId, (f32, f32, f32, f32)>,
+    custom_paint_callbacks: U32Map<CustomPaintFn>,
+    active_drags: U32Map<(f32, f32, f32, f32)>,
     pending_events: Rc<RefCell<Vec<UiEvent>>>,
     last_root: Option<CommandNodeId>,
     next_drag_ns: u64,
@@ -2449,17 +2606,17 @@ impl UiCommandExecutor {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id_to_node: BTreeMap::new(),
+            id_to_node: U32Map::new(),
             node_to_id: NodeTable::new(),
-            node_kinds: BTreeMap::new(),
+            node_kinds: U32Map::new(),
             listeners: NodeTable::new(),
             gesture_dispatch: NodeTable::new(),
             hit_slop: NodeTable::new(),
             unapplied_modifiers: NodeTable::new(),
             env_scopes: NodeTable::new(),
             command_bindings: NodeTable::new(),
-            custom_paint_callbacks: BTreeMap::new(),
-            active_drags: BTreeMap::new(),
+            custom_paint_callbacks: U32Map::new(),
+            active_drags: U32Map::new(),
             pending_events: Rc::new(RefCell::new(Vec::new())),
             last_root: None,
             next_drag_ns: DRAG_NS_STEP,
@@ -2491,13 +2648,13 @@ impl UiCommandExecutor {
 
     /// 注册宿主动态自定义绘制回调(`CustomPaintSpec::DynamicRef` 引用键)。
     pub fn register_custom_paint_callback(&mut self, id: CallbackId, cb: CustomPaintFn) {
-        self.custom_paint_callbacks.insert(id, cb);
+        self.custom_paint_callbacks.insert(id.0, cb);
     }
 
     /// 查询客户端 [`CommandNodeId`] 对应的活跃内核 [`NodeId`]。
     #[must_use]
     pub fn node_id(&self, cmd_id: CommandNodeId) -> Option<NodeId> {
-        self.id_to_node.get(&cmd_id).copied()
+        self.id_to_node.get(cmd_id.0).copied()
     }
 
     /// 反向查询活跃内核 [`NodeId`] 对应的客户端 [`CommandNodeId`]。
@@ -2721,7 +2878,7 @@ impl UiCommandExecutor {
         let prev_listeners = snapshot_node_table(&self.listeners);
 
         let mut created_nodes: Vec<NodeId> = Vec::new();
-        let mut node_snapshots: BTreeMap<NodeId, crate::engine::NodeUndoSnapshot> = BTreeMap::new();
+        let mut node_snapshots: U64Map<(NodeId, crate::engine::NodeUndoSnapshot)> = U64Map::new();
         let mut original_children: NodeTable<Vec<NodeId>> = NodeTable::new();
         let mut rollback_log = RollbackLog::default();
         let record_parent_children =
@@ -2739,15 +2896,15 @@ impl UiCommandExecutor {
         let capture =
             |engine: &FrameEngine,
              id: CommandNodeId,
-             id_map: &BTreeMap<CommandNodeId, NodeId>,
+             id_map: &U32Map<NodeId>,
              created: &[NodeId],
-             snaps: &mut BTreeMap<NodeId, crate::engine::NodeUndoSnapshot>| {
-                if let Some(&node) = id_map.get(&id)
+             snaps: &mut U64Map<(NodeId, crate::engine::NodeUndoSnapshot)>| {
+                if let Some(&node) = id_map.get(id.0)
                     && !created.contains(&node)
-                    && !snaps.contains_key(&node)
+                    && !snaps.contains_key(pack_node_ord(node))
                     && let Some(snap) = engine.snapshot_node_for_rollback(node)
                 {
-                    snaps.insert(node, snap);
+                    snaps.insert(pack_node_ord(node), (node, snap));
                 }
             };
 
@@ -2764,9 +2921,9 @@ impl UiCommandExecutor {
                     ValidatedCommand::CreateNode { id, kind } => {
                         let node = engine.try_create_node()?;
                         created_nodes.push(node);
-                        self.id_to_node.insert(id, node);
+                        self.id_to_node.insert(id.0, node);
                         self.node_to_id.insert(node, id);
-                        self.node_kinds.insert(id, kind);
+                        self.node_kinds.insert(id.0, kind);
                     }
                     ValidatedCommand::SetModifiers {
                         id,
@@ -2894,7 +3051,7 @@ impl UiCommandExecutor {
                                 pointer_y,
                             } => {
                                 self.active_drags
-                                    .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
+                                    .insert(id.0, (pointer_x, pointer_y, 0.0, 0.0));
                                 rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
                                     pointer_id: id.0,
                                     event_type: EventType::PointerDown,
@@ -2913,7 +3070,7 @@ impl UiCommandExecutor {
                                 });
                             }
                             DragCommand::Update { dx, dy } => {
-                                let entry = self.active_drags.get_mut(&id).ok_or_else(|| {
+                                let entry = self.active_drags.get_mut(id.0).ok_or_else(|| {
                                     invalid_ir("DragOp::Update without active Begin")
                                 })?;
                                 entry.2 = dx;
@@ -2938,7 +3095,7 @@ impl UiCommandExecutor {
                             }
                             DragCommand::End => {
                                 let (start_x, start_y, last_dx, last_dy) =
-                                    self.active_drags.remove(&id).ok_or_else(|| {
+                                    self.active_drags.remove(id.0).ok_or_else(|| {
                                         invalid_ir("DragOp::End without active Begin")
                                     })?;
                                 rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
@@ -2959,7 +3116,7 @@ impl UiCommandExecutor {
                                 });
                             }
                             DragCommand::Cancel => {
-                                self.active_drags.remove(&id);
+                                self.active_drags.remove(id.0);
                                 rollback_log
                                     .deferred_ops
                                     .push(DeferredCommitOp::CancelPointer(id.0));
@@ -3045,7 +3202,7 @@ impl UiCommandExecutor {
                     let _ = engine.unmount_subtree(node);
                 }
                 // Restore per-node fields (and detach previously unparented nodes).
-                for (node, snap) in node_snapshots {
+                for (node, snap) in node_snapshots.vals {
                     engine.restore_node_from_rollback(node, snap);
                 }
                 // Restore exact pre-batch child ordering for every mutated pre-existing parent.
@@ -3094,9 +3251,9 @@ impl UiCommandExecutor {
             match cmd {
                 ValidatedCommand::CreateNode { id, kind } => {
                     let node = engine.try_create_node()?;
-                    self.id_to_node.insert(id, node);
+                    self.id_to_node.insert(id.0, node);
                     self.node_to_id.insert(node, id);
-                    self.node_kinds.insert(id, kind);
+                    self.node_kinds.insert(id.0, kind);
                 }
                 ValidatedCommand::SetModifiers {
                     id,
@@ -3177,7 +3334,7 @@ impl UiCommandExecutor {
                             pointer_y,
                         } => {
                             self.active_drags
-                                .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
+                                .insert(id.0, (pointer_x, pointer_y, 0.0, 0.0));
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerDown,
@@ -3198,7 +3355,7 @@ impl UiCommandExecutor {
                         DragCommand::Update { dx, dy } => {
                             let entry = self
                                 .active_drags
-                                .get_mut(&id)
+                                .get_mut(id.0)
                                 .ok_or_else(|| invalid_ir("DragOp::Update without active Begin"))?;
                             entry.2 = dx;
                             entry.3 = dy;
@@ -3223,7 +3380,7 @@ impl UiCommandExecutor {
                         DragCommand::End => {
                             let (start_x, start_y, last_dx, last_dy) = self
                                 .active_drags
-                                .remove(&id)
+                                .remove(id.0)
                                 .ok_or_else(|| invalid_ir("DragOp::End without active Begin"))?;
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
@@ -3243,7 +3400,7 @@ impl UiCommandExecutor {
                             });
                         }
                         DragCommand::Cancel => {
-                            self.active_drags.remove(&id);
+                            self.active_drags.remove(id.0);
                             engine.cancel_pointer_event(id.0);
                             self.pending_events.borrow_mut().push(UiEvent::Drag {
                                 node: id,
@@ -3304,13 +3461,13 @@ impl UiCommandExecutor {
             return Err(invalid_ir("FUIC v2 batch missing Commit command"));
         }
 
-        let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
-        let mut created_in_batch: BTreeSet<CommandNodeId> = BTreeSet::new();
-        let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
-        let mut ax_names: BTreeMap<CommandNodeId, String> = BTreeMap::new();
-        let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
-        let mut pending_kinds: BTreeMap<CommandNodeId, NodeKind> = BTreeMap::new();
-        let mut pending_children: BTreeMap<CommandNodeId, Vec<CommandNodeId>> = BTreeMap::new();
+        let mut known = U32Set::from_sorted_slice(self.id_to_node.keys());
+        let mut created_in_batch = U32Set::default();
+        let mut active_drags = U32Set::from_sorted_slice(self.active_drags.keys());
+        let mut ax_names: U32Map<String> = U32Map::new();
+        let mut pending_roles: U32Map<Role> = U32Map::new();
+        let mut pending_kinds: U32Map<NodeKind> = U32Map::new();
+        let mut pending_children: U32Map<Vec<CommandNodeId>> = U32Map::new();
         let env = engine.adaptive_environment();
         let min_hit = env.primary_pointer.min_hit_px();
         let mut validated = Vec::with_capacity(cmds.len());
@@ -3318,7 +3475,7 @@ impl UiCommandExecutor {
         for cmd in cmds {
             let entry = match cmd {
                 UiCommand::CreateNode { id, kind, .. } => {
-                    if known.contains(id) {
+                    if known.contains(id.0) {
                         return Err(invalid_ir(format!("duplicate CommandNodeId {}", id.0)));
                     }
                     if let Some(limit) = self.max_nodes
@@ -3329,9 +3486,9 @@ impl UiCommandExecutor {
                             id.0
                         )));
                     }
-                    known.insert(*id);
-                    created_in_batch.insert(*id);
-                    pending_kinds.insert(*id, *kind);
+                    known.insert(id.0);
+                    created_in_batch.insert(id.0);
+                    pending_kinds.insert(id.0, *kind);
                     // CreateNode.key is preserved in the wire IR; executor tracks identity by CommandNodeId.
                     ValidatedCommand::CreateNode {
                         id: *id,
@@ -3339,28 +3496,28 @@ impl UiCommandExecutor {
                     }
                 }
                 UiCommand::SetModifiers { id, mode, ops } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     check_dynamic_paint_callbacks(ops, &self.custom_paint_callbacks)?;
-                    let check_node = self.id_to_node.get(id).copied().unwrap_or(NodeId {
+                    let check_node = self.id_to_node.get(id.0).copied().unwrap_or(NodeId {
                         index: id.0,
                         generation: 0,
                     });
                     let folded =
                         fold_modifier_ops(check_node, ops, [0.0; 4], min_hit, env.reduced_motion)?;
                     let effective_role = folded.ax_role.or_else(|| {
-                        pending_roles.get(id).copied().or_else(|| {
+                        pending_roles.get(id.0).copied().or_else(|| {
                             self.id_to_node
-                                .get(id)
+                                .get(id.0)
                                 .and_then(|&n| engine.ax().role(n).ok())
                         })
                     });
                     let effective_name = folded.ax_name.clone().or_else(|| {
                         if *mode == ModifierMode::Append {
-                            ax_names.get(id).cloned().or_else(|| {
+                            ax_names.get(id.0).cloned().or_else(|| {
                                 self.id_to_node
-                                    .get(id)
+                                    .get(id.0)
                                     .and_then(|&n| engine.ax().name(n).ok())
                             })
                         } else {
@@ -3386,17 +3543,17 @@ impl UiCommandExecutor {
                         return Err(FormaError::MissingAccessibleName { node: check_node });
                     }
                     if let Some(name) = effective_name {
-                        ax_names.insert(*id, name);
+                        ax_names.insert(id.0, name);
                     } else if *mode == ModifierMode::Replace {
-                        ax_names.remove(id);
+                        ax_names.remove(id.0);
                     }
                     if let Some(role) = folded.ax_role {
-                        pending_roles.insert(*id, role);
+                        pending_roles.insert(id.0, role);
                     }
                     let effective_kind = pending_kinds
-                        .get(id)
+                        .get(id.0)
                         .copied()
-                        .or_else(|| self.node_kinds.get(id).copied());
+                        .or_else(|| self.node_kinds.get(id.0).copied());
                     // `DataTable` 在 `Role::Grid` 上合法使用 `MULTISELECTABLE`。
                     if folded.ax_states_set.intersects(AxStates::MULTISELECTABLE)
                         && (!matches!(effective_role, Some(Role::List | Role::Grid))
@@ -3411,7 +3568,7 @@ impl UiCommandExecutor {
                         mode: *mode,
                         folded: Box::new(folded),
                         opacity_explicit,
-                        existed_before: !created_in_batch.contains(id),
+                        existed_before: !created_in_batch.contains(id.0),
                     }
                 }
                 UiCommand::SetText {
@@ -3420,7 +3577,7 @@ impl UiCommandExecutor {
                     role_discriminant,
                     multiline,
                 } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     let (font_size, weight) = text_role_metrics(*role_discriminant)?;
@@ -3437,13 +3594,13 @@ impl UiCommandExecutor {
                     child,
                     index,
                 } => {
-                    if !known.contains(parent) {
+                    if !known.contains(parent.0) {
                         return Err(invalid_ir(format!(
                             "unknown parent CommandNodeId {}",
                             parent.0
                         )));
                     }
-                    if !known.contains(child) {
+                    if !known.contains(child.0) {
                         return Err(invalid_ir(format!(
                             "unknown child CommandNodeId {}",
                             child.0
@@ -3462,7 +3619,9 @@ impl UiCommandExecutor {
                     ) {
                         return Err(invalid_ir("InsertChild would create a cycle"));
                     }
-                    pending_children.entry(*parent).or_default().push(*child);
+                    pending_children
+                        .get_or_insert_default(parent.0)
+                        .push(*child);
                     ValidatedCommand::InsertChild {
                         parent: *parent,
                         child: *child,
@@ -3470,24 +3629,24 @@ impl UiCommandExecutor {
                     }
                 }
                 UiCommand::RemoveSubtree { id } => {
-                    if !known.remove(id) {
+                    if !known.remove(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     let mut cmd_stack = vec![*id];
-                    let mut visited_cmd = BTreeSet::new();
+                    let mut visited_cmd = U32Set::default();
                     while let Some(cur_cmd) = cmd_stack.pop() {
-                        if !visited_cmd.insert(cur_cmd) {
+                        if !visited_cmd.insert(cur_cmd.0) {
                             continue;
                         }
-                        known.remove(&cur_cmd);
-                        active_drags.remove(&cur_cmd);
-                        ax_names.remove(&cur_cmd);
-                        pending_roles.remove(&cur_cmd);
-                        pending_kinds.remove(&cur_cmd);
-                        if let Some(children) = pending_children.remove(&cur_cmd) {
+                        known.remove(cur_cmd.0);
+                        active_drags.remove(cur_cmd.0);
+                        ax_names.remove(cur_cmd.0);
+                        pending_roles.remove(cur_cmd.0);
+                        pending_kinds.remove(cur_cmd.0);
+                        if let Some(children) = pending_children.remove(cur_cmd.0) {
                             cmd_stack.extend(children);
                         }
-                        if let Some(&node) = self.id_to_node.get(&cur_cmd)
+                        if let Some(&node) = self.id_to_node.get(cur_cmd.0)
                             && let Ok(children) = engine.tree().children(node)
                         {
                             for child in children {
@@ -3500,14 +3659,14 @@ impl UiCommandExecutor {
                     ValidatedCommand::RemoveSubtree { id: *id }
                 }
                 UiCommand::OverlayOp { id, op } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     if let OverlayCommand::Open {
                         anchor: Some(anchor),
                         ..
                     } = op
-                        && !known.contains(anchor)
+                        && !known.contains(anchor.0)
                     {
                         return Err(invalid_ir(format!(
                             "unknown overlay anchor CommandNodeId {}",
@@ -3517,7 +3676,7 @@ impl UiCommandExecutor {
                     ValidatedCommand::OverlayOp { id: *id, op: *op }
                 }
                 UiCommand::DragOp { id, op } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     match *op {
@@ -3527,28 +3686,28 @@ impl UiCommandExecutor {
                         } => {
                             require_finite(pointer_x, "drag.pointer_x")?;
                             require_finite(pointer_y, "drag.pointer_y")?;
-                            active_drags.insert(*id);
+                            active_drags.insert(id.0);
                         }
                         DragCommand::Update { dx, dy } => {
                             require_finite(dx, "drag.dx")?;
                             require_finite(dy, "drag.dy")?;
-                            if !active_drags.contains(id) {
+                            if !active_drags.contains(id.0) {
                                 return Err(invalid_ir("DragOp::Update without active Begin"));
                             }
                         }
                         DragCommand::End => {
-                            if !active_drags.remove(id) {
+                            if !active_drags.remove(id.0) {
                                 return Err(invalid_ir("DragOp::End without active Begin"));
                             }
                         }
                         DragCommand::Cancel => {
-                            active_drags.remove(id);
+                            active_drags.remove(id.0);
                         }
                     }
                     ValidatedCommand::DragOp { id: *id, op: *op }
                 }
                 UiCommand::SetEnv { id, overrides } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     for ov in overrides {
@@ -3562,7 +3721,7 @@ impl UiCommandExecutor {
                     }
                 }
                 UiCommand::BindCommand { id, command, event } => {
-                    if !known.contains(id) {
+                    if !known.contains(id.0) {
                         return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     ValidatedCommand::BindCommand {
@@ -3572,7 +3731,7 @@ impl UiCommandExecutor {
                     }
                 }
                 UiCommand::Commit { root } => {
-                    if !known.contains(root) {
+                    if !known.contains(root.0) {
                         return Err(invalid_ir(format!(
                             "unknown Commit root CommandNodeId {}",
                             root.0
@@ -3591,35 +3750,35 @@ impl UiCommandExecutor {
         engine: &FrameEngine,
         parent: CommandNodeId,
         child: CommandNodeId,
-        pending_children: &BTreeMap<CommandNodeId, Vec<CommandNodeId>>,
-        created_in_batch: &BTreeSet<CommandNodeId>,
-        known: &BTreeSet<CommandNodeId>,
+        pending_children: &U32Map<Vec<CommandNodeId>>,
+        created_in_batch: &U32Set,
+        known: &U32Set,
     ) -> bool {
         let mut stack = vec![child];
-        let mut visited = BTreeSet::new();
+        let mut visited = U32Set::default();
         while let Some(cur) = stack.pop() {
             if cur == parent {
                 return true;
             }
-            if !visited.insert(cur) {
+            if !visited.insert(cur.0) {
                 continue;
             }
-            if let Some(children) = pending_children.get(&cur) {
+            if let Some(children) = pending_children.get(cur.0) {
                 for &next in children {
-                    if known.contains(&next) {
+                    if known.contains(next.0) {
                         stack.push(next);
                     }
                 }
             }
             // Skip old engine edges when a node ID was removed and recreated within the same batch.
-            if !created_in_batch.contains(&cur)
-                && let Some(&node) = self.id_to_node.get(&cur)
+            if !created_in_batch.contains(cur.0)
+                && let Some(&node) = self.id_to_node.get(cur.0)
                 && let Ok(children) = engine.tree().children(node)
             {
                 for next_node in children {
                     if let Some(&next_cmd) = self.node_to_id.get(next_node)
-                        && known.contains(&next_cmd)
-                        && !created_in_batch.contains(&next_cmd)
+                        && known.contains(next_cmd.0)
+                        && !created_in_batch.contains(next_cmd.0)
                     {
                         stack.push(next_cmd);
                     }
@@ -3631,7 +3790,7 @@ impl UiCommandExecutor {
 
     fn require_node(&self, id: CommandNodeId) -> Result<NodeId, FormaError> {
         self.id_to_node
-            .get(&id)
+            .get(id.0)
             .copied()
             .ok_or_else(|| invalid_ir(format!("unknown CommandNodeId {}", id.0)))
     }
@@ -3859,7 +4018,7 @@ impl UiCommandExecutor {
                 PaintLayerKind::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
                     let cb = self
                         .custom_paint_callbacks
-                        .get(cb_id)
+                        .get(cb_id.0)
                         .cloned()
                         .ok_or_else(|| {
                             invalid_ir(format!("unbound CustomPaintSpec::DynamicRef({})", cb_id.0))
@@ -4218,12 +4377,12 @@ impl UiCommandExecutor {
                 }
             }
             if let Some(cmd_id) = self.node_to_id.remove(node) {
-                self.id_to_node.remove(&cmd_id);
-                self.node_kinds.remove(&cmd_id);
+                self.id_to_node.remove(cmd_id.0);
+                self.node_kinds.remove(cmd_id.0);
                 if self.last_root == Some(cmd_id) {
                     self.last_root = None;
                 }
-                if self.active_drags.remove(&cmd_id).is_some() {
+                if self.active_drags.remove(cmd_id.0).is_some() {
                     if let Some(log) = rollback.as_deref_mut() {
                         log.deferred_ops
                             .push(DeferredCommitOp::CancelPointer(cmd_id.0));

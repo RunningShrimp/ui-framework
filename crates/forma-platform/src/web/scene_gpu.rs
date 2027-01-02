@@ -32,6 +32,57 @@ pub const PATH_FLATTEN_TOLERANCE_PX: f32 = 0.35;
 /// Maximum recursive subdivision depth for path flattening.
 const MAX_PATH_FLATTEN_DEPTH: u8 = 10;
 
+/// Reported `SceneItem::BackdropBlur` execution path (`SPEC-V6-02-R4`, `AC4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackdropBlurMode {
+    /// Restricted backend (e.g. WebGL2 without float-renderable FBO); uses translucent tint fallback.
+    #[default]
+    FallbackTint,
+    /// Dual-Kawase offscreen downsample+upsample blur active.
+    Kawase,
+}
+
+impl BackdropBlurMode {
+    /// Stable JSON wire label (`"kawase"` | `"fallback-tint"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kawase => "kawase",
+            Self::FallbackTint => "fallback-tint",
+        }
+    }
+}
+
+/// Reported `SceneItem::WideRect` color pipeline (`SPEC-V6-02-R4`, `AC4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WideColorMode {
+    /// sRGB8 target; wide/HDR colors gamut-mapped and quantized via `WideColor::to_srgb_rgba8`.
+    #[default]
+    Srgb8Clamped,
+    /// Negotiated Display P3 / `rgba16float` target preserving unclamped extended linear P3.
+    HdrP3,
+}
+
+impl WideColorMode {
+    /// Stable JSON wire label (`"hdr-p3"` | `"srgb8-clamped"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HdrP3 => "hdr-p3",
+            Self::Srgb8Clamped => "srgb8-clamped",
+        }
+    }
+}
+
+/// Negotiated Web GPU feature flags consumed by [`compile_scene_frame_with_caps`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebSceneCapabilities {
+    /// True iff backend supports offscreen Dual-Kawase blur passes (float-renderable FBO on WebGL2).
+    pub supports_kawase_blur: bool,
+    /// True iff canvas and offscreen target negotiated `display-p3` + `rgba16float` extended linear.
+    pub supports_hdr_p3: bool,
+}
+
 /// Flat, copyable presentation counters exported via `debug_present_stats()` (`SPEC-V5-06-R1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WebPresentCounters {
@@ -55,6 +106,16 @@ pub struct WebPresentCounters {
     pub image_cache_uploads: u64,
     /// Cumulative GPU draw calls issued.
     pub draw_calls: u64,
+    /// Non-empty `SceneDirect` damage rects honored via WebGPU/WebGL2 scissor retention.
+    pub dirty_rects_honored: u64,
+    /// Active `BackdropBlur` execution mode (`"kawase"` | `"fallback-tint"`).
+    pub backdrop_blur_mode: BackdropBlurMode,
+    /// `BackdropBlur` items degraded to translucent rounded-rect tint fallback.
+    pub backdrop_blur_fallbacks: u64,
+    /// Active `WideRect` color space mode (`"hdr-p3"` | `"srgb8-clamped"`).
+    pub wide_color_mode: WideColorMode,
+    /// `WideRect` items gamut-mapped/quantized to sRGB8 instead of extended linear P3.
+    pub wide_color_clamped: u64,
 }
 
 /// Discriminant for the unified WebGPU/WebGL2 uber-shader.
@@ -75,6 +136,23 @@ pub enum QuadKind {
     GlyphColor = 5,
     /// Solid cover quad restricted to non-zero stencil (resets stencil unconditionally).
     PathCover = 6,
+    /// Unclamped extended linear Display P3 rounded rectangle (`color` is already linear P3).
+    WideRect = 7,
+    /// Premultiplied Dual-Kawase blurred backdrop (`ut`) composited under straight `border_color` tint.
+    BackdropBlur = 8,
+}
+
+/// Offscreen Dual-Kawase blur descriptor executed in painter's order before its cover quad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropBlurOp {
+    /// Target rectangle in logical viewport coordinates.
+    pub rect: Rect,
+    /// Effective clip rectangle in logical viewport coordinates (`None` = unclipped).
+    pub clip: Option<Rect>,
+    /// Blur standard deviation in logical px (scaled by `dpr` in presenter).
+    pub sigma: f32,
+    /// True when ancestor `PushLayer` has non-axis-aligned or negative-scale transform.
+    pub transformed: bool,
 }
 
 /// Exactly 32 `f32` (`128 B`, 8 × `vec4`) per instance, fitting WebGL2's 16 vertex-attrib slots.
@@ -188,6 +266,14 @@ pub enum DrawBatch {
         /// Target atlas page index inside [`CompiledScene::atlas_pages`].
         page_index: u32,
     },
+    /// Flush current scene pass, run Dual-Kawase blur passes for `backdrop_blurs[blur_index]`,
+    /// then draw `instances[cover_instance_idx]` (`QuadKind::BackdropBlur`) onto `scene_tex`.
+    BackdropBlur {
+        /// Index into [`CompiledScene::backdrop_blurs`].
+        blur_index: u32,
+        /// Instance index of the [`QuadKind::BackdropBlur`] cover quad in `instances`.
+        cover_instance_idx: u32,
+    },
 }
 
 /// Cached placement metrics for one glyph inside the current atlas page.
@@ -289,6 +375,8 @@ pub struct CompiledScene {
     pub batches: Vec<DrawBatch>,
     /// True iff at least one [`DrawBatch::PathStencilFill`] is present.
     pub needs_stencil: bool,
+    /// Offscreen Dual-Kawase blur descriptors indexed by [`DrawBatch::BackdropBlur`].
+    pub backdrop_blurs: Vec<BackdropBlurOp>,
     /// Recorded [`SceneItem::NativeViewSlot`] entries (preserved explicitly, no opaque quad drawn).
     pub native_view_slots: Vec<NativeViewSlot>,
 }
@@ -306,7 +394,51 @@ pub struct TransformUniformChunk {
     pub batches: Vec<DrawBatch>,
 }
 
-/// Pure shelf rectangle packer for the glyph atlas texture.
+/// Allocation result emitted by [`ShelfAtlasPacker::alloc_or_evict_lru`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtlasAllocResult {
+    /// Freshly carved slot from unused shelf space.
+    Fresh {
+        /// Atlas pixel X.
+        x: u16,
+        /// Atlas pixel Y.
+        y: u16,
+    },
+    /// In-place reuse of a stale slot (`last_used_frame < current_frame`).
+    /// Caller must evict the old key at `(x, y)` and zero-pad uploads up to `(prev_w, prev_h)`.
+    Reused {
+        /// Atlas pixel X.
+        x: u16,
+        /// Atlas pixel Y.
+        y: u16,
+        /// Previously uploaded glyph width inside this slot.
+        prev_w: u16,
+        /// Previously uploaded glyph height inside this slot.
+        prev_h: u16,
+    },
+    /// Every slot was live in `current_frame` (or no single stale slot fit); page was reset.
+    ResetAndFresh {
+        /// Atlas pixel X on the fresh page.
+        x: u16,
+        /// Atlas pixel Y on the fresh page.
+        y: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AtlasSlot {
+    x: u16,
+    y: u16,
+    /// Original backing capacity (never shrunk on smaller reuse).
+    cap_w: u16,
+    cap_h: u16,
+    /// Most recent uploaded glyph extent (used to emit zero-padded overwrite when shrunk).
+    used_w: u16,
+    used_h: u16,
+    last_used_frame: u64,
+}
+
+/// Pure shelf rectangle packer with frame-level LRU slot reuse for the glyph atlas texture.
 #[derive(Clone, Debug)]
 pub struct ShelfAtlasPacker {
     width: u16,
@@ -316,6 +448,10 @@ pub struct ShelfAtlasPacker {
     cursor_y: u16,
     shelf_h: u16,
     slots_used: usize,
+    // Invariant: strictly sorted ascending by `(y, x)` since shelves append left-to-right, top-to-bottom.
+    slots: Vec<AtlasSlot>,
+    current_frame: u64,
+    full_page_resets: u64,
 }
 
 impl ShelfAtlasPacker {
@@ -330,56 +466,144 @@ impl ShelfAtlasPacker {
             cursor_y: padding,
             shelf_h: 0,
             slots_used: 0,
+            slots: Vec::new(),
+            current_frame: 0,
+            full_page_resets: 0,
         }
     }
 
-    /// Allocate a `(cell_w, cell_h)` slot, returning `None` when the page is full.
-    pub fn alloc(&mut self, cell_w: u16, cell_h: u16) -> Option<(u16, u16)> {
-        if cell_w == 0 || cell_h == 0 || self.slots_used >= MAX_GLYPH_SLOTS {
+    /// Advance the logical frame clock so slots used in prior frames become LRU-eligible.
+    pub fn begin_frame(&mut self, frame_seq: u64) {
+        self.current_frame = self.current_frame.max(frame_seq);
+    }
+
+    /// Number of full-page resets forced by single-frame overflow or unaccommodated cell size.
+    #[must_use]
+    pub const fn full_page_resets(&self) -> u64 {
+        self.full_page_resets
+    }
+
+    /// Mark the slot at `(x, y)` as live in the current frame (`O(log N)` binary search).
+    pub fn touch_slot(&mut self, x: u16, y: u16) {
+        if let Ok(idx) = self.slots.binary_search_by_key(&(y, x), |s| (s.y, s.x)) {
+            self.slots[idx].last_used_frame = self.current_frame;
+        }
+    }
+
+    fn cell_fits_page(&self, cell_w: u16, cell_h: u16) -> bool {
+        if cell_w == 0 || cell_h == 0 {
+            return false;
+        }
+        let w_ok = cell_w
+            .checked_add(self.padding)
+            .and_then(|v| v.checked_add(self.padding))
+            .is_some_and(|w| w <= self.width);
+        let h_ok = cell_h
+            .checked_add(self.padding)
+            .and_then(|v| v.checked_add(self.padding))
+            .is_some_and(|h| h <= self.height);
+        w_ok && h_ok
+    }
+
+    fn alloc_shelf(&mut self, cell_w: u16, cell_h: u16) -> Option<(u16, u16)> {
+        if !self.cell_fits_page(cell_w, cell_h) || self.slots_used >= MAX_GLYPH_SLOTS {
             return None;
         }
-        let fits_row = self
-            .cursor_x
+        let mut cx = self.cursor_x;
+        let mut cy = self.cursor_y;
+        let mut sh = self.shelf_h;
+        let fits_row = cx
             .checked_add(cell_w)
             .and_then(|v| v.checked_add(self.padding))
             .is_some_and(|end| end <= self.width);
         if !fits_row {
-            self.cursor_x = self.padding;
-            self.cursor_y = self
-                .cursor_y
-                .checked_add(self.shelf_h)
+            cx = self.padding;
+            cy = cy
+                .checked_add(sh)
                 .and_then(|v| v.checked_add(self.padding))?;
-            self.shelf_h = 0;
+            sh = 0;
         }
-        let x_ok = self
-            .cursor_x
+        let x_ok = cx
             .checked_add(cell_w)
             .and_then(|v| v.checked_add(self.padding))
             .is_some_and(|end| end <= self.width);
-        let y_ok = self
-            .cursor_y
+        let y_ok = cy
             .checked_add(cell_h)
             .and_then(|v| v.checked_add(self.padding))
             .is_some_and(|end| end <= self.height);
         if !x_ok || !y_ok {
             return None;
         }
-        let pos = (self.cursor_x, self.cursor_y);
-        self.cursor_x = self
-            .cursor_x
-            .saturating_add(cell_w)
-            .saturating_add(self.padding);
-        self.shelf_h = self.shelf_h.max(cell_h);
+        let pos = (cx, cy);
+        self.cursor_x = cx.saturating_add(cell_w).saturating_add(self.padding);
+        self.cursor_y = cy;
+        self.shelf_h = sh.max(cell_h);
         self.slots_used = self.slots_used.saturating_add(1);
+        self.slots.push(AtlasSlot {
+            x: pos.0,
+            y: pos.1,
+            cap_w: cell_w,
+            cap_h: cell_h,
+            used_w: cell_w,
+            used_h: cell_h,
+            last_used_frame: self.current_frame,
+        });
         Some(pos)
     }
 
-    /// Reset cursor state for a clean atlas page.
+    /// Allocate a `(cell_w, cell_h)` slot, returning `None` when the page is full.
+    pub fn alloc(&mut self, cell_w: u16, cell_h: u16) -> Option<(u16, u16)> {
+        self.alloc_shelf(cell_w, cell_h)
+    }
+
+    /// Allocate a fresh slot, reuse the oldest stale slot (`last_used_frame < current_frame`)
+    /// large enough to hold `(cell_w, cell_h)`, or reset the page if every slot is live or too small.
+    pub fn alloc_or_evict_lru(&mut self, cell_w: u16, cell_h: u16) -> Option<AtlasAllocResult> {
+        if !self.cell_fits_page(cell_w, cell_h) {
+            return None;
+        }
+        if let Some((x, y)) = self.alloc_shelf(cell_w, cell_h) {
+            return Some(AtlasAllocResult::Fresh { x, y });
+        }
+        let need_area = u32::from(cell_w) * u32::from(cell_h);
+        let mut best: Option<(u64, u32, usize)> = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.last_used_frame >= self.current_frame || s.cap_w < cell_w || s.cap_h < cell_h {
+                continue;
+            }
+            let waste = (u32::from(s.cap_w) * u32::from(s.cap_h)).saturating_sub(need_area);
+            let cand = (s.last_used_frame, waste, idx);
+            if best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, idx)) = best {
+            let slot = &mut self.slots[idx];
+            let prev_w = slot.used_w;
+            let prev_h = slot.used_h;
+            slot.used_w = cell_w;
+            slot.used_h = cell_h;
+            slot.last_used_frame = self.current_frame;
+            return Some(AtlasAllocResult::Reused {
+                x: slot.x,
+                y: slot.y,
+                prev_w,
+                prev_h,
+            });
+        }
+        self.reset();
+        self.full_page_resets = self.full_page_resets.saturating_add(1);
+        let (x, y) = self.alloc_shelf(cell_w, cell_h)?;
+        Some(AtlasAllocResult::ResetAndFresh { x, y })
+    }
+
+    /// Reset cursor state and slot metadata for a clean atlas page (preserves frame clock and reset count).
     pub fn reset(&mut self) {
         self.cursor_x = self.padding;
         self.cursor_y = self.padding;
         self.shelf_h = 0;
         self.slots_used = 0;
+        self.slots.clear();
     }
 }
 
@@ -429,6 +653,18 @@ impl<V> BoundedImageCache<V> {
         }
     }
 
+    /// Number of entries currently held in the cache.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True iff no entries are cached.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Total bytes currently held by cached entries.
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
@@ -443,13 +679,18 @@ impl<V> BoundedImageCache<V> {
         self.entries.last().map(|(_, _, v)| v)
     }
 
-    /// Insert `value` consuming `bytes`, returning any evicted values so GPU handles can be destroyed.
+    /// Insert `value` consuming `bytes`, returning evicted values (plus `value` itself if rejected
+    /// for exceeding budget) so non-`Drop` GPU handles (`WebGpuTexEntry`/`WebGlTexture`) never leak.
     pub fn insert(&mut self, key: WebImageKey, bytes: usize, value: V) -> Vec<V> {
         let mut evicted = Vec::new();
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key) {
             let (_, old_bytes, old_val) = self.entries.remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
             evicted.push(old_val);
+        }
+        if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
+            evicted.push(value);
+            return evicted;
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
@@ -997,15 +1238,195 @@ fn image_fit_bounds_and_uv(rect: Rect, img_w: u32, img_h: u32, fit: ImageFit) ->
     }
 }
 
-/// Compile a [`RecordedSceneFrame`] into painter-ordered GPU batches without CPU pixel readback.
+/// Union of clamped non-empty `damage` rects in backing-store device pixels `[x, y, w, h]`
+/// plus count of valid rects honored (`0` when empty or wholly out-of-bounds).
+#[must_use]
+pub fn compute_scene_damage_scissor(damage: &[Rect], vp_px: (u32, u32)) -> Option<([u32; 4], u64)> {
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut honored = 0u64;
+    for r in damage {
+        if let Some((x0, y0, x1, y1)) =
+            crate::common::blit::clamp_damage_rect(Some(*r), vp_px.0, vp_px.1)
+        {
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            honored = honored.saturating_add(1);
+        }
+    }
+    if honored == 0 || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some((
+        [
+            min_x as u32,
+            min_y as u32,
+            (max_x - min_x) as u32,
+            (max_y - min_y) as u32,
+        ],
+        honored,
+    ))
+}
+
+/// Compact Dual-Kawase parameters `(iterations, offset_px)` capped at 2 mip levels
+/// (`blur_half`, `blur_quarter`) to bound Web VRAM and WASM size.
+/// Exact pass count = `1 + 2 * iterations` (`3` for `iters == 1`, `5` for `iters == 2`),
+/// plus `1` cover quad = `2 * iterations + 2` total draw calls.
+#[must_use]
+pub fn compact_kawase_params(sigma_px: f32) -> (u8, f32) {
+    if !sigma_px.is_finite() || sigma_px <= 0.0 {
+        return (1, 0.0);
+    }
+    let iters = if sigma_px > 4.0 { 2u8 } else { 1u8 };
+    let offset = (sigma_px / f32::from(iters) * 0.5).clamp(0.5, 4.0);
+    (iters, offset)
+}
+
+/// Fixed-point transitive dirty-rect expansion mirroring `forma_render::gpu::expand_dirty_for_blurs`
+/// (`crates/forma-render/src/gpu.rs`).
+///
+/// Returns `(expanded_scissor_px, active_blur_flags)`.
+#[must_use]
+pub fn expand_scissor_for_blurs(
+    scissor: [u32; 4],
+    blurs: &[BackdropBlurOp],
+    dpr: f32,
+    vp_px: (u32, u32),
+) -> ([u32; 4], Vec<bool>) {
+    let eff_dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let vw = vp_px.0 as f32;
+    let vh = vp_px.1 as f32;
+    let mut x0 = (scissor[0] as f32).clamp(0.0, vw);
+    let mut y0 = (scissor[1] as f32).clamp(0.0, vh);
+    let mut x1 = (scissor[0].saturating_add(scissor[2]) as f32).clamp(x0, vw);
+    let mut y1 = (scissor[1].saturating_add(scissor[3]) as f32).clamp(y0, vh);
+    let mut active = vec![false; blurs.len()];
+    let mut changed = true;
+
+    while changed {
+        changed = false;
+        for (i, op) in blurs.iter().enumerate() {
+            if active[i] {
+                continue;
+            }
+            if op.transformed {
+                active[i] = true;
+                x0 = 0.0;
+                y0 = 0.0;
+                x1 = vw;
+                y1 = vh;
+                // Re-scan earlier blurs `j < i` that missed the initial smaller scissor.
+                changed = true;
+                continue;
+            }
+            if !is_valid_rect(op.rect) {
+                continue;
+            }
+            let mut ex0 = op.rect.x * eff_dpr;
+            let mut ey0 = op.rect.y * eff_dpr;
+            let mut ex1 = (op.rect.x + op.rect.width) * eff_dpr;
+            let mut ey1 = (op.rect.y + op.rect.height) * eff_dpr;
+            if let Some(c) = op.clip {
+                if !is_valid_rect(c) {
+                    continue;
+                }
+                ex0 = ex0.max(c.x * eff_dpr);
+                ey0 = ey0.max(c.y * eff_dpr);
+                ex1 = ex1.min((c.x + c.width) * eff_dpr);
+                ey1 = ey1.min((c.y + c.height) * eff_dpr);
+            }
+            ex0 = ex0.clamp(0.0, vw);
+            ey0 = ey0.clamp(0.0, vh);
+            ex1 = ex1.clamp(0.0, vw);
+            ey1 = ey1.clamp(0.0, vh);
+            if ex1 <= ex0 || ey1 <= ey0 {
+                continue;
+            }
+            let halo = if op.sigma.is_finite() && op.sigma > 0.0 {
+                (op.sigma * eff_dpr * 3.0).ceil().max(2.0)
+            } else {
+                2.0
+            };
+            if ex0 - halo < x1 && ex1 + halo > x0 && ey0 - halo < y1 && ey1 + halo > y0 {
+                active[i] = true;
+                let nx0 = x0.min(ex0);
+                let ny0 = y0.min(ey0);
+                let nx1 = x1.max(ex1);
+                let ny1 = y1.max(ey1);
+                if nx0 < x0 || ny0 < y0 || nx1 > x1 || ny1 > y1 {
+                    x0 = nx0;
+                    y0 = ny0;
+                    x1 = nx1;
+                    y1 = ny1;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let ox0 = (x0.floor().max(0.0) as u32).min(vp_px.0);
+    let oy0 = (y0.floor().max(0.0) as u32).min(vp_px.1);
+    let ox1 = (x1.ceil().max(0.0) as u32).min(vp_px.0).max(ox0);
+    let oy1 = (y1.ceil().max(0.0) as u32).min(vp_px.1).max(oy0);
+    (
+        [ox0, oy0, ox1.saturating_sub(ox0), oy1.saturating_sub(oy0)],
+        active,
+    )
+}
+
+fn is_non_axis_aligned(t: [f64; 6]) -> bool {
+    t[1].abs() > 1e-6 || t[2].abs() > 1e-6 || t[0] <= 0.0 || t[3] <= 0.0
+}
+
+fn scale_translate_rect(r: Rect, t: [f64; 6]) -> Rect {
+    Rect {
+        x: (f64::from(r.x) * t[0] + t[4]) as f32,
+        y: (f64::from(r.y) * t[3] + t[5]) as f32,
+        width: (f64::from(r.width) * t[0]) as f32,
+        height: (f64::from(r.height) * t[3]) as f32,
+    }
+}
+
+/// Compile a [`RecordedSceneFrame`] using conservative fallback capabilities (`FallbackTint` + `Srgb8Clamped`).
 ///
 /// # Errors
 /// Returns [`FormaError::InvalidOperation`] if layer depth exceeds [`MAX_LAYER_DEPTH`],
 /// instance count exceeds [`MAX_INSTANCES_PER_FRAME`], or glyph lookup fails.
 pub fn compile_scene_frame(
     frame: &RecordedSceneFrame,
+    viewport_px: (u32, u32),
+    dpr: f32,
+    atlas: &mut dyn GlyphAtlasLookup,
+    counters: &mut WebPresentCounters,
+) -> Result<CompiledScene, FormaError> {
+    compile_scene_frame_with_caps(
+        frame,
+        viewport_px,
+        dpr,
+        WebSceneCapabilities::default(),
+        atlas,
+        counters,
+    )
+}
+
+/// Compile a [`RecordedSceneFrame`] into painter-ordered GPU batches honoring negotiated Web capabilities.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if layer depth exceeds [`MAX_LAYER_DEPTH`],
+/// instance count exceeds [`MAX_INSTANCES_PER_FRAME`], or glyph lookup fails.
+pub fn compile_scene_frame_with_caps(
+    frame: &RecordedSceneFrame,
     _viewport_px: (u32, u32),
     dpr: f32,
+    caps: WebSceneCapabilities,
     atlas: &mut dyn GlyphAtlasLookup,
     counters: &mut WebPresentCounters,
 ) -> Result<CompiledScene, FormaError> {
@@ -1013,6 +1434,16 @@ pub fn compile_scene_frame(
         dpr
     } else {
         1.0
+    };
+    counters.backdrop_blur_mode = if caps.supports_kawase_blur {
+        BackdropBlurMode::Kawase
+    } else {
+        BackdropBlurMode::FallbackTint
+    };
+    counters.wide_color_mode = if caps.supports_hdr_p3 {
+        WideColorMode::HdrP3
+    } else {
+        WideColorMode::Srgb8Clamped
     };
     let mut scene = CompiledScene {
         transforms: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
@@ -1216,20 +1647,91 @@ pub fn compile_scene_frame(
             SceneItem::BackdropBlur {
                 rect,
                 radii,
+                sigma,
                 tint,
                 clip,
-                ..
             } => {
-                // Full Dual-Kawase BackdropBlur belongs to SPEC-V5-06-R2; encode as tinted translucent glass card.
-                push_solid_rrect(
-                    &mut scene,
-                    counters,
-                    current_layer,
-                    *rect,
-                    *radii,
-                    *tint,
-                    *clip,
-                )?;
+                if !is_valid_rect(*rect) {
+                    continue;
+                }
+                let (clip_rect, culled) = intersect_clip(current_layer.clip_rect, *clip);
+                if culled {
+                    continue;
+                }
+                if !sigma.is_finite() || *sigma <= 0.0 {
+                    push_solid_rrect(
+                        &mut scene,
+                        counters,
+                        current_layer,
+                        *rect,
+                        *radii,
+                        *tint,
+                        *clip,
+                    )?;
+                } else if !caps.supports_kawase_blur {
+                    counters.backdrop_blur_fallbacks =
+                        counters.backdrop_blur_fallbacks.saturating_add(1);
+                    push_solid_rrect(
+                        &mut scene,
+                        counters,
+                        current_layer,
+                        *rect,
+                        *radii,
+                        *tint,
+                        *clip,
+                    )?;
+                } else {
+                    if scene.instances.len() >= MAX_INSTANCES_PER_FRAME {
+                        return Err(FormaError::InvalidOperation {
+                            reason: String::from("SceneDirect instance limit exceeded"),
+                        });
+                    }
+                    let transformed = is_non_axis_aligned(current_layer.transform);
+                    let raw_clip = (clip_rect[2] >= 0.0).then_some(Rect {
+                        x: clip_rect[0],
+                        y: clip_rect[1],
+                        width: clip_rect[2],
+                        height: clip_rect[3],
+                    });
+                    let (op_rect, op_clip) = if transformed {
+                        (*rect, raw_clip)
+                    } else {
+                        (
+                            scale_translate_rect(*rect, current_layer.transform),
+                            raw_clip.map(|c| scale_translate_rect(c, current_layer.transform)),
+                        )
+                    };
+                    let blur_index = scene.backdrop_blurs.len() as u32;
+                    scene.backdrop_blurs.push(BackdropBlurOp {
+                        rect: op_rect,
+                        clip: op_clip,
+                        sigma: *sigma,
+                        transformed,
+                    });
+                    let cover_instance_idx = scene.instances.len() as u32;
+                    scene.instances.push(InstanceQuad {
+                        bounds: [rect.x, rect.y, rect.width, rect.height],
+                        radii: clamp_radii(*rect, *radii),
+                        color: [1.0, 1.0, 1.0, current_layer.opacity],
+                        border_color: normalize_rgba(*tint, 1.0),
+                        uv_rect: [0.0; 4],
+                        clip_rect,
+                        clip_radii: current_layer.clip_radii,
+                        params: [
+                            QuadKind::BackdropBlur as u32 as f32,
+                            *sigma,
+                            0.0,
+                            current_layer.transform_idx as f32,
+                        ],
+                    });
+                    scene.batches.push(DrawBatch::BackdropBlur {
+                        blur_index,
+                        cover_instance_idx,
+                    });
+                    let (iters, _) = compact_kawase_params(*sigma * eff_dpr);
+                    counters.draw_calls =
+                        counters.draw_calls.saturating_add(u64::from(iters) * 2 + 2);
+                }
             }
             SceneItem::Image {
                 rect,
@@ -1428,7 +1930,47 @@ pub fn compile_scene_frame(
                 color,
                 clip,
             } => {
-                if let Ok(rgba) = color.to_srgb_rgba8() {
+                if !is_valid_rect(*rect) {
+                    continue;
+                }
+                let (clip_rect, culled) = intersect_clip(current_layer.clip_rect, *clip);
+                if culled {
+                    continue;
+                }
+                if caps.supports_hdr_p3 {
+                    if let Ok(lin_p3) = color.to_extended_linear_p3()
+                        && lin_p3[3] > 0.0
+                    {
+                        push_quad(
+                            &mut scene,
+                            counters,
+                            BatchTexture::None,
+                            InstanceQuad {
+                                bounds: [rect.x, rect.y, rect.width, rect.height],
+                                radii: clamp_radii(*rect, *radii),
+                                color: [
+                                    lin_p3[0],
+                                    lin_p3[1],
+                                    lin_p3[2],
+                                    lin_p3[3] * current_layer.opacity,
+                                ],
+                                border_color: [0.0; 4],
+                                uv_rect: [0.0; 4],
+                                clip_rect,
+                                clip_radii: current_layer.clip_radii,
+                                params: [
+                                    QuadKind::WideRect as u32 as f32,
+                                    0.0,
+                                    0.0,
+                                    current_layer.transform_idx as f32,
+                                ],
+                            },
+                        )?;
+                    }
+                } else if let Ok(rgba) = color.to_srgb_rgba8()
+                    && rgba[3] > 0
+                {
+                    counters.wide_color_clamped = counters.wide_color_clamped.saturating_add(1);
                     push_solid_rrect(
                         &mut scene,
                         counters,
@@ -1574,6 +2116,27 @@ pub fn chunk_scene_for_uniform_transforms(
                 cur.batches.push(DrawBatch::PathStencilFill {
                     vert_start: new_v_start,
                     vert_count: new_v_count,
+                    cover_instance_idx: new_cover_idx,
+                });
+            }
+            DrawBatch::BackdropBlur {
+                blur_index,
+                cover_instance_idx,
+            } => {
+                let Some(mut cover) = compiled.instances.get(cover_instance_idx as usize).copied()
+                else {
+                    continue;
+                };
+                let g_idx = cover.params[3].round().max(0.0) as usize;
+                if !map.iter().any(|(g, _)| *g == g_idx) && cur.transforms.len() >= limit {
+                    flush(&mut chunks, &mut cur, &mut map);
+                }
+                let local = intern_local(&mut cur, &mut map, g_idx).unwrap_or(0);
+                cover.params[3] = local as f32;
+                let new_cover_idx = cur.instances.len() as u32;
+                cur.instances.push(cover);
+                cur.batches.push(DrawBatch::BackdropBlur {
+                    blur_index,
                     cover_instance_idx: new_cover_idx,
                 });
             }
@@ -2172,5 +2735,400 @@ mod tests {
             compile_scene_frame(&frame, (100, 100), 1.0, &mut atlas, &mut counters).unwrap();
         assert_eq!(lodpi.instances[0].bounds[0], 10.0);
         assert_eq!(lodpi.instances[0].bounds[1], 20.0);
+    }
+
+    #[test]
+    fn bounded_image_cache_rejects_oversize_without_evicting_healthy_entries() {
+        let mut cache = BoundedImageCache::new(8, 1024);
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        let evicted = cache.insert(WebImageKey(1), 256, 10u32);
+        assert!(evicted.is_empty());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 256);
+
+        let evicted = cache.insert(WebImageKey(2), 1025, 20u32);
+        assert_eq!(evicted, vec![20]);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 256);
+        assert_eq!(cache.get(WebImageKey(1)), Some(&10));
+        assert_eq!(cache.get(WebImageKey(2)), None);
+
+        let evicted = cache.insert(WebImageKey(1), 1025, 30u32);
+        assert_eq!(evicted, vec![10, 30]);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.get(WebImageKey(1)), None);
+
+        let evicted = cache.insert(WebImageKey(3), 1025, 40u32);
+        assert_eq!(evicted, vec![40]);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+
+        let mut zero_cache = BoundedImageCache::new(4, 0);
+        let evicted = zero_cache.insert(WebImageKey(9), 0, 99u32);
+        assert_eq!(evicted, vec![99]);
+        assert_eq!(zero_cache.len(), 0);
+        assert_eq!(zero_cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn shelf_atlas_lru_reuses_stale_slots_without_full_page_reset() {
+        let mut packer = ShelfAtlasPacker::new(256, 256, 1);
+        let mut live_positions: Vec<(u16, u16)> = Vec::new();
+        let mut saw_reuse = false;
+
+        // 256x256 with padding=1 fits 5x5 = 25 slots of 48x48 per page.
+        // Across 6 frames we allocate 10 slots/frame (60 total > 25) while keeping 10 live (< 50%).
+        for frame in 1..=6u64 {
+            packer.begin_frame(frame);
+            let mut next_live = Vec::new();
+            // Touch half of the prior frame's slots to prove live slots are never evicted.
+            for &(px, py) in live_positions.iter().take(5) {
+                packer.touch_slot(px, py);
+                next_live.push((px, py));
+            }
+            for _ in 0..10 {
+                let res = packer.alloc_or_evict_lru(48, 48).unwrap();
+                match res {
+                    AtlasAllocResult::Fresh { x, y } => next_live.push((x, y)),
+                    AtlasAllocResult::Reused {
+                        x,
+                        y,
+                        prev_w,
+                        prev_h,
+                    } => {
+                        saw_reuse = true;
+                        assert_eq!((prev_w, prev_h), (48, 48));
+                        assert!(
+                            !next_live.contains(&(x, y)),
+                            "must never overwrite a slot live in current frame"
+                        );
+                        next_live.push((x, y));
+                    }
+                    AtlasAllocResult::ResetAndFresh { .. } => {
+                        panic!("unexpected full page reset during frame {frame}");
+                    }
+                }
+            }
+            live_positions = next_live;
+        }
+        assert!(saw_reuse);
+        assert_eq!(packer.full_page_resets(), 0);
+
+        // Reuse with a smaller cell must report previous used extent for zero-padded overwrite.
+        packer.begin_frame(7);
+        let mut shrunk_reused = None;
+        for _ in 0..25 {
+            if let Some(AtlasAllocResult::Reused { prev_w, prev_h, .. }) =
+                packer.alloc_or_evict_lru(24, 24)
+            {
+                shrunk_reused = Some((prev_w, prev_h));
+                break;
+            }
+        }
+        assert_eq!(shrunk_reused, Some((48, 48)));
+        assert_eq!(packer.full_page_resets(), 0);
+
+        // Padding overflow and oversize requests must return None without resetting.
+        assert_eq!(packer.alloc_or_evict_lru(300, 300), None);
+        assert_eq!(packer.alloc_or_evict_lru(u16::MAX, 16), None);
+        assert_eq!(packer.alloc_or_evict_lru(16, u16::MAX), None);
+        assert_eq!(packer.full_page_resets(), 0);
+
+        // Single-frame live demand exceeding page capacity triggers ResetAndFresh cleanly.
+        packer.begin_frame(8);
+        let mut saw_reset = false;
+        for _ in 0..26 {
+            if matches!(
+                packer.alloc_or_evict_lru(48, 48),
+                Some(AtlasAllocResult::ResetAndFresh { .. })
+            ) {
+                saw_reset = true;
+                break;
+            }
+        }
+        assert!(saw_reset);
+        assert_eq!(packer.full_page_resets(), 1);
+    }
+
+    #[test]
+    fn web_scene_gpu_tracks_damage_backdrop_blur_and_wide_rect_telemetry() {
+        use forma_kernel::{ColorSpace, WideColor};
+
+        let wide_color = WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 1.4,
+            g: 0.2,
+            b: -0.1,
+            alpha: 0.9,
+        };
+        let expected_lin_p3 = wide_color.to_extended_linear_p3().unwrap();
+        let frame = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                SceneItem::BackdropBlur {
+                    rect: Rect {
+                        x: 10.0,
+                        y: 12.0,
+                        width: 80.0,
+                        height: 40.0,
+                    },
+                    radii: [8.0; 4],
+                    sigma: 6.0,
+                    tint: [255, 255, 255, 128],
+                    clip: None,
+                },
+                SceneItem::WideRect {
+                    rect: Rect {
+                        x: 20.0,
+                        y: 20.0,
+                        width: 60.0,
+                        height: 30.0,
+                    },
+                    radii: [4.0; 4],
+                    color: wide_color,
+                    clip: None,
+                },
+            ],
+        };
+
+        // Fallback mode: default compile_scene_frame reports fallback-tint & srgb8-clamped.
+        let mut atlas = TestAtlas::new(8, 8);
+        let mut fb_counters = WebPresentCounters::default();
+        let fb =
+            compile_scene_frame(&frame, (200, 100), 1.0, &mut atlas, &mut fb_counters).unwrap();
+        assert_eq!(
+            fb_counters.backdrop_blur_mode,
+            BackdropBlurMode::FallbackTint
+        );
+        assert_eq!(fb_counters.backdrop_blur_mode.as_str(), "fallback-tint");
+        assert_eq!(fb_counters.backdrop_blur_fallbacks, 1);
+        assert_eq!(fb_counters.wide_color_mode, WideColorMode::Srgb8Clamped);
+        assert_eq!(fb_counters.wide_color_mode.as_str(), "srgb8-clamped");
+        assert_eq!(fb_counters.wide_color_clamped, 1);
+        assert!(fb.backdrop_blurs.is_empty());
+
+        // Supported mode: emits Dual-Kawase batch and unclamped extended linear P3 WideRect.
+        let mut sup_counters = WebPresentCounters::default();
+        let caps = WebSceneCapabilities {
+            supports_kawase_blur: true,
+            supports_hdr_p3: true,
+        };
+        let sup = compile_scene_frame_with_caps(
+            &frame,
+            (200, 100),
+            1.0,
+            caps,
+            &mut atlas,
+            &mut sup_counters,
+        )
+        .unwrap();
+        assert_eq!(sup_counters.backdrop_blur_mode, BackdropBlurMode::Kawase);
+        assert_eq!(sup_counters.backdrop_blur_mode.as_str(), "kawase");
+        assert_eq!(sup_counters.backdrop_blur_fallbacks, 0);
+        assert_eq!(sup_counters.wide_color_mode, WideColorMode::HdrP3);
+        assert_eq!(sup_counters.wide_color_mode.as_str(), "hdr-p3");
+        assert_eq!(sup_counters.wide_color_clamped, 0);
+        assert_eq!(sup.backdrop_blurs.len(), 1);
+        assert!(matches!(
+            sup.batches.first(),
+            Some(DrawBatch::BackdropBlur {
+                blur_index: 0,
+                cover_instance_idx: 0
+            })
+        ));
+        let (iters, _) = compact_kawase_params(6.0);
+        assert_eq!(iters, 2);
+        // 1 blur (2*iters + 2 = 6) + 1 WideRect quad batch (1) = 7 draw calls.
+        assert_eq!(sup_counters.draw_calls, u64::from(iters) * 2 + 2 + 1);
+        assert_eq!(compact_kawase_params(2.0).0, 1);
+        let wide_inst = sup.instances[1];
+        assert_eq!(
+            wide_inst.params[0].round() as u32,
+            QuadKind::WideRect as u32
+        );
+        assert_eq!(wide_inst.color, expected_lin_p3);
+        assert!(wide_inst.color[0] > 1.0 && wide_inst.color[2] < 0.0);
+
+        // Damage scissor helper.
+        assert_eq!(
+            compute_scene_damage_scissor(
+                &[Rect {
+                    x: 10.2,
+                    y: 20.1,
+                    width: 50.2,
+                    height: 40.3,
+                }],
+                (200, 100),
+            ),
+            Some(([10, 20, 51, 41], 1))
+        );
+        assert_eq!(compute_scene_damage_scissor(&[], (200, 100)), None);
+        assert_eq!(
+            compute_scene_damage_scissor(
+                &[
+                    Rect {
+                        x: f32::NAN,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    Rect {
+                        x: 250.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ],
+                (200, 100),
+            ),
+            None
+        );
+
+        // Fixed-point transitive blur expansion (B hits A's halo -> union A+B; disjoint C stays inactive).
+        let blurs = vec![
+            BackdropBlurOp {
+                rect: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                },
+                clip: None,
+                sigma: 2.0,
+                transformed: false,
+            },
+            BackdropBlurOp {
+                rect: Rect {
+                    x: 52.0,
+                    y: 10.0,
+                    width: 30.0,
+                    height: 40.0,
+                },
+                clip: None,
+                sigma: 2.0,
+                transformed: false,
+            },
+            BackdropBlurOp {
+                rect: Rect {
+                    x: 160.0,
+                    y: 70.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                clip: None,
+                sigma: 2.0,
+                transformed: false,
+            },
+        ];
+        let (expanded, active) =
+            expand_scissor_for_blurs([20, 20, 10, 10], &blurs, 1.0, (200, 100));
+        assert_eq!(expanded, [10, 10, 72, 40]);
+        assert_eq!(active, vec![true, true, false]);
+
+        // Transformed blur appearing AFTER a disjoint blur must re-run the loop so the earlier blur activates.
+        let blurs_xform = vec![
+            BackdropBlurOp {
+                rect: Rect {
+                    x: 160.0,
+                    y: 70.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                clip: None,
+                sigma: 2.0,
+                transformed: false,
+            },
+            BackdropBlurOp {
+                rect: Rect {
+                    x: 40.0,
+                    y: 40.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                clip: None,
+                sigma: 2.0,
+                transformed: true,
+            },
+        ];
+        let (expanded_full, active_xform) =
+            expand_scissor_for_blurs([0, 0, 10, 10], &blurs_xform, 1.0, (200, 100));
+        assert_eq!(expanded_full, [0, 0, 200, 100]);
+        assert_eq!(active_xform, vec![true, true]);
+
+        // Chunking with > 64 transforms followed by BackdropBlur must rebase both cover_instance_idx and params[3].
+        let mut many_items = Vec::new();
+        for i in 0..70usize {
+            many_items.push(SceneItem::PushLayer {
+                clip: None,
+                opacity: 1.0,
+                transform: Affine2D([1.0, 0.0, 0.0, 1.0, i as f64, (i * 3) as f64]),
+            });
+            many_items.push(SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 8.0,
+                    height: 8.0,
+                },
+                rgba: [10, 20, 30, 255],
+                clip: None,
+            });
+            many_items.push(SceneItem::PopLayer);
+        }
+        let target_xform = [1.0, 0.0, 0.0, 1.0, 77.0, 99.0];
+        many_items.push(SceneItem::PushLayer {
+            clip: None,
+            opacity: 1.0,
+            transform: Affine2D([1.0, 0.0, 0.0, 1.0, 77.0, 99.0]),
+        });
+        many_items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 4.0,
+                y: 4.0,
+                width: 30.0,
+                height: 20.0,
+            },
+            radii: [4.0; 4],
+            sigma: 3.0,
+            tint: [255, 255, 255, 100],
+            clip: None,
+        });
+        many_items.push(SceneItem::PopLayer);
+        let many_frame = RecordedSceneFrame {
+            frame_index: 2,
+            items: many_items,
+        };
+        let mut c2 = WebPresentCounters::default();
+        let compiled_many =
+            compile_scene_frame_with_caps(&many_frame, (300, 300), 1.0, caps, &mut atlas, &mut c2)
+                .unwrap();
+        assert!(compiled_many.transforms.len() > MAX_GPU_TRANSFORMS);
+        let chunks = chunk_scene_for_uniform_transforms(&compiled_many, MAX_GPU_TRANSFORMS);
+        assert!(chunks.len() >= 2);
+        let mut found_blur = false;
+        for chunk in &chunks {
+            assert!(chunk.transforms.len() <= MAX_GPU_TRANSFORMS);
+            for b in &chunk.batches {
+                if let DrawBatch::BackdropBlur {
+                    blur_index: 0,
+                    cover_instance_idx,
+                } = *b
+                {
+                    let cover = chunk.instances[cover_instance_idx as usize];
+                    assert_eq!(
+                        cover.params[0].round() as u32,
+                        QuadKind::BackdropBlur as u32
+                    );
+                    let local_idx = cover.params[3].round() as usize;
+                    assert_eq!(chunk.transforms[local_idx], target_xform);
+                    found_blur = true;
+                }
+            }
+        }
+        assert!(found_blur);
     }
 }

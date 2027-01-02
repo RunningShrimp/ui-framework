@@ -42,14 +42,17 @@ pub use framebuffer::{
     copy_rgba_rows_by_stride, sanitize_damage_region,
 };
 pub use ime_a11y::{
-    ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
-    OhosImeBridge, OhosImeCommitV3, OhosImeEvent, OhosSemanticAction, element_id_to_i32,
-    map_ohos_a11y_action, map_ohos_ime_event, packed_element_id_to_i32,
-    project_accesskit_to_ohos_elements, scale_a11y_rect_to_px, validate_ime_commit_v3,
+    ImeCursorRect, MAX_LOCALE_TAG_LEN, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge,
+    OhosImeAction, OhosImeBridge, OhosImeCommitV3, OhosImeEvent, OhosSemanticAction,
+    a11y_action_code, element_id_to_i32, map_ohos_a11y_action, map_ohos_ime_event,
+    ohos_semantic_to_ax_action, packed_element_id_to_i32, project_accesskit_to_ohos_elements,
+    scale_a11y_rect_to_px, validate_bcp47_locale, validate_ime_commit_v3,
 };
 pub use stage::{
-    HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,
-    HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosPresentPath, TitlebarAvoidRect,
+    HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonyFoldPosture, HarmonySafeInsets,
+    HarmonySurfaceAdapter, HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosAxisEvent,
+    OhosHoverEvent, OhosInputQueue, OhosPresentPath, OhosTouchPoint, TitlebarAvoidRect,
+    parse_fold_creases_json,
 };
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
@@ -128,9 +131,13 @@ mod stub {
             clipboard_bridge: crate::common::stub::BridgeSlot<
                 dyn crate::harmonyos::pc_ffi::OhosClipboardBridge,
             >,
+            permission_bridge:
+                crate::common::stub::BridgeSlot<dyn crate::shell::OsPermissionBridge>,
+            pending_shell_events: std::collections::VecDeque<crate::shell::ShellEvent>,
         }
         ext: EXT,
         reason: REASON,
+        skip_os_shell: true,
         impl_body: {
             /// 空壳构造(默认 `Mobile` 形态)。
             #[must_use]
@@ -144,7 +151,17 @@ mod stub {
                 Self {
                     form_factor,
                     clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+                    permission_bridge: crate::common::stub::BridgeSlot::default(),
+                    pending_shell_events: std::collections::VecDeque::new(),
                 }
+            }
+
+            /// Install or clear an optional ArkTS/host permission callback bridge (`SPEC-V6-04-R6`).
+            pub fn set_permission_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::shell::OsPermissionBridge>>,
+            ) {
+                self.permission_bridge.set(bridge);
             }
 
             /// 当前形态。
@@ -235,6 +252,47 @@ mod stub {
             ) -> Vec<(forma_kernel::NodeId, forma_runtime::AxAction)> {
                 Vec::new()
             }
+        }
+    }
+
+    impl crate::shell::OsShell for HarmonyosSurface {
+        fn query_permission(
+            &self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            let label = match self.form_factor {
+                HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+                HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+            };
+            crate::shell::query_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                label,
+                kind,
+            )
+        }
+
+        fn request_permission(
+            &mut self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            let label = match self.form_factor {
+                HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+                HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+            };
+            crate::shell::request_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                label,
+                kind,
+            )
+        }
+
+        /// Forwarded from `UIAbility.onNewWant` / `want.uri`.
+        fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+            crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+        }
+
+        fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+            self.pending_shell_events.drain(..).collect()
         }
     }
 }
@@ -418,6 +476,134 @@ mod tests {
         assert!(matches!(
             s.read_clipboard_payload(),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn ohos_multi_touch_axis_hover_and_image_clipboard_roundtrip() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, FormaError, ImageBuffer};
+
+        use crate::harmonyos::pc_ffi::OhosClipboardBridge;
+
+        struct Bridge(Mutex<ClipboardPayload>);
+        impl OhosClipboardBridge for Bridge {
+            fn read_payload(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_payload(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+        }
+
+        let mut queue = crate::harmonyos::OhosInputQueue::new();
+        let points = [
+            crate::harmonyos::OhosTouchPoint {
+                pointer_id: 1,
+                x: 10.0,
+                y: 20.0,
+                pressure: 1.5,
+                kind: 0,
+            },
+            crate::harmonyos::OhosTouchPoint {
+                pointer_id: 7,
+                x: 100.0,
+                y: 200.0,
+                pressure: -0.25,
+                kind: 1,
+            },
+        ];
+        queue.push_touch_batch(1, &points).unwrap();
+        let batches = queue.take_touch_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].1.len(), 2);
+        assert_eq!(batches[0].1[0].pointer_id, 1);
+        assert_eq!(batches[0].1[0].pressure, 1.0);
+        assert_eq!(batches[0].1[1].pointer_id, 7);
+        assert_eq!(batches[0].1[1].pressure, 0.0);
+        assert!(
+            queue
+                .push_touch_batch(
+                    1,
+                    &[crate::harmonyos::OhosTouchPoint {
+                        pointer_id: 2,
+                        x: f32::NAN,
+                        y: 0.0,
+                        pressure: 0.5,
+                        kind: 0,
+                    }]
+                )
+                .is_err()
+        );
+
+        queue.push_axis(1, 3.5, -12.0);
+        queue.push_axis(1, f32::INFINITY, 1.0);
+        let axes = queue.take_axis_events();
+        assert_eq!(
+            axes,
+            vec![(
+                1,
+                crate::harmonyos::OhosAxisEvent {
+                    delta_x: 3.5,
+                    delta_y: -12.0,
+                }
+            )]
+        );
+
+        queue.push_hover(1, true, 40.0, 50.0);
+        queue.push_hover(1, false, f32::NAN, 50.0);
+        let hovers = queue.take_hover_events();
+        assert_eq!(
+            hovers,
+            vec![(
+                1,
+                crate::harmonyos::OhosHoverEvent {
+                    is_hover: true,
+                    x: 40.0,
+                    y: 50.0,
+                }
+            )]
+        );
+
+        let mut surface =
+            super::HarmonyosSurface::with_form_factor(crate::harmonyos::HarmonyFormFactor::Pc2In1);
+        surface.set_clipboard_bridge(Some(Arc::new(Bridge(Mutex::new(
+            ClipboardPayload::default(),
+        )))));
+        let image = ImageBuffer::new(2, 1, vec![255, 0, 128, 255, 10, 20, 30, 200]);
+        let img_payload = ClipboardPayload {
+            image_rgba: Some(image.clone()),
+            ..ClipboardPayload::default()
+        };
+        surface.write_clipboard_payload(&img_payload).unwrap();
+        let read_back = surface.read_clipboard_payload().unwrap();
+        assert_eq!(read_back.image_rgba, Some(image));
+
+        // Bad dimensions and byte length mismatch must fail cleanly.
+        let bad_dims = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(0, 1, Vec::new())),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            surface.write_clipboard_payload(&bad_dims),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let bad_len = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(2, 2, vec![1, 2, 3, 4])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            surface.write_clipboard_payload(&bad_len),
+            Err(FormaError::InvalidOperation { .. })
         ));
     }
 }

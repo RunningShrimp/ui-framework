@@ -29,6 +29,8 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static final int AX_FLAG_DISABLED = 1 << 1;
     private static final int AX_FLAG_CHECKED = 1 << 2;
     private static final int AX_FLAG_SELECTED = 1 << 4;
+    private static final int MAX_MOTION_POINTERS = 32;
+    private static final int MOTION_ACTION_HOVER = 4;
 
     static {
         System.loadLibrary("forma_android_e2e");
@@ -38,6 +40,10 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private FrameLayout hybridContainer;
     private boolean hybridBridgeAttached;
     private final AccessibilityNodeProvider axProvider;
+    private FormaInputConnection activeInputConnection;
+    private boolean imeActive;
+    private final float[] caretScratch = new float[4];
+    private float[] lastCaretRect;
 
     public FormaSurfaceView(Activity hostActivity) {
         super(hostActivity);
@@ -101,15 +107,51 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         }
         hybridContainer = null;
         hostActivity = null;
+        activeInputConnection = null;
+        imeActive = false;
+        lastCaretRect = null;
     }
 
     boolean onVsync(long frameTimeNanos) {
         boolean keepRunning = nativeTick(frameTimeNanos);
         applyPendingHybridOps();
+        syncImeCursorAndVisibility();
         if (hostActivity instanceof FormaActivity) {
             ((FormaActivity) hostActivity).applyClipboardOps();
         }
         return keepRunning;
+    }
+
+    private void syncImeCursorAndVisibility() {
+        boolean hasCaret = nativeReadImeCursorRect(caretScratch);
+        if (!hasCaret) {
+            imeActive = false;
+            lastCaretRect = null;
+            if (activeInputConnection != null) {
+                activeInputConnection.clearCaretRect();
+            }
+            return;
+        }
+        if (activeInputConnection == null) {
+            return;
+        }
+        if (!imeActive) {
+            imeActive = true;
+            activeInputConnection.showSoftInput();
+        }
+        boolean changed = lastCaretRect == null
+                || lastCaretRect[0] != caretScratch[0]
+                || lastCaretRect[1] != caretScratch[1]
+                || lastCaretRect[2] != caretScratch[2]
+                || lastCaretRect[3] != caretScratch[3];
+        if (changed) {
+            if (lastCaretRect == null) {
+                lastCaretRect = new float[4];
+            }
+            System.arraycopy(caretScratch, 0, lastCaretRect, 0, 4);
+            activeInputConnection.updateCursorAnchorInfo(
+                    caretScratch[0], caretScratch[1], caretScratch[2], caretScratch[3]);
+        }
     }
 
     void applyPendingHybridOps() {
@@ -192,27 +234,105 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        int kind;
-        switch (event.getActionMasked()) {
+        if (event == null) {
+            return false;
+        }
+        int total = event.getPointerCount();
+        if (total <= 0) {
+            return false;
+        }
+        int action = event.getActionMasked();
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
-                kind = 0;
-                break;
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                int idx = event.getActionIndex();
+                return dispatchMotionPointers(event, 0, idx, 1, false);
+            }
             case MotionEvent.ACTION_MOVE:
-                kind = 1;
-                break;
+                return dispatchMotionPointers(
+                        event, 1, 0, Math.min(total, MAX_MOTION_POINTERS), false);
             case MotionEvent.ACTION_UP:
-                kind = 2;
-                break;
+            case MotionEvent.ACTION_POINTER_UP: {
+                int idx = event.getActionIndex();
+                boolean dispatched = dispatchMotionPointers(event, 2, idx, 1, false);
+                if (dispatched && action == MotionEvent.ACTION_UP) {
+                    performClick();
+                }
+                return dispatched;
+            }
             case MotionEvent.ACTION_CANCEL:
-                kind = 3;
-                break;
+                return dispatchMotionPointers(
+                        event, 3, 0, Math.min(total, MAX_MOTION_POINTERS), false);
             default:
                 return super.onTouchEvent(event);
         }
-        nativeOnTouch(kind, event.getX(), event.getY());
-        if (kind == 2) {
-            performClick();
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (event == null) {
+            return false;
         }
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            if (!Float.isFinite(hScroll)
+                    || !Float.isFinite(vScroll)
+                    || (hScroll == 0.0f && vScroll == 0.0f)) {
+                return false;
+            }
+            nativeOnScroll(event.getX(), event.getY(), hScroll, vScroll, event.getMetaState());
+            return true;
+        }
+        if (action == MotionEvent.ACTION_HOVER_ENTER
+                || action == MotionEvent.ACTION_HOVER_MOVE
+                // ACTION_HOVER_EXIT maps to MOTION_ACTION_HOVER (PointerMove) because
+                // forma_kernel::EventType does not include PointerLeave in Wave 51 (frozen per SPEC-V6-04 §5).
+                || action == MotionEvent.ACTION_HOVER_EXIT) {
+            int total = event.getPointerCount();
+            if (total <= 0) {
+                return false;
+            }
+            return dispatchMotionPointers(
+                    event, MOTION_ACTION_HOVER, 0, Math.min(total, MAX_MOTION_POINTERS), true);
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
+    private boolean dispatchMotionPointers(
+            MotionEvent event, int kind, int startIdx, int count, boolean hover) {
+        int total = event.getPointerCount();
+        if (count <= 0 || startIdx < 0 || count > MAX_MOTION_POINTERS || startIdx + count > total) {
+            return false;
+        }
+        int[] pointerIds = new int[count];
+        int[] toolTypes = new int[count];
+        float[] xs = new float[count];
+        float[] ys = new float[count];
+        float[] pressures = new float[count];
+        float[] tilts = new float[count];
+        float[] orientations = new float[count];
+        for (int i = 0; i < count; i++) {
+            int pIdx = startIdx + i;
+            pointerIds[i] = event.getPointerId(pIdx);
+            toolTypes[i] = event.getToolType(pIdx);
+            xs[i] = event.getX(pIdx);
+            ys[i] = event.getY(pIdx);
+            pressures[i] = hover ? 0.0f : event.getPressure(pIdx);
+            tilts[i] = event.getAxisValue(MotionEvent.AXIS_TILT, pIdx);
+            orientations[i] = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pIdx);
+        }
+        nativeOnMotion(
+                kind,
+                pointerIds,
+                toolTypes,
+                xs,
+                ys,
+                pressures,
+                tilts,
+                orientations,
+                event.getMetaState());
         return true;
     }
 
@@ -256,7 +376,11 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
-        return new FormaInputConnection(this, outAttrs);
+        FormaInputConnection conn = new FormaInputConnection(this, outAttrs);
+        this.activeInputConnection = conn;
+        this.imeActive = false;
+        this.lastCaretRect = null;
+        return conn;
     }
 
     @Override
@@ -455,6 +579,18 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native void nativeOnSurfaceDestroyed();
     private static native boolean nativeTick(long frameTimeNanos);
     private static native void nativeOnTouch(int kind, float x, float y);
+    static native void nativeOnMotion(
+            int action,
+            int[] pointerIds,
+            int[] toolTypes,
+            float[] xs,
+            float[] ys,
+            float[] pressures,
+            float[] tilts,
+            float[] orientations,
+            int metaState);
+    static native void nativeOnScroll(
+            float x, float y, float hScroll, float vScroll, int metaState);
     private static native boolean nativeOnKey(int keycode, boolean shift, boolean pressed);
     static native void nativeOnTextInput(String text);
     static native void nativeOnComposition(int phase, String text);
@@ -462,6 +598,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     static native void nativeOnDeleteSurrounding(int beforeUtf16, int afterUtf16);
     static native void nativeOnSetSelection(int startUtf16, int endUtf16);
     static native void nativeOnEditorAction(int actionId);
+    private static native boolean nativeReadImeCursorRect(float[] out4);
     static native void nativeOnClipboardSnapshot(String plainText, String html, String[] uris);
     static native String[] nativeDrainClipboardOps();
     private static native void nativeOnDragDrop(

@@ -6,7 +6,6 @@
 
 use crate::cache::LayoutCacheTable;
 use crate::leaf::LeafTextBridge;
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use forma_kernel::{FormaError, NodeArena, NodeId, NodeTable};
@@ -61,7 +60,7 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
     /// 仅在 RTL 模式下记录本轮写入 `unrounded` 的节点集,避免脏重排二次镜像干净后代。
     track_written: bool,
-    written_unrounded: RefCell<BTreeSet<NodeId>>,
+    written_unrounded: RefCell<Vec<NodeId>>,
     /// 多槽 LRU 兄弟链游标缓存:嵌套容器交替调用 `get_child_id` 时避免 O(N^2) 回扫且零堆分配。
     child_cursor: RefCell<[Option<(NodeId, usize, NodeId)>; CHILD_CURSOR_CAP]>,
     /// 遍历途中 `first_child()/next_sibling()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
@@ -185,7 +184,7 @@ impl LayoutWorld<'_, '_> {
 
     /// 仅对本轮新写入 `unrounded` 的节点执行单遍水平镜像与逻辑边距互换。
     fn mirror_written_rtl(&mut self, root: NodeId) {
-        let written: Vec<NodeId> = self.written_unrounded.borrow().iter().copied().collect();
+        let written: Vec<NodeId> = self.written_unrounded.borrow().clone();
         for node in written {
             if self.style_ref(node).display == Display::None {
                 continue;
@@ -276,7 +275,10 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
     fn set_unrounded_layout(&mut self, node_id: TaffyNodeId, layout: &Layout) {
         let kernel_id = self.kernel_id(node_id);
         if self.track_written {
-            self.written_unrounded.borrow_mut().insert(kernel_id);
+            let mut w = self.written_unrounded.borrow_mut();
+            if !w.contains(&kernel_id) {
+                w.push(kernel_id);
+            }
         }
         self.cache.unrounded.insert(kernel_id, *layout);
     }
@@ -466,11 +468,23 @@ impl RoundTree for LayoutWorld<'_, '_> {
 ///
 /// 向上传播确保修改单个叶子时其祖先容器重新测量,同时不污染未受影响的兄弟子树。
 /// 迭代栈实现,避免深树栈溢出。
-fn collect_dirty_nodes(tree: &NodeArena, roots: &[NodeId]) -> BTreeSet<NodeId> {
-    let mut set = BTreeSet::new();
+fn collect_dirty_nodes(tree: &NodeArena, roots: &[NodeId]) -> Vec<NodeId> {
+    let mut set: Vec<NodeId> = Vec::new();
+    let mut insert = |id: NodeId| -> bool {
+        let key = ((u64::from(id.index)) << 32) | u64::from(id.generation);
+        match set.binary_search_by_key(&key, |n| {
+            ((u64::from(n.index)) << 32) | u64::from(n.generation)
+        }) {
+            Ok(_) => false,
+            Err(idx) => {
+                set.insert(idx, id);
+                true
+            }
+        }
+    };
     let mut stack = Vec::from(roots);
     while let Some(id) = stack.pop() {
-        if !set.insert(id) {
+        if !insert(id) {
             continue;
         }
         let mut child = tree.first_child(id).ok().flatten();
@@ -483,7 +497,7 @@ fn collect_dirty_nodes(tree: &NodeArena, roots: &[NodeId]) -> BTreeSet<NodeId> {
     for &root in roots {
         let mut cursor = tree.parent(root).ok().flatten();
         while let Some(ancestor) = cursor {
-            if !set.insert(ancestor) {
+            if !insert(ancestor) {
                 break;
             }
             cursor = tree.parent(ancestor).ok().flatten();
@@ -785,7 +799,7 @@ pub fn run_layout_with_text_dpr_dir(
         cache,
         leaf_bridge,
         track_written: direction == LayoutDirection::Rtl,
-        written_unrounded: RefCell::new(BTreeSet::new()),
+        written_unrounded: RefCell::new(Vec::new()),
         child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
         broken: Cell::new(false),
     };
@@ -1397,7 +1411,7 @@ mod tests {
             cache: &mut cache,
             leaf_bridge: None,
             track_written: false,
-            written_unrounded: RefCell::new(BTreeSet::new()),
+            written_unrounded: RefCell::new(Vec::new()),
             child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
             broken: Cell::new(false),
         };
@@ -1468,7 +1482,7 @@ mod tests {
                 cache: &mut cache,
                 leaf_bridge: None,
                 track_written: false,
-                written_unrounded: RefCell::new(BTreeSet::new()),
+                written_unrounded: RefCell::new(Vec::new()),
                 child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
@@ -1500,7 +1514,7 @@ mod tests {
                 cache: &mut cache,
                 leaf_bridge: None,
                 track_written: false,
-                written_unrounded: RefCell::new(BTreeSet::new()),
+                written_unrounded: RefCell::new(Vec::new()),
                 child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
@@ -1587,7 +1601,7 @@ mod tests {
             cache: &mut cache,
             leaf_bridge: None,
             track_written: false,
-            written_unrounded: RefCell::new(BTreeSet::new()),
+            written_unrounded: RefCell::new(Vec::new()),
             child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
             broken: Cell::new(false),
         };

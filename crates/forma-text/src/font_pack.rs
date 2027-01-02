@@ -91,20 +91,20 @@ pub(crate) fn validate_font_pack_bytes(bytes: &[u8]) -> Result<usize, forma_kern
         });
     }
     if magic == b"ttcf" {
-        let Some(count) = ttf_parser::fonts_in_collection(bytes).filter(|&n| n > 0) else {
+        let Some(count) = crate::outline::sfnt_collection_len(bytes) else {
             return Err(forma_kernel::FormaError::InvalidOperation {
                 reason: "TTC font pack contains zero faces".to_owned(),
             });
         };
         for idx in 0..count {
-            if ttf_parser::Face::parse(bytes, idx).is_err() {
+            if crate::outline::validate_sfnt_face(bytes, idx).is_none() {
                 return Err(forma_kernel::FormaError::InvalidOperation {
                     reason: format!("TTC font pack failed SFNT validation at face {idx}"),
                 });
             }
         }
         Ok(count as usize)
-    } else if ttf_parser::Face::parse(bytes, 0).is_err() {
+    } else if crate::outline::validate_sfnt_face(bytes, 0).is_none() {
         Err(forma_kernel::FormaError::InvalidOperation {
             reason: "font pack failed SFNT header validation".to_owned(),
         })

@@ -47,6 +47,8 @@ pub const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 pub const KEY_COLOR_SCHEME: &str = "color-scheme";
 /// XDG contrast key (`0` = standard, `1` = high contrast).
 pub const KEY_CONTRAST: &str = "contrast";
+/// XDG reduced-motion key (`0` = no preference, `1` = reduce).
+pub const KEY_REDUCED_MOTION: &str = "reduced-motion";
 /// Maximum nested `DbusValue::Variant` depth unwrapped by appearance decoders (well below `MAX_DBUS_DEPTH = 32`).
 const MAX_APPEARANCE_VARIANT_DEPTH: usize = 4;
 /// D-Bus daemon bus name / path / interface.
@@ -322,13 +324,15 @@ pub fn build_settings_read_call(serial: u32, namespace: &str, key: &str) -> Dbus
     )
 }
 
-/// Appearance preference update decoded from `org.freedesktop.portal.Settings` (`SPEC-V4-05-R1`).
+/// Appearance preference update decoded from `org.freedesktop.portal.Settings` (`SPEC-V4-05-R1`, `SPEC-V6-04-R4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortalAppearanceEvent {
     /// OS light/dark preference changed.
     ColorScheme(forma_kernel::ColorScheme),
     /// OS high-contrast preference changed.
     Contrast(forma_kernel::ContrastMode),
+    /// OS reduced-motion preference changed (`SPEC-V6-04-R4`).
+    ReducedMotion(bool),
 }
 
 fn unwrap_variant_bounded(mut val: &DbusValue) -> Option<&DbusValue> {
@@ -359,6 +363,16 @@ pub fn decode_contrast_setting(val: &DbusValue) -> Option<forma_kernel::Contrast
     match unwrap_variant_bounded(val)? {
         DbusValue::Uint32(1) => Some(forma_kernel::ContrastMode::High),
         DbusValue::Uint32(0) => Some(forma_kernel::ContrastMode::Standard),
+        _ => None,
+    }
+}
+
+/// Decode `org.freedesktop.appearance` `reduced-motion` (`1` = reduced, `0` = normal, other/absent = `None`).
+#[must_use]
+pub fn decode_reduced_motion_setting(val: &DbusValue) -> Option<bool> {
+    match unwrap_variant_bounded(val)? {
+        DbusValue::Uint32(1) => Some(true),
+        DbusValue::Uint32(0) => Some(false),
         _ => None,
     }
 }
@@ -402,11 +416,17 @@ pub fn parse_setting_changed_signal(msg: &DbusMessage) -> Option<PortalAppearanc
             decode_color_scheme_setting(value).map(PortalAppearanceEvent::ColorScheme)
         }
         KEY_CONTRAST => decode_contrast_setting(value).map(PortalAppearanceEvent::Contrast),
+        KEY_REDUCED_MOTION => {
+            decode_reduced_motion_setting(value).map(PortalAppearanceEvent::ReducedMotion)
+        }
         _ => None,
     }
 }
 
 /// Route a decoded [`PortalAppearanceEvent`] idempotently into [`forma_runtime::ThemeProvider`].
+///
+/// [`PortalAppearanceEvent::ReducedMotion`] is owned by `AdaptiveEnvironment` rather than
+/// `ThemeProvider`, so it returns `false` here and must be forwarded separately.
 pub fn apply_portal_appearance_event(
     provider: &mut forma_runtime::ThemeProvider,
     event: PortalAppearanceEvent,
@@ -416,6 +436,35 @@ pub fn apply_portal_appearance_event(
             provider.set_dark_mode(matches!(scheme, forma_kernel::ColorScheme::Dark))
         }
         PortalAppearanceEvent::Contrast(contrast) => provider.set_contrast_mode(contrast),
+        PortalAppearanceEvent::ReducedMotion(_) => false,
+    }
+}
+
+/// Read `org.freedesktop.appearance` `reduced-motion` (`1` = `Some(true)`, `0` = `Some(false)`,
+/// absent/unsupported = `None` without fabricating a default).
+///
+/// # Errors
+/// Returns [`FormaError::CapabilityDenied`] when `linux-portal` is unavailable or session bus
+/// cannot be reached.
+pub fn read_reduced_motion_setting() -> Result<Option<bool>, FormaError> {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        runtime::read_reduced_motion_setting_until(runtime::appearance_deadline())
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(capability_denied(
+            PORTAL_EXT,
+            "XDG portal requires target_os=linux (non-OHOS) and feature linux-portal",
+        ))
     }
 }
 
@@ -538,11 +587,21 @@ pub(crate) use runtime::PortalAppearanceListener;
     not(target_env = "ohos"),
     feature = "linux-portal"
 ))]
-#[cfg_attr(
-    not(any(feature = "linux-wayland", feature = "linux-x11")),
-    allow(unused_imports)
-)]
-pub(crate) use runtime::{appearance_deadline, read_appearance_settings_until};
+pub(crate) use runtime::appearance_deadline;
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal",
+    feature = "linux-x11"
+))]
+pub(crate) use runtime::read_appearance_settings_until;
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+#[cfg_attr(not(feature = "linux-wayland"), allow(unused_imports))]
+pub(crate) use runtime::read_appearance_with_reduced_motion_until;
 
 #[cfg(all(
     target_os = "linux",
@@ -567,15 +626,16 @@ mod runtime {
 
     use super::{
         APPEARANCE_NAMESPACE, IFACE_GLOBAL_SHORTCUTS, IFACE_REQUEST, KEY_COLOR_SCHEME,
-        KEY_CONTRAST, PORTAL_BUS_NAME, PORTAL_EXT, PORTAL_OBJECT_PATH,
+        KEY_CONTRAST, KEY_REDUCED_MOTION, PORTAL_BUS_NAME, PORTAL_EXT, PORTAL_OBJECT_PATH,
         PORTAL_RESPONSE_TIMEOUT_SECS, build_add_match_gs_activated,
         build_add_match_request_response, build_add_match_settings_changed,
         build_add_notification_call, build_gs_bind_shortcuts_call, build_gs_create_session_call,
         build_gs_session_close_call, build_open_file_call, build_remove_match_gs_activated,
         build_remove_match_request_response, build_save_file_call, build_settings_read_call,
-        decode_color_scheme_setting, decode_contrast_setting, expected_request_path,
-        is_session_bus_reachable, next_handle_token, parse_gs_activated_signal,
-        parse_gs_create_session_response, parse_request_response_uris, shortcut_to_xdg_trigger,
+        decode_color_scheme_setting, decode_contrast_setting, decode_reduced_motion_setting,
+        expected_request_path, is_session_bus_reachable, next_handle_token,
+        parse_gs_activated_signal, parse_gs_create_session_response, parse_request_response_uris,
+        shortcut_to_xdg_trigger,
     };
 
     const APPEARANCE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -847,6 +907,81 @@ mod runtime {
         let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
         read_appearance_settings_at_until(&addr, deadline)
+    }
+
+    pub(in crate::linux::portal) fn read_appearance_with_reduced_motion_at_until(
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>, Option<bool>), FormaError> {
+        let (mut stream, mut reader, _unique_name) = connect_session_bus_at(addr, deadline)?;
+        let (raw_scheme, service_unknown) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            2,
+            APPEARANCE_NAMESPACE,
+            KEY_COLOR_SCHEME,
+            deadline,
+        )?;
+        if service_unknown {
+            return Ok((None, None, None));
+        }
+        let (raw_contrast, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            3,
+            APPEARANCE_NAMESPACE,
+            KEY_CONTRAST,
+            deadline,
+        )?;
+        // Absent key / missing schema arrives as a D-Bus error and yields `None`.
+        let (raw_reduced, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            4,
+            APPEARANCE_NAMESPACE,
+            KEY_REDUCED_MOTION,
+            deadline,
+        )?;
+        Ok((
+            raw_scheme.as_ref().and_then(decode_color_scheme_setting),
+            raw_contrast.as_ref().and_then(decode_contrast_setting),
+            raw_reduced.as_ref().and_then(decode_reduced_motion_setting),
+        ))
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn read_appearance_with_reduced_motion_until(
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>, Option<bool>), FormaError> {
+        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
+        read_appearance_with_reduced_motion_at_until(&addr, deadline)
+    }
+
+    pub(in crate::linux::portal) fn read_reduced_motion_setting_at_until(
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<Option<bool>, FormaError> {
+        let (mut stream, mut reader, _unique_name) = connect_session_bus_at(addr, deadline)?;
+        // Absent key / missing portal schema arrives as a D-Bus error and yields `Ok(None)`.
+        let (raw, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            2,
+            APPEARANCE_NAMESPACE,
+            KEY_REDUCED_MOTION,
+            deadline,
+        )?;
+        Ok(raw.as_ref().and_then(decode_reduced_motion_setting))
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn read_reduced_motion_setting_until(
+        deadline: Instant,
+    ) -> Result<Option<bool>, FormaError> {
+        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
+        read_reduced_motion_setting_at_until(&addr, deadline)
     }
 
     /// Non-blocking single-socket listener for `org.freedesktop.portal.Settings.SettingChanged`.
@@ -1638,6 +1773,61 @@ pub fn read_setting(
     }
 }
 
+/// Honest XDG Desktop Portal permission status query (`SPEC-V6-04-R6`).
+///
+/// Never fabricates [`crate::shell::PermissionStatus::Granted`]; returns
+/// [`FormaError::CapabilityDenied`] when the session bus is unreachable or until an app-ID-scoped
+/// `org.freedesktop.impl.portal.PermissionStore` client is configured.
+///
+/// # Errors
+/// Always returns [`FormaError::CapabilityDenied`] with an honest diagnostic reason.
+pub fn query_permission_status(
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        if !is_session_bus_reachable() {
+            return Err(forma_runtime::capability_denied(
+                "permissions",
+                format!("XDG portal session bus unreachable for {kind:?} query"),
+            ));
+        }
+        Err(forma_runtime::capability_denied(
+            "permissions",
+            format!("XDG portal PermissionStore query not configured for {kind:?}"),
+        ))
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(capability_denied(
+            "permissions",
+            format!(
+                "XDG portal requires target_os=linux (non-OHOS) and feature linux-portal for {kind:?}"
+            ),
+        ))
+    }
+}
+
+/// Honest XDG Desktop Portal permission request (`SPEC-V6-04-R6`).
+///
+/// Delegates to [`query_permission_status`] so unsupported portal prompts never fake `Granted`.
+///
+/// # Errors
+/// Always returns [`FormaError::CapabilityDenied`] with an honest diagnostic reason.
+pub fn request_permission_status(
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    query_permission_status(kind)
+}
+
 #[cfg(all(
     test,
     target_os = "linux",
@@ -1655,7 +1845,7 @@ pub(crate) mod mock_bus {
 
     use super::{
         APPEARANCE_NAMESPACE, DbusMessage, DbusMessageType, DbusValue, IFACE_SETTINGS,
-        KEY_COLOR_SCHEME, KEY_CONTRAST, PORTAL_OBJECT_PATH,
+        KEY_COLOR_SCHEME, KEY_CONTRAST, KEY_REDUCED_MOTION, PORTAL_OBJECT_PATH,
     };
     use crate::linux::dbus_wire::transport::{FrameReader, ReadOutcome};
 
@@ -1664,10 +1854,12 @@ pub(crate) mod mock_bus {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum MockBusMode {
         SettingsOk,
+        SettingsNoReducedMotion,
         ServiceUnknown,
         AddMatchError,
         Blackhole,
         Listener,
+        ReducedMotion(Option<u32>),
     }
 
     pub(crate) fn setting_changed_msg(
@@ -1833,6 +2025,67 @@ pub(crate) mod mock_bus {
                                                 "portal missing".to_owned(),
                                             )],
                                         }
+                                    } else if let MockBusMode::ReducedMotion(maybe_val) = mode {
+                                        match maybe_val {
+                                            Some(val) => DbusMessage {
+                                                msg_type: DbusMessageType::MethodReturn,
+                                                flags: 0,
+                                                serial: 3,
+                                                path: None,
+                                                interface: None,
+                                                member: None,
+                                                error_name: None,
+                                                reply_serial: Some(msg.serial),
+                                                destination: None,
+                                                sender: Some(":1.9".to_owned()),
+                                                signature: "v".to_owned(),
+                                                body: vec![DbusValue::Variant(Box::new(
+                                                    DbusValue::Uint32(val),
+                                                ))],
+                                            },
+                                            None => DbusMessage {
+                                                msg_type: DbusMessageType::Error,
+                                                flags: 0,
+                                                serial: 3,
+                                                path: None,
+                                                interface: None,
+                                                member: None,
+                                                error_name: Some(
+                                                    "org.freedesktop.portal.Error.NotFound"
+                                                        .to_owned(),
+                                                ),
+                                                reply_serial: Some(msg.serial),
+                                                destination: None,
+                                                sender: Some(":1.9".to_owned()),
+                                                signature: "s".to_owned(),
+                                                body: vec![DbusValue::String(
+                                                    "key absent".to_owned(),
+                                                )],
+                                            },
+                                        }
+                                    } else if mode == MockBusMode::SettingsNoReducedMotion
+                                        && matches!(
+                                            msg.body.as_slice(),
+                                            [DbusValue::String(ns), DbusValue::String(k)]
+                                                if ns == APPEARANCE_NAMESPACE && k == KEY_REDUCED_MOTION
+                                        )
+                                    {
+                                        DbusMessage {
+                                            msg_type: DbusMessageType::Error,
+                                            flags: 0,
+                                            serial: 3,
+                                            path: None,
+                                            interface: None,
+                                            member: None,
+                                            error_name: Some(
+                                                "org.freedesktop.portal.Error.NotFound".to_owned(),
+                                            ),
+                                            reply_serial: Some(msg.serial),
+                                            destination: None,
+                                            sender: Some(":1.9".to_owned()),
+                                            signature: "s".to_owned(),
+                                            body: vec![DbusValue::String("key absent".to_owned())],
+                                        }
                                     } else {
                                         let val = match msg.body.as_slice() {
                                             [DbusValue::String(ns), DbusValue::String(k)]
@@ -1844,6 +2097,12 @@ pub(crate) mod mock_bus {
                                             [DbusValue::String(ns), DbusValue::String(k)]
                                                 if ns == APPEARANCE_NAMESPACE
                                                     && k == KEY_CONTRAST =>
+                                            {
+                                                1u32
+                                            }
+                                            [DbusValue::String(ns), DbusValue::String(k)]
+                                                if ns == APPEARANCE_NAMESPACE
+                                                    && k == KEY_REDUCED_MOTION =>
                                             {
                                                 1u32
                                             }
@@ -2537,5 +2796,173 @@ mod tests {
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
         srv.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn portal_reduced_motion_decodes_known_values_and_absent_key() {
+        assert_eq!(KEY_REDUCED_MOTION, "reduced-motion");
+        assert_eq!(
+            decode_reduced_motion_setting(&DbusValue::Uint32(1)),
+            Some(true)
+        );
+        assert_eq!(
+            decode_reduced_motion_setting(&DbusValue::Uint32(0)),
+            Some(false)
+        );
+        assert_eq!(
+            decode_reduced_motion_setting(&DbusValue::Variant(Box::new(DbusValue::Uint32(1)))),
+            Some(true)
+        );
+        assert_eq!(
+            decode_reduced_motion_setting(&DbusValue::Variant(Box::new(DbusValue::Uint32(0)))),
+            Some(false)
+        );
+        assert_eq!(decode_reduced_motion_setting(&DbusValue::Uint32(2)), None);
+        assert_eq!(
+            decode_reduced_motion_setting(&DbusValue::String("1".to_owned())),
+            None
+        );
+        let deep = DbusValue::Variant(Box::new(DbusValue::Variant(Box::new(DbusValue::Variant(
+            Box::new(DbusValue::Variant(Box::new(DbusValue::Variant(Box::new(
+                DbusValue::Uint32(1),
+            ))))),
+        )))));
+        assert_eq!(decode_reduced_motion_setting(&deep), None);
+
+        let sig_on = DbusMessage {
+            msg_type: DbusMessageType::Signal,
+            flags: 0,
+            serial: 1,
+            path: Some(PORTAL_OBJECT_PATH.to_owned()),
+            interface: Some(IFACE_SETTINGS.to_owned()),
+            member: Some("SettingChanged".to_owned()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: Some(":1.9".to_owned()),
+            signature: "ssv".to_owned(),
+            body: vec![
+                DbusValue::String(APPEARANCE_NAMESPACE.to_owned()),
+                DbusValue::String(KEY_REDUCED_MOTION.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(1))),
+            ],
+        };
+        assert_eq!(
+            parse_setting_changed_signal(&sig_on),
+            Some(PortalAppearanceEvent::ReducedMotion(true))
+        );
+        let sig_off = DbusMessage {
+            body: vec![
+                DbusValue::String(APPEARANCE_NAMESPACE.to_owned()),
+                DbusValue::String(KEY_REDUCED_MOTION.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(0))),
+            ],
+            ..sig_on.clone()
+        };
+        assert_eq!(
+            parse_setting_changed_signal(&sig_off),
+            Some(PortalAppearanceEvent::ReducedMotion(false))
+        );
+        let sig_unknown = DbusMessage {
+            body: vec![
+                DbusValue::String(APPEARANCE_NAMESPACE.to_owned()),
+                DbusValue::String(KEY_REDUCED_MOTION.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(2))),
+            ],
+            ..sig_on.clone()
+        };
+        assert_eq!(parse_setting_changed_signal(&sig_unknown), None);
+        let sig_missing_val = DbusMessage {
+            body: vec![
+                DbusValue::String(APPEARANCE_NAMESPACE.to_owned()),
+                DbusValue::String(KEY_REDUCED_MOTION.to_owned()),
+            ],
+            ..sig_on
+        };
+        assert_eq!(parse_setting_changed_signal(&sig_missing_val), None);
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::LinuxGnome,
+            forma_kernel::ColorScheme::Light,
+            forma_kernel::ContrastMode::Standard,
+        );
+        assert!(!apply_portal_appearance_event(
+            &mut provider,
+            PortalAppearanceEvent::ReducedMotion(true),
+        ));
+
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            use super::mock_bus::{MockBusMode, MockPortalBus};
+            use super::runtime::{
+                appearance_deadline, read_appearance_with_reduced_motion_at_until,
+                read_reduced_motion_setting_at_until,
+            };
+
+            let srv_on = MockPortalBus::start(MockBusMode::ReducedMotion(Some(1)));
+            assert_eq!(
+                read_reduced_motion_setting_at_until(&srv_on.addr, appearance_deadline()).unwrap(),
+                Some(true)
+            );
+            let srv_off = MockPortalBus::start(MockBusMode::ReducedMotion(Some(0)));
+            assert_eq!(
+                read_reduced_motion_setting_at_until(&srv_off.addr, appearance_deadline()).unwrap(),
+                Some(false)
+            );
+            let srv_missing = MockPortalBus::start(MockBusMode::ReducedMotion(None));
+            assert_eq!(
+                read_reduced_motion_setting_at_until(&srv_missing.addr, appearance_deadline())
+                    .unwrap(),
+                None
+            );
+
+            // Single-connection 3-key appearance + reduced-motion read.
+            let srv_all = MockPortalBus::start(MockBusMode::SettingsOk);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(&srv_all.addr, appearance_deadline())
+                    .unwrap(),
+                (
+                    Some(forma_kernel::ColorScheme::Dark),
+                    Some(forma_kernel::ContrastMode::High),
+                    Some(true),
+                )
+            );
+            assert_eq!(srv_all.accept_count(), 1);
+            assert_eq!(srv_all.read_count(), 3);
+
+            // Absent reduced-motion key yields None while retaining scheme + contrast on one connection.
+            let srv_no_rm = MockPortalBus::start(MockBusMode::SettingsNoReducedMotion);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(
+                    &srv_no_rm.addr,
+                    appearance_deadline()
+                )
+                .unwrap(),
+                (
+                    Some(forma_kernel::ColorScheme::Dark),
+                    Some(forma_kernel::ContrastMode::High),
+                    None,
+                )
+            );
+            assert_eq!(srv_no_rm.accept_count(), 1);
+            assert_eq!(srv_no_rm.read_count(), 3);
+
+            // ServiceUnknown short-circuits after color-scheme on one connection.
+            let srv_unknown = MockPortalBus::start(MockBusMode::ServiceUnknown);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(
+                    &srv_unknown.addr,
+                    appearance_deadline()
+                )
+                .unwrap(),
+                (None, None, None)
+            );
+            assert_eq!(srv_unknown.accept_count(), 1);
+            assert_eq!(srv_unknown.read_count(), 1);
+        }
     }
 }

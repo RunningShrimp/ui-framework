@@ -5,7 +5,6 @@
 //! 展开为宽度为 `stroke_width` 的闭合四边形。
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use forma_kernel::{Path, Rect, SceneItem};
 
@@ -264,9 +263,9 @@ fn step_quad(path: &mut Path, cur: &mut (f32, f32), p1: (f32, f32), hw: f32) {
 /// 内置 + 自定义图标注册表。
 #[derive(Clone, Debug, Default)]
 pub struct IconRegistry {
-    custom: BTreeMap<u32, IconPath>,
+    custom: Vec<(u32, IconPath)>,
     #[cfg(feature = "std")]
-    builtin_cache: BTreeMap<IconId, IconPath>,
+    builtin_cache: Vec<(IconId, IconPath)>,
 }
 
 impl IconRegistry {
@@ -285,7 +284,7 @@ impl IconRegistry {
             let mut reg = Self::default();
             for id in IconId::BUILTINS {
                 if let Some(spec) = icon_spec(id) {
-                    reg.builtin_cache.insert(
+                    reg.builtin_cache.push((
                         id,
                         IconPath {
                             view_box: 24.0,
@@ -293,7 +292,7 @@ impl IconRegistry {
                             filled: true,
                             stroke_width: 0.0,
                         },
-                    );
+                    ));
                 }
             }
             reg
@@ -302,17 +301,25 @@ impl IconRegistry {
 
     /// 注册或覆盖自定义图标(`IconId::Custom(id)`)。
     pub fn register(&mut self, id: u32, path: IconPath) {
-        self.custom.insert(id, path);
+        if let Some((_, slot)) = self.custom.iter_mut().find(|(k, _)| *k == id) {
+            *slot = path;
+        } else {
+            self.custom.push((id, path));
+        }
     }
 
     /// 查询图标定义(无借用生命周期返回)。
     #[must_use]
     pub fn get(&self, id: IconId) -> Option<IconPath> {
         match id {
-            IconId::Custom(cid) => self.custom.get(&cid).cloned(),
+            IconId::Custom(cid) => self
+                .custom
+                .iter()
+                .find(|(k, _)| *k == cid)
+                .map(|(_, v)| v.clone()),
             other => {
                 #[cfg(feature = "std")]
-                if let Some(cached) = self.builtin_cache.get(&other) {
+                if let Some((_, cached)) = self.builtin_cache.iter().find(|(k, _)| *k == other) {
                     return Some(cached.clone());
                 }
                 Some(IconPath {
@@ -336,12 +343,16 @@ impl IconRegistry {
     ) -> Option<SceneItem> {
         #[cfg(feature = "std")]
         let cached_ref = match id {
-            IconId::Custom(cid) => self.custom.get(&cid),
-            other => self.builtin_cache.get(&other),
+            IconId::Custom(cid) => self.custom.iter().find(|(k, _)| *k == cid).map(|(_, v)| v),
+            other => self
+                .builtin_cache
+                .iter()
+                .find(|(k, _)| *k == other)
+                .map(|(_, v)| v),
         };
         #[cfg(not(feature = "std"))]
         let cached_ref = match id {
-            IconId::Custom(cid) => self.custom.get(&cid),
+            IconId::Custom(cid) => self.custom.iter().find(|(k, _)| *k == cid).map(|(_, v)| v),
             _ => None,
         };
         let owned_fallback;

@@ -78,14 +78,26 @@ mod stub {
         pub struct AndroidSurface {
             clipboard_bridge:
                 crate::common::stub::BridgeSlot<dyn crate::android::AndroidClipboardBridge>,
+            permission_bridge:
+                crate::common::stub::BridgeSlot<dyn crate::shell::OsPermissionBridge>,
+            pending_shell_events: std::collections::VecDeque<crate::shell::ShellEvent>,
         }
         ext: EXT,
         reason: REASON,
+        skip_os_shell: true,
         impl_body: {
             /// 空壳构造。
             #[must_use]
             pub fn new() -> Self {
                 Self::default()
+            }
+
+            /// Install or clear an optional JNI/host permission callback bridge (`SPEC-V6-04-R6`).
+            pub fn set_permission_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::shell::OsPermissionBridge>>,
+            ) {
+                self.permission_bridge.set(bridge);
             }
 
             /// Install or clear an optional JNI/host `ClipboardManager` + `startDragAndDrop` bridge.
@@ -176,6 +188,39 @@ mod stub {
             pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
                 Vec::new()
             }
+        }
+    }
+
+    impl crate::shell::OsShell for AndroidSurface {
+        fn query_permission(
+            &self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            crate::shell::query_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                "Android",
+                kind,
+            )
+        }
+
+        fn request_permission(
+            &mut self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            crate::shell::request_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                "Android",
+                kind,
+            )
+        }
+
+        /// Forwarded from `Activity.onNewIntent` / `getIntent().getDataString()`.
+        fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+            crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+        }
+
+        fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+            self.pending_shell_events.drain(..).collect()
         }
     }
 }

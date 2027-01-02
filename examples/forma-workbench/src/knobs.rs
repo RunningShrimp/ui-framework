@@ -1,7 +1,5 @@
 //! Knob model for live interactive story tweaking (`SPEC-04-R3.2`).
 
-use std::collections::BTreeMap;
-
 use forma_kernel::FormaError;
 
 /// Typed knob value supported by the workbench inspector.
@@ -210,40 +208,52 @@ impl KnobSpec {
 /// Live mutable knob map bound to the currently active story.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KnobState {
-    values: BTreeMap<String, KnobValue>,
+    values: Vec<(String, KnobValue)>,
 }
 
 impl KnobState {
     /// Initialize knob values from a story's declared specs.
     #[must_use]
     pub fn from_specs(specs: &[KnobSpec]) -> Self {
-        let mut values = BTreeMap::new();
+        let mut state = Self::default();
         for spec in specs {
-            values.insert(spec.name.clone(), spec.default.clone());
+            state.set(spec.name.clone(), spec.default.clone());
         }
-        Self { values }
+        state
+    }
+
+    #[inline(never)]
+    fn find_key(&self, name: &str) -> Result<usize, usize> {
+        self.values.binary_search_by(|(k, _)| k.as_str().cmp(name))
     }
 
     /// Read a knob value by key.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&KnobValue> {
-        self.values.get(name)
+        let idx = self.find_key(name).ok()?;
+        Some(&self.values[idx].1)
     }
 
     /// Insert or replace a knob value.
     pub fn set(&mut self, name: impl Into<String>, value: KnobValue) {
-        self.values.insert(name.into(), value);
+        let key = name.into();
+        match self.find_key(&key) {
+            Ok(idx) => {
+                self.values[idx].1 = value;
+            }
+            Err(idx) => self.values.insert(idx, (key, value)),
+        }
     }
 
     /// Iterate over all knob entries in deterministic key order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &KnobValue)> {
-        self.values.iter()
+        self.values.iter().map(|(k, v)| (k, v))
     }
 
     /// Read a boolean knob, falling back to `default`.
     #[must_use]
     pub fn bool_or(&self, name: &str, default: bool) -> bool {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::Bool(v)) => *v,
             _ => default,
         }
@@ -252,7 +262,7 @@ impl KnobState {
     /// Read an integer knob, falling back to `default`.
     #[must_use]
     pub fn int_or(&self, name: &str, default: i64) -> i64 {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::Int(v)) => *v,
             _ => default,
         }
@@ -261,7 +271,7 @@ impl KnobState {
     /// Read a double or slider knob as `f64`, falling back to `default`.
     #[must_use]
     pub fn number_or(&self, name: &str, default: f64) -> f64 {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::Double(v)) => *v,
             Some(KnobValue::Slider { value, .. }) => *value,
             _ => default,
@@ -271,7 +281,7 @@ impl KnobState {
     /// Read a string knob, falling back to `default`.
     #[must_use]
     pub fn string_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::String(s)) => s.as_str(),
             _ => default,
         }
@@ -280,7 +290,7 @@ impl KnobState {
     /// Read a color knob, falling back to `default`.
     #[must_use]
     pub fn color_or(&self, name: &str, default: [u8; 4]) -> [u8; 4] {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::Color(c)) => *c,
             _ => default,
         }
@@ -289,7 +299,7 @@ impl KnobState {
     /// Read an enum knob's active index, falling back to `default`.
     #[must_use]
     pub fn enum_index_or(&self, name: &str, default: usize) -> usize {
-        match self.values.get(name) {
+        match self.get(name) {
             Some(KnobValue::Enum { index, .. }) => *index,
             _ => default,
         }

@@ -606,6 +606,19 @@ mod imp {
             surface.query_permission(PermissionKind::Notifications),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert!(matches!(
+            surface.dispatch_deep_link("forma://bad\0nul"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        surface
+            .dispatch_deep_link("FORMA://main/tab?id=1")
+            .expect("valid deep-link URI must enqueue");
+        assert_eq!(
+            surface.drain_shell_events(),
+            vec![forma_platform::shell::ShellEvent::DeepLinkOpened {
+                uri: "forma://main/tab?id=1".to_owned(),
+            }]
+        );
 
         let id = surface
             .open(&WindowSpec::new("ChromeToggle", 400, 300))
@@ -921,14 +934,28 @@ mod imp {
             .send_notification(&spec)
             .expect_err("unbundled send_notification must return CapabilityDenied, not abort");
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
-        let perm_err = surface
-            .request_permission(PermissionKind::Notifications)
-            .expect_err("unbundled request_permission must return CapabilityDenied");
-        assert!(matches!(perm_err, FormaError::CapabilityDenied { .. }));
-        let non_notif_err = surface
-            .request_permission(PermissionKind::Camera)
-            .expect_err("non-Notifications permission must return CapabilityDenied");
-        assert!(matches!(non_notif_err, FormaError::CapabilityDenied { .. }));
+        for kind in [
+            PermissionKind::Notifications,
+            PermissionKind::Microphone,
+            PermissionKind::Camera,
+            PermissionKind::Location,
+            PermissionKind::FileAccess,
+        ] {
+            let query_err = surface
+                .query_permission(kind)
+                .expect_err("query_permission must return CapabilityDenied");
+            assert!(
+                matches!(query_err, FormaError::CapabilityDenied { .. }),
+                "query_permission({kind:?}) returned {query_err:?}"
+            );
+            let req_err = surface
+                .request_permission(kind)
+                .expect_err("request_permission must return CapabilityDenied");
+            assert!(
+                matches!(req_err, FormaError::CapabilityDenied { .. }),
+                "request_permission({kind:?}) returned {req_err:?}"
+            );
+        }
     }
 
     fn mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(
@@ -962,6 +989,361 @@ mod imp {
             }
             Err(other) => panic!("unexpected hotkey error variant: {other:?}"),
         }
+    }
+
+    fn macos_status_item_icon_menu_click(mtm: MainThreadMarker) {
+        use forma_platform::shell::{OsShell, ShellEvent as OsShellEvent, TrayMenuItem, TraySpec};
+        use objc2_app_kit::NSEventModifierFlags;
+
+        // Valid 1x1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // Pure helper truth table for right-click / control-click menu popup routing.
+        assert!(!MacSurface::should_popup_tray_menu_for_test(false, false));
+        assert!(MacSurface::should_popup_tray_menu_for_test(true, false));
+        assert!(MacSurface::should_popup_tray_menu_for_test(false, true));
+        assert!(MacSurface::should_popup_tray_menu_for_test(true, true));
+
+        let mut surface = MacSurface::new(mtm);
+        let spec = TraySpec {
+            tooltip: "Forma Tray".to_owned(),
+            title: Some("F".to_owned()),
+            icon: Some(PNG_1X1.to_vec()),
+            menu: vec![
+                TrayMenuItem {
+                    id: 10,
+                    label: "Open".to_owned(),
+                    enabled: true,
+                    separator: false,
+                    shortcut: Some("Cmd+O".to_owned()),
+                },
+                TrayMenuItem {
+                    id: 0,
+                    label: String::new(),
+                    enabled: false,
+                    separator: true,
+                    shortcut: None,
+                },
+                TrayMenuItem {
+                    id: 20,
+                    label: "Quit".to_owned(),
+                    enabled: true,
+                    separator: false,
+                    shortcut: Some("Cmd+Q".to_owned()),
+                },
+                TrayMenuItem {
+                    id: 30,
+                    label: "Disabled".to_owned(),
+                    enabled: false,
+                    separator: false,
+                    shortcut: None,
+                },
+            ],
+        };
+        let handle = surface.create_tray(&spec).expect("create tray");
+        let tray_id = handle.id();
+        let state = surface
+            .tray_item_state_for_test(tray_id)
+            .expect("tray snapshot");
+        assert!(
+            state.has_valid_image,
+            "valid PNG icon must populate NSImage"
+        );
+        assert!(
+            state.item_menu_is_none,
+            "NSStatusItem.menu must remain None so real left-clicks invoke button action"
+        );
+        assert_eq!(state.menu_item_count, spec.menu.len());
+        assert_eq!(state.menu_entries[0].label, "Open");
+        assert!(state.menu_entries[0].enabled);
+        assert!(!state.menu_entries[0].is_separator);
+        assert_eq!(state.menu_entries[0].key_equivalent, "o");
+        assert_eq!(
+            state.menu_entries[0].key_equivalent_modifier_mask,
+            NSEventModifierFlags::Command.bits()
+        );
+        assert!(state.menu_entries[1].is_separator);
+        assert_eq!(state.menu_entries[2].label, "Quit");
+        assert_eq!(state.menu_entries[2].key_equivalent, "q");
+        assert_eq!(
+            state.menu_entries[2].key_equivalent_modifier_mask,
+            NSEventModifierFlags::Command.bits()
+        );
+        assert_eq!(state.menu_entries[3].label, "Disabled");
+        assert!(!state.menu_entries[3].enabled);
+        assert!(state.has_button_action, "status button target/action wired");
+
+        assert!(surface.trigger_tray_action_for_test(tray_id));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 0));
+        // Separator click (index 1) and disabled item click (index 3) must emit no event.
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 1));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 2));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 3));
+        let events = surface.drain_shell_events();
+        assert_eq!(
+            events,
+            vec![
+                OsShellEvent::TrayActivated { tray_id },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id,
+                    item_id: 10,
+                },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id,
+                    item_id: 20,
+                },
+            ]
+        );
+        surface.remove_tray(handle).expect("remove tray");
+
+        // Per-surface event and menu-table isolation when two MacSurface instances share tray_id.
+        let mut surface_a = MacSurface::new(mtm);
+        let mut surface_b = MacSurface::new(mtm);
+        let title_only = TraySpec {
+            tooltip: "Title Only".to_owned(),
+            title: Some("T".to_owned()),
+            icon: None,
+            menu: Vec::new(),
+        };
+        let menu_spec_a = TraySpec {
+            tooltip: "Surface A".to_owned(),
+            title: Some("A".to_owned()),
+            icon: None,
+            menu: vec![TrayMenuItem {
+                id: 11,
+                label: "Action A".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: None,
+            }],
+        };
+        let menu_spec_b = TraySpec {
+            tooltip: "Surface B".to_owned(),
+            title: Some("B".to_owned()),
+            icon: None,
+            menu: vec![TrayMenuItem {
+                id: 22,
+                label: "Action B".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: None,
+            }],
+        };
+        let handle_a = surface_a.create_tray(&menu_spec_a).expect("create tray a");
+        let handle_b = surface_b.create_tray(&menu_spec_b).expect("create tray b");
+        assert_eq!(handle_a.id(), handle_b.id());
+        let title_handle = surface.create_tray(&title_only).expect("create title tray");
+        let title_state = surface
+            .tray_item_state_for_test(title_handle.id())
+            .expect("title-only snapshot");
+        assert!(!title_state.has_valid_image);
+        assert_eq!(title_state.title, "T");
+        surface
+            .remove_tray(title_handle)
+            .expect("remove title tray");
+        assert!(surface_a.trigger_tray_action_for_test(handle_a.id()));
+        assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
+        assert_eq!(
+            surface_a.drain_shell_events(),
+            vec![OsShellEvent::TrayActivated {
+                tray_id: handle_a.id()
+            }]
+        );
+        assert_eq!(
+            surface_b.drain_shell_events(),
+            vec![OsShellEvent::TrayActivated {
+                tray_id: handle_b.id()
+            }]
+        );
+        // Removing surface_b's tray (same tray_id) must NOT wipe surface_a's menu entry,
+        // and queued events for a dropped surface must never leak to another surface.
+        assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
+        surface_b.remove_tray(handle_b).expect("remove tray b");
+        drop(surface_b);
+        assert!(surface_a.trigger_tray_menu_item_for_test(handle_a.id(), 0));
+        assert_eq!(
+            surface_a.drain_shell_events(),
+            vec![OsShellEvent::MenuItemTriggered {
+                tray_id: handle_a.id(),
+                item_id: 11,
+            }]
+        );
+        assert!(surface.drain_shell_events().is_empty());
+        surface_a.remove_tray(handle_a).expect("remove tray a");
+        drop(surface_a);
+
+        // Corrupt bytes must never panic and must safely fall back to title/no image.
+        let corrupt = TraySpec {
+            tooltip: "Corrupt Tray".to_owned(),
+            title: Some("Fallback".to_owned()),
+            icon: Some(b"not-a-valid-image".to_vec()),
+            menu: Vec::new(),
+        };
+        let bad_handle = surface
+            .create_tray(&corrupt)
+            .expect("corrupt icon must not error or panic");
+        let bad_state = surface
+            .tray_item_state_for_test(bad_handle.id())
+            .expect("corrupt tray snapshot");
+        assert!(!bad_state.has_valid_image);
+        assert_eq!(bad_state.title, "Fallback");
+        assert_eq!(bad_state.menu_item_count, 0);
+        surface
+            .remove_tray(bad_handle)
+            .expect("remove corrupt tray");
+    }
+
+    fn macos_frameless_hides_traffic_lights(mtm: MainThreadMarker) {
+        use forma_platform::shell::OsShell;
+        use objc2_app_kit::NSWindowButton;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("TrafficLights", 320, 240))
+            .expect("open window");
+        let buttons = [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ];
+
+        let frameless = WindowChromeSpec {
+            title: "Frameless".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: Vec::new(),
+            resize_border_px: 4.0,
+            backdrop: NativeBackdrop::None,
+        };
+        OsShell::apply_window_chrome(&mut surface, id, &frameless).unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            for kind in buttons {
+                let btn = win
+                    .window
+                    .standardWindowButton(kind)
+                    .expect("standard button exists");
+                assert!(
+                    btn.isHidden(),
+                    "standardWindowButton {kind:?} must be hidden when !decorations"
+                );
+            }
+        }
+
+        let decorated = WindowChromeSpec::with_title("Decorated");
+        OsShell::apply_window_chrome(&mut surface, id, &decorated).unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            for kind in buttons {
+                let btn = win
+                    .window
+                    .standardWindowButton(kind)
+                    .expect("standard button exists");
+                assert!(
+                    !btn.isHidden(),
+                    "standardWindowButton {kind:?} must be visible when decorations restored"
+                );
+            }
+        }
+
+        surface.close(id).unwrap();
+    }
+
+    fn macos_ax_relations(mtm: MainThreadMarker) {
+        use forma_kernel::{AxAgentAction, AxRelation, RiskTier};
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("ax-relations", 320, 240))
+            .expect("open window");
+
+        let pack = |n: NodeId| (u64::from(n.index) << 32) | u64::from(n.generation);
+        let input = node(1);
+        let lbl = node(2);
+        let desc = node(3);
+        let err = node(4);
+        let panel = node(5);
+        let mut tree = AccessibilityTree::default();
+        tree.register(input, Role::TextInput, "Email").unwrap();
+        tree.register(lbl, Role::Text, "Email Label").unwrap();
+        tree.register(desc, Role::Text, "Hint").unwrap();
+        tree.register(err, Role::Text, "Invalid email").unwrap();
+        tree.register(panel, Role::TabPanel, "Preview").unwrap();
+        tree.set_relation(input, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_relation(input, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        tree.set_relation(input, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        tree.set_relation(input, AxRelation::Controls, Some(panel))
+            .unwrap();
+        tree.set_agent_actions(
+            input,
+            vec![
+                AxAgentAction {
+                    name: String::from("validate"),
+                    description: String::from("Validate email format"),
+                    risk: RiskTier::ReadOnly,
+                },
+                AxAgentAction {
+                    name: String::from("clear"),
+                    description: String::from("Clear field"),
+                    risk: RiskTier::ReversibleMutation,
+                },
+            ],
+        );
+        let update = tree.take_tree_update().unwrap();
+        surface.apply_accesskit(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&update, &tree),
+        });
+
+        let snap = surface.query_ns_accessibility_tree(id).unwrap();
+        let input_id = format!("forma-ax-{}", pack(input));
+        let input_snap = snap
+            .iter()
+            .find(|n| n.identifier == input_id)
+            .expect("input AX element present");
+        assert_eq!(
+            input_snap.title_ui_element.as_deref(),
+            Some(format!("forma-ax-{}", pack(lbl)).as_str())
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(desc)))
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(err)))
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(panel)))
+        );
+        assert_eq!(
+            input_snap.custom_actions,
+            vec!["clear".to_owned(), "validate".to_owned()]
+        );
+
+        // Execute live NSAccessibilityCustomAction target/selector dispatch.
+        surface
+            .perform_ns_accessibility_custom_action(id, &input_id, "validate")
+            .expect("perform custom action");
+        assert_eq!(
+            surface.take_custom_ax_actions(),
+            vec![(input, String::from("validate"))]
+        );
+        assert!(surface.take_custom_ax_actions().is_empty());
+
+        surface.close(id).unwrap();
     }
 
     pub fn run() {
@@ -1020,6 +1402,15 @@ mod imp {
         passed += 1;
 
         macos_outbound_start_drag_validates_and_initiates_session(mtm);
+        passed += 1;
+
+        macos_status_item_icon_menu_click(mtm);
+        passed += 1;
+
+        macos_frameless_hides_traffic_lights(mtm);
+        passed += 1;
+
+        macos_ax_relations(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

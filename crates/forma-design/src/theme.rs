@@ -43,8 +43,10 @@ pub enum ControlSkinSpec {
     MaterialExpressive,
     /// GNOME Libadwaita(扁平圆角、中性开关)。
     AdwaitaFlat,
-    /// HarmonyOS(柔和胶囊控件)。
+    /// HarmonyOS 移动端(柔和胶囊控件)。
     HarmonyCapsule,
+    /// HarmonyOS PC 2-in-1 桌面(紧凑桌面几何)。
+    HarmonyDesktop,
     /// Web Adaptive(跨浏览器均衡默认几何)。
     WebAdaptive,
     /// 高对比 / ForcedColors 安全态几何。
@@ -52,13 +54,14 @@ pub enum ControlSkinSpec {
 }
 
 impl ControlSkinSpec {
-    /// 全部 7 种控件皮肤变体。
-    pub const ALL: [Self; 7] = [
+    /// 全部 8 种控件皮肤变体。
+    pub const ALL: [Self; 8] = [
         Self::AppleLiquid,
         Self::FluentUnderline,
         Self::MaterialExpressive,
         Self::AdwaitaFlat,
         Self::HarmonyCapsule,
+        Self::HarmonyDesktop,
         Self::WebAdaptive,
         Self::HighContrast,
     ];
@@ -74,7 +77,8 @@ impl ControlSkinSpec {
             Platform::Windows => Self::FluentUnderline,
             Platform::Android => Self::MaterialExpressive,
             Platform::LinuxGnome => Self::AdwaitaFlat,
-            Platform::HarmonyPc | Platform::HarmonyMobile => Self::HarmonyCapsule,
+            Platform::HarmonyPc => Self::HarmonyDesktop,
+            Platform::HarmonyMobile => Self::HarmonyCapsule,
             Platform::Web => Self::WebAdaptive,
         }
     }
@@ -90,7 +94,7 @@ impl ControlSkinSpec {
     pub const fn switch_width_dp(self) -> f32 {
         match self {
             Self::AppleLiquid => 51.0,
-            Self::FluentUnderline => 40.0,
+            Self::FluentUnderline | Self::HarmonyDesktop => 40.0,
             Self::MaterialExpressive | Self::HighContrast => 52.0,
             Self::AdwaitaFlat => 48.0,
             Self::HarmonyCapsule | Self::WebAdaptive => 44.0,
@@ -102,7 +106,7 @@ impl ControlSkinSpec {
     pub const fn switch_height_dp(self) -> f32 {
         match self {
             Self::AppleLiquid => 31.0,
-            Self::FluentUnderline => 20.0,
+            Self::FluentUnderline | Self::HarmonyDesktop => 20.0,
             Self::MaterialExpressive => 32.0,
             Self::AdwaitaFlat => 26.0,
             Self::HarmonyCapsule | Self::WebAdaptive => 24.0,
@@ -1838,5 +1842,30 @@ mod tests {
         assert_eq!(cleared.wide_color("color.accent"), None);
         assert_eq!(cleared.tokens.colors.accent, [0x11, 0x22, 0x33, 0xff]);
         assert_eq!(cleared.wide_color("color.hdr"), Some(override_wc));
+    }
+
+    #[test]
+    fn control_skin_splits_harmony_pc_and_mobile() {
+        let pc = ControlSkinSpec::for_platform(Platform::HarmonyPc, ContrastMode::Standard);
+        let mobile = ControlSkinSpec::for_platform(Platform::HarmonyMobile, ContrastMode::Standard);
+        assert_eq!(pc, ControlSkinSpec::HarmonyDesktop);
+        assert_eq!(mobile, ControlSkinSpec::HarmonyCapsule);
+        assert_ne!(pc, mobile);
+        assert!(!pc.capsule_controls());
+        assert!(mobile.capsule_controls());
+        assert!(pc.switch_width_dp() < mobile.switch_width_dp());
+        assert!(pc.switch_height_dp() < mobile.switch_height_dp());
+        assert!(!pc.input_border_bottom_only());
+        assert!(!pc.switch_inner_icon());
+        assert!(!pc.focus_double_ring());
+        assert!(ControlSkinSpec::ALL.contains(&ControlSkinSpec::HarmonyDesktop));
+        assert_eq!(
+            ControlSkinSpec::for_platform(Platform::HarmonyPc, ContrastMode::High),
+            ControlSkinSpec::HighContrast
+        );
+        assert_eq!(
+            ControlSkinSpec::for_platform(Platform::HarmonyMobile, ContrastMode::ForcedColors),
+            ControlSkinSpec::HighContrast
+        );
     }
 }

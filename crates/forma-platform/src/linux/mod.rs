@@ -68,13 +68,15 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
 /// Bounded FIFO capacity for queued Linux appearance preference updates (matches Win32 `MAX_ENV_EVENT_QUEUE`).
 pub const MAX_APPEARANCE_EVENT_QUEUE: usize = 256;
 
-/// Appearance preference update surfaced by Wayland/X11 from `org.freedesktop.appearance` (`SPEC-V5-04-R2`).
+/// Appearance preference update surfaced by Wayland/X11 from `org.freedesktop.appearance` (`SPEC-V5-04-R2`, `SPEC-V6-04-R4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinuxAppearanceEvent {
     /// OS light/dark preference changed.
     ColorSchemeChanged(forma_kernel::ColorScheme),
     /// OS high-contrast preference changed.
     ContrastModeChanged(forma_kernel::ContrastMode),
+    /// OS reduced-motion preference changed.
+    ReducedMotionChanged(bool),
 }
 
 /// Shared deduplicating cache + bounded drop-oldest FIFO for Linux surfaces (`ADR-017`).
@@ -82,6 +84,7 @@ pub enum LinuxAppearanceEvent {
 pub(crate) struct LinuxAppearanceState {
     color_scheme: Option<forma_kernel::ColorScheme>,
     contrast: Option<forma_kernel::ContrastMode>,
+    reduced_motion: Option<bool>,
     pending: std::collections::VecDeque<LinuxAppearanceEvent>,
 }
 
@@ -97,6 +100,11 @@ impl LinuxAppearanceState {
         Option<forma_kernel::ContrastMode>,
     ) {
         (self.color_scheme, self.contrast)
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn reduced_motion(&self) -> Option<bool> {
+        self.reduced_motion
     }
 
     #[cfg(any(
@@ -148,6 +156,23 @@ impl LinuxAppearanceState {
         true
     }
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub(crate) fn record_reduced_motion(&mut self, reduced: bool) -> bool {
+        if self.reduced_motion == Some(reduced) {
+            return false;
+        }
+        self.reduced_motion = Some(reduced);
+        self.push_bounded(LinuxAppearanceEvent::ReducedMotionChanged(reduced));
+        true
+    }
+
     #[cfg(all(
         target_os = "linux",
         not(target_env = "ohos"),
@@ -179,11 +204,69 @@ impl LinuxAppearanceState {
         match event {
             portal::PortalAppearanceEvent::ColorScheme(scheme) => self.record_color_scheme(scheme),
             portal::PortalAppearanceEvent::Contrast(contrast) => self.record_contrast(contrast),
+            portal::PortalAppearanceEvent::ReducedMotion(reduced) => {
+                self.record_reduced_motion(reduced)
+            }
         }
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<LinuxAppearanceEvent> {
         self.pending.drain(..).collect()
+    }
+}
+
+/// Shared honest Linux permission query delegating to XDG Desktop Portal when enabled.
+pub(crate) fn query_linux_permission(
+    backend_name: &str,
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, forma_kernel::FormaError> {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        let _ = backend_name;
+        crate::linux::portal::query_permission_status(kind)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(forma_runtime::capability_denied(
+            "permissions",
+            format!(
+                "{backend_name} permission query requires linux-portal feature and session bus for {kind:?}"
+            ),
+        ))
+    }
+}
+
+/// Map a `StatusNotifierItem` / `dbusmenu` event into a unified [`crate::shell::ShellEvent`].
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+#[cfg_attr(
+    not(any(feature = "linux-wayland", feature = "linux-x11")),
+    allow(dead_code)
+)]
+pub(crate) fn tray_event_to_shell_event(
+    tray_id: u64,
+    ev: &tray::LinuxTrayEvent,
+) -> Option<crate::shell::ShellEvent> {
+    match ev {
+        tray::LinuxTrayEvent::Activate { .. } => {
+            Some(crate::shell::ShellEvent::TrayActivated { tray_id })
+        }
+        tray::LinuxTrayEvent::MenuActivated { id } => u64::try_from(*id)
+            .ok()
+            .filter(|v| *v > 0)
+            .map(|item_id| crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }),
+        _ => None,
     }
 }
 
@@ -316,6 +399,7 @@ mod tests {
 
         let mut st = LinuxAppearanceState::new();
         assert_eq!(st.current(), (None, None));
+        assert_eq!(st.reduced_motion(), None);
         assert!(st.take_events().is_empty());
 
         assert!(st.record_color_scheme(ColorScheme::Dark));
@@ -324,10 +408,13 @@ mod tests {
         assert!(st.record_contrast(ContrastMode::Standard));
         assert!(!st.record_contrast(ContrastMode::Standard));
         assert!(st.record_contrast(ContrastMode::High));
+        assert!(st.record_reduced_motion(true));
+        assert!(!st.record_reduced_motion(true));
         assert_eq!(
             st.current(),
             (Some(ColorScheme::Light), Some(ContrastMode::High))
         );
+        assert_eq!(st.reduced_motion(), Some(true));
         assert_eq!(
             st.take_events(),
             vec![
@@ -335,6 +422,7 @@ mod tests {
                 LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Light),
                 LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::Standard),
                 LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::High),
+                LinuxAppearanceEvent::ReducedMotionChanged(true),
             ]
         );
         assert!(st.take_events().is_empty());

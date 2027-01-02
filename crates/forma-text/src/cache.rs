@@ -2,7 +2,8 @@
 //! ([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md),
 //! [SPEC-03-R2.1](docs/sdd/SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md))。
 
-use std::collections::HashMap;
+use core::hash::{Hash, Hasher};
+use std::collections::hash_map::DefaultHasher;
 use std::sync::Arc;
 
 use crate::spec::TextCacheKey;
@@ -70,10 +71,21 @@ pub struct CacheStats {
 /// L2 = 同键下最近 2 组定宽折行结果,直接化解 Taffy 多轮 Intrinsic 探测的
 /// 重复回调(§4.4)。
 ///
-/// 淘汰策略:`HashMap<Arc<TextCacheKey>, usize>` + 槽位池双向链表,
-/// 查询、提位、插入、淘汰最久未用键均为均摊 O(1),容量上限恒 `>= 1`。
+#[inline(never)]
+fn lower_bound_hash(buckets: &[(u64, usize)], h: u64) -> usize {
+    buckets.partition_point(|&(bh, _)| bh < h)
+}
+
+fn text_key_hash(key: &TextCacheKey) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 淘汰策略:排序哈希桶 + 槽位池双向链表(零 `HashMap` 单态化),
+/// 容量上限恒 `>= 1`,精确全值相等校验杜绝哈希碰撞。
 pub(crate) struct ShapeCache {
-    map: HashMap<Arc<TextCacheKey>, usize>,
+    buckets: Vec<(u64, usize)>,
     nodes: Vec<Option<LruNode>>,
     free: Vec<usize>,
     head: Option<usize>,
@@ -86,13 +98,46 @@ impl ShapeCache {
     /// 以给定容量建缓存(生产面用 [`MAX_SHAPE_CACHE_ENTRIES`])。
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            buckets: Vec::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
             tail: None,
             capacity: capacity.max(1),
             stats: CacheStats::default(),
+        }
+    }
+
+    fn find_slot(&self, key: &TextCacheKey, h: u64) -> Option<usize> {
+        let mut pos = lower_bound_hash(&self.buckets, h);
+        while let Some(&(bh, slot)) = self.buckets.get(pos) {
+            if bh != h {
+                break;
+            }
+            if self
+                .nodes
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|n| &*n.key == key)
+            {
+                return Some(slot);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    fn remove_bucket_slot(&mut self, h: u64, target_slot: usize) {
+        let mut pos = lower_bound_hash(&self.buckets, h);
+        while let Some(&(bh, slot)) = self.buckets.get(pos) {
+            if bh != h {
+                break;
+            }
+            if slot == target_slot {
+                self.buckets.remove(pos);
+                return;
+            }
+            pos += 1;
         }
     }
 
@@ -104,12 +149,12 @@ impl ShapeCache {
     /// 当前条目数(测试与可观测用)。
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.map.len()
+        self.buckets.len()
     }
 
     /// 查询不限宽测量;命中则 O(1) 提位并计 L1 命中,未命中计塑形未中。
     pub(crate) fn unconstrained(&mut self, key: &TextCacheKey) -> Option<TextMeasurement> {
-        let index = self.map.get(key).copied();
+        let index = self.find_slot(key, text_key_hash(key));
         let found = index.and_then(|idx| {
             self.move_to_tail(idx);
             self.nodes.get(idx).and_then(Option::as_ref)
@@ -132,7 +177,7 @@ impl ShapeCache {
         key: &TextCacheKey,
         width: f32,
     ) -> Option<TextMeasurement> {
-        let index = self.map.get(key).copied();
+        let index = self.find_slot(key, text_key_hash(key));
         let hit = index.and_then(|idx| {
             self.move_to_tail(idx);
             let node = self.nodes.get(idx)?.as_ref()?;
@@ -159,7 +204,7 @@ impl ShapeCache {
         width: Option<f32>,
     ) -> Option<Arc<parley::Layout<[u8; 4]>>> {
         let width_bits = width.map(f32::to_bits);
-        let idx = self.map.get(key).copied()?;
+        let idx = self.find_slot(key, text_key_hash(key))?;
         self.move_to_tail(idx);
         let node = self.nodes.get(idx)?.as_ref()?;
         let (cached_width, layout) = node.entry.layout.as_ref()?;
@@ -218,11 +263,12 @@ impl ShapeCache {
 
     /// 获取键对应槽位索引;不存在则创建(容量满先淘汰 `head` 即 LRU 键)。
     fn slot_for(&mut self, key: TextCacheKey) -> usize {
-        if let Some(&idx) = self.map.get(&key) {
+        let h = text_key_hash(&key);
+        if let Some(idx) = self.find_slot(&key, h) {
             self.move_to_tail(idx);
             return idx;
         }
-        while self.map.len() >= self.capacity {
+        while self.buckets.len() >= self.capacity {
             if !self.evict_head() {
                 break;
             }
@@ -258,7 +304,8 @@ impl ShapeCache {
             self.head = Some(idx);
         }
         self.tail = Some(idx);
-        self.map.insert(key_arc, idx);
+        let ins = lower_bound_hash(&self.buckets, h);
+        self.buckets.insert(ins, (h, idx));
         idx
     }
 
@@ -316,7 +363,7 @@ impl ShapeCache {
         } else {
             self.tail = None;
         }
-        self.map.remove(&removed.key);
+        self.remove_bucket_slot(text_key_hash(&removed.key), head_idx);
         self.free.push(head_idx);
         true
     }

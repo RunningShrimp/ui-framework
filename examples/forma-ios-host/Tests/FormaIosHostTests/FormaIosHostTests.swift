@@ -942,6 +942,324 @@ struct FormaIosHostTests {
         #expect(bridge.paste(into: &ime))
         #expect(ime.currentText == "abcdef")
     }
+
+    @Test("syncEnvironment invokes setAppearance for all 4 polarity/contrast modes and reduceMotion")
+    func testSyncEnvironmentCallsSetAppearance() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "env-sync")
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+
+        var recorded: [FormaEnvironmentState] = []
+        let envs = [
+            FormaEnvironmentState(isDark: false, highContrast: false, reduceMotion: false),
+            FormaEnvironmentState(isDark: false, highContrast: true, reduceMotion: true),
+            FormaEnvironmentState(isDark: true, highContrast: false, reduceMotion: true),
+            FormaEnvironmentState(isDark: true, highContrast: true, reduceMotion: true),
+        ]
+
+        var lightBg: FfiColor?
+        var darkHcBg: FfiColor?
+        for env in envs {
+            try registry.syncEnvironment(sceneId: "env-sync", environment: env) { next in
+                recorded.append(next)
+                try bridge.setAppearance(environment: next)
+            }
+            #expect(registry.scene(id: "env-sync")?.environment == env)
+            let tokens = try bridge.session.resolveTokens()
+            if !env.isDark && !env.highContrast {
+                lightBg = tokens.background
+            }
+            if env.isDark && env.highContrast {
+                darkHcBg = tokens.background
+            }
+        }
+
+        #expect(recorded == envs)
+        #expect(lightBg != nil)
+        #expect(darkHcBg != nil)
+        #expect(lightBg != darkHcBg)
+    }
+
+    @Test("Accessibility custom actions dispatch enabled non-destructive actions and block disabled or destructive")
+    func testAccessibilityCustomActionDispatches() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "ax-custom")
+        let nodes = [
+            FormaAxNode(
+                id: 10,
+                role: .button,
+                label: "Card",
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "pin", description: "Pin card", risk: 0),
+                    FormaAxAgentAction(name: "delete", description: "Delete card", risk: 2),
+                ]
+            ),
+            FormaAxNode(id: 20, role: .container, label: "Disabled Parent", enabled: false),
+            FormaAxNode(
+                id: 21,
+                role: .button,
+                label: "Child",
+                enabled: true,
+                parentId: 20,
+                agentActions: [
+                    FormaAxAgentAction(name: "pin", description: "Pin child", risk: 0),
+                ]
+            ),
+        ]
+        try registry.updateAxTree(sceneId: "ax-custom", nodes: nodes)
+        try registry.didRenderFrame(sceneId: "ax-custom")
+
+        // Enabled non-destructive action returns true, records event, and marks scene dirty.
+        let dispatched = try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "pin"
+        )
+        #expect(dispatched == true)
+        let session = try #require(registry.scene(id: "ax-custom"))
+        #expect(session.activatedAxCustomActions == [
+            FormaAxCustomActionEvent(nodeId: 10, actionName: "pin"),
+        ])
+        #expect(session.pacer.isDirty)
+
+        // Destructive (risk == 2), unknown action, unknown node, and disabled ancestor all return false.
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 10, actionName: "delete") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 10, actionName: "missing") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 999, actionName: "pin") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 21, actionName: "pin") == false)
+        #expect(registry.scene(id: "ax-custom")?.activatedAxCustomActions.count == 1)
+
+        // Override hook must also be gated by eligibility before invocation.
+        var overrideCalls: [(UInt64, String)] = []
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "delete"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 21,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 999,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(overrideCalls.isEmpty)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == true)
+        #expect(overrideCalls.count == 1)
+        #expect(overrideCalls[0].0 == 10 && overrideCalls[0].1 == "pin")
+
+        // Live UniFFI bridge dispatch: only mapped actions accepted by Rust return true and record.
+        let bridge = try FormaUniffiBridge(width: 320, height: 160, platform: .ios)
+        _ = try bridge.applyFuic(makeMinimalFuicTextInputBatch(text: "Hi", label: "Name"))
+        try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: "ax-custom")
+        let liveInput = try #require(registry.scene(id: "ax-custom")?.axNodes.first(where: { $0.role == .textField }))
+        let staleNodeId: UInt64 = (UInt64(99) << 32) | 999
+        let liveNodes = [
+            FormaAxNode(
+                id: liveInput.id,
+                role: .textField,
+                label: liveInput.label,
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "focus", description: "Focus input", risk: 0),
+                    FormaAxAgentAction(name: "press", description: "Press input", risk: 0),
+                    FormaAxAgentAction(name: "pin", description: "Unmapped action", risk: 0),
+                ]
+            ),
+            FormaAxNode(
+                id: staleNodeId,
+                role: .button,
+                label: "Stale",
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "press", description: "Press stale", risk: 0),
+                ]
+            ),
+        ]
+        try registry.updateAxTree(sceneId: "ax-custom", nodes: liveNodes)
+        try registry.didRenderFrame(sceneId: "ax-custom")
+
+        // Unmapped action name and unknown Rust node return false without recording or dirtying.
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "pin"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == false)
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: staleNodeId,
+            actionName: "press"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == false)
+        let afterRejected = try #require(registry.scene(id: "ax-custom"))
+        #expect(afterRejected.activatedAxCustomActions.count == 1)
+        #expect(afterRejected.pacer.isDirty == false)
+
+        // Actionable Rust node succeeds for mapped semantic actions ("focus" and "press").
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "focus"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == true)
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "press"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == true)
+        let afterAccepted = try #require(registry.scene(id: "ax-custom"))
+        #expect(afterAccepted.activatedAxCustomActions == [
+            FormaAxCustomActionEvent(nodeId: 10, actionName: "pin"),
+            FormaAxCustomActionEvent(nodeId: liveInput.id, actionName: "focus"),
+            FormaAxCustomActionEvent(nodeId: liveInput.id, actionName: "press"),
+        ])
+        #expect(afterAccepted.pacer.isDirty)
+    }
+
+    @Test("Writing direction resolves explicit override, selection rects, and RTL/LTR text scalars")
+    func testWritingDirectionResolution() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "bidi")
+
+        let rtlSnap = FormaTextGeometrySnapshot(
+            nodeId: 1,
+            text: "مرحبا",
+            selectionRects: [
+                FormaTextRectEntry(
+                    rect: FormaRect(x: 10, y: 10, width: 60, height: 20),
+                    utf16Start: 0,
+                    utf16End: 5,
+                    containsStart: true,
+                    containsEnd: true,
+                    isRightToLeft: true
+                ),
+            ]
+        )
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: rtlSnap)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 2, fallbackIsRtl: false) == .rightToLeft)
+
+        let ltrTextOnly = FormaTextGeometrySnapshot(nodeId: 2, text: "Hello")
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: ltrTextOnly)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        let arabicTextOnly = FormaTextGeometrySnapshot(nodeId: 3, text: "سلام")
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: arabicTextOnly)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        try registry.setBaseWritingDirection(sceneId: "bidi", direction: .leftToRight)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        // Updating geometry for the same node preserves explicit override.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 3, text: "سلام!")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .leftToRight)
+
+        // Switching focus to a different node clears the previous node's explicit override.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 4, text: "مرحبا")
+        )
+        #expect(registry.scene(id: "bidi")?.baseWritingDirection == nil)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        // Explicit bidi marks (RLM/LRM) and Indic/Thai/Latin Extended Additional strong scalars.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 5, text: "\u{200F}123")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 6, text: "\u{200E}123")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        for (idx, sample) in ["नमस्ते", "สวัสดี", "\u{1EA0}\u{1EBF}"].enumerated() {
+            try registry.updateTextGeometry(
+                sceneId: "bidi",
+                snapshot: FormaTextGeometrySnapshot(nodeId: UInt64(10 + idx), text: sample)
+            )
+            #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+        }
+    }
+
+    @Test("Live characterRange queries Rust hit-testing and maps UTF-16 grapheme bounds")
+    func testLiveCharacterRangeViaBridge() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "char-range")
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        _ = try bridge.applyFuic(makeMinimalFuicTextInputBatch(text: "a😀b", label: "Name"))
+        try bridge.tick()
+        try bridge.session.dispatchKey(
+            key: .tab,
+            pressed: true,
+            modifiers: FfiModifiers(shift: false, ctrl: false, alt: false, meta: false)
+        )
+        try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: "char-range")
+
+        let liveGeom = try #require(registry.scene(id: "char-range")?.textGeometry)
+        let caret = try #require(liveGeom.caretRect)
+        let hitRange = try #require(
+            try bridge.characterUtf16Range(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: Float(caret.x),
+                y: Float(caret.y + 4.0)
+            )
+        )
+        #expect(hitRange.location >= 0 && hitRange.location < liveGeom.text.utf16.count)
+        #expect(hitRange.length >= 1)
+
+        // Point far outside the text node bounds returns nil instead of clamping.
+        #expect(
+            try bridge.characterUtf16Range(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: 9000,
+                y: 9000
+            ) == nil
+        )
+        // Missing/unknown node ID fails closed instead of falling through.
+        #expect(
+            try bridge.characterUtf16Range(
+                nodeId: 0xDEAD_BEEF,
+                text: liveGeom.text,
+                x: Float(caret.x),
+                y: Float(caret.y + 4.0)
+            ) == nil
+        )
+    }
 }
 
 @MainActor

@@ -164,11 +164,18 @@ public struct FormaTextGlyphBounds: Equatable, Sendable {
     }
 }
 
+/// Base text writing direction aligned with `NSWritingDirection`.
+public enum FormaWritingDirection: Int, Equatable, Sendable {
+    case natural = -1
+    case leftToRight = 0
+    case rightToLeft = 1
+}
+
 /// Synced text geometry snapshot for the currently focused editable node.
 ///
-/// Live UniFFI snapshots populate caret and selection rects from `FormaSession` and leave
-/// `glyphRects` empty; accordingly, `characterRange(at:)` returns `nil` on live snapshots
-/// until per-glyph bounds are exported over UniFFI.
+/// Live UniFFI snapshots populate caret and selection rects from `FormaSession`; when
+/// `glyphRects` is empty, `FormaUniffiBridge.characterUtf16Range(nodeId:text:x:y:)` queries
+/// Rust's live `closestTextByteOffset` inside the node world bounds.
 public struct FormaTextGeometrySnapshot: Equatable, Sendable {
     public static let defaultCaretRect = FormaRect(x: 0, y: 0, width: 2, height: 20)
 
@@ -284,6 +291,106 @@ public struct FormaTextGeometrySnapshot: Equatable, Sendable {
             let r = glyph.rect
             if x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height {
                 return NSRange(location: glyph.utf16Start, length: glyph.utf16End - glyph.utf16Start)
+            }
+        }
+        return nil
+    }
+
+    /// Maps a UTF-16 offset in `text` to the enclosing composed character's UTF-16 `NSRange`.
+    public static func characterUtf16Range(atUtf16Offset utf16Offset: Int, in text: String) -> NSRange? {
+        guard !text.isEmpty, utf16Offset >= 0, utf16Offset <= text.utf16.count else {
+            return nil
+        }
+        let targetIndex: String.Index
+        if utf16Offset == text.utf16.count {
+            targetIndex = text.index(before: text.endIndex)
+        } else {
+            let utf16 = text.utf16
+            var clamped = utf16Offset
+            var resolved: String.Index?
+            while clamped >= 0 {
+                let raw = utf16.index(utf16.startIndex, offsetBy: clamped)
+                if let idx = String.Index(raw, within: text) {
+                    resolved = idx
+                    break
+                }
+                clamped -= 1
+            }
+            guard let found = resolved else { return nil }
+            targetIndex = found < text.endIndex ? found : text.index(before: text.endIndex)
+        }
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let next = text.index(after: cursor)
+            if targetIndex < next {
+                let start = text.utf16.distance(from: text.utf16.startIndex, to: cursor)
+                let end = text.utf16.distance(from: text.utf16.startIndex, to: next)
+                return NSRange(location: start, length: end - start)
+            }
+            cursor = next
+        }
+        return nil
+    }
+
+    /// Resolves paragraph directionality at `offset` from valid selection rects or strong bidi scalars.
+    public func isRightToLeft(atUtf16Offset offset: Int) -> Bool? {
+        if let entry = selectionRects.first(where: {
+            $0.rect.isNonEmptyValid && offset >= $0.utf16Start && offset <= $0.utf16End
+        }) {
+            return entry.isRightToLeft
+        }
+        return Self.detectStrongDirection(in: text, aroundUtf16Offset: offset)
+    }
+
+    private static func detectStrongDirection(in text: String, aroundUtf16Offset offset: Int) -> Bool? {
+        guard !text.isEmpty else { return nil }
+        let utf16 = text.utf16
+        let clamped = min(max(offset, 0), utf16.count)
+        var pos = clamped
+        var anchor = text.startIndex
+        while pos > 0 {
+            let raw = utf16.index(utf16.startIndex, offsetBy: pos)
+            if let idx = String.Index(raw, within: text) {
+                anchor = idx
+                break
+            }
+            pos -= 1
+        }
+        var lineStart = anchor
+        while lineStart > text.startIndex {
+            let prev = text.index(before: lineStart)
+            if text[prev] == "\n" || text[prev] == "\r" {
+                break
+            }
+            lineStart = prev
+        }
+        var lineEnd = anchor
+        while lineEnd < text.endIndex && text[lineEnd] != "\n" && text[lineEnd] != "\r" {
+            lineEnd = text.index(after: lineEnd)
+        }
+        for scalar in text[lineStart..<lineEnd].unicodeScalars {
+            let v = scalar.value
+            if v == 0x200F
+                || (0x0590...0x05FF).contains(v)
+                || (0x0600...0x065F).contains(v)
+                || (0x066E...0x06EF).contains(v)
+                || (0x06FA...0x08FF).contains(v)
+                || (0xFB1D...0xFDFF).contains(v)
+                || (0xFE70...0xFEFC).contains(v) {
+                return true
+            }
+            if v == 0x200E
+                || (0x0041...0x005A).contains(v)
+                || (0x0061...0x007A).contains(v)
+                || (0x00C0...0x02AF).contains(v)
+                || (0x0370...0x052F).contains(v)
+                || (0x0900...0x097F).contains(v)
+                || (0x0E00...0x0E7F).contains(v)
+                || (0x1E00...0x1EFF).contains(v)
+                || (0x3040...0x30FF).contains(v)
+                || (0x4E00...0x9FFF).contains(v)
+                || (0xAC00...0xD7AF).contains(v) {
+                return false
             }
         }
         return nil
@@ -911,6 +1018,17 @@ public struct FormaDisplayLinkPacer: Equatable, Sendable {
     }
 }
 
+/// Recorded non-destructive custom accessibility action invocation.
+public struct FormaAxCustomActionEvent: Equatable, Sendable {
+    public let nodeId: UInt64
+    public let actionName: String
+
+    public init(nodeId: UInt64, actionName: String) {
+        self.nodeId = nodeId
+        self.actionName = actionName
+    }
+}
+
 /// Isolated state belonging to one iPadOS / iOS `UIWindowScene`.
 public struct FormaHostSession: Equatable, Identifiable, Sendable {
     public static let maxBufferedTouches = 64
@@ -924,10 +1042,12 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     public private(set) var environment: FormaEnvironmentState
     public private(set) var axNodes: [FormaAxNode] = []
     public private(set) var textGeometry: FormaTextGeometrySnapshot?
+    public private(set) var baseWritingDirection: FormaWritingDirection?
     public var ime: FormaImeState = FormaImeState()
     public var pacer: FormaDisplayLinkPacer = FormaDisplayLinkPacer()
     public private(set) var recentTouches: [FormaTouchEvent] = []
     public private(set) var activatedAxIds: [UInt64] = []
+    public private(set) var activatedAxCustomActions: [FormaAxCustomActionEvent] = []
     public private(set) var revision: UInt64 = 0
 
     /// Base safe-area insets merged with the active docked keyboard bottom inset.
@@ -1021,8 +1141,18 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     }
 
     fileprivate mutating func setTextGeometry(_ snapshot: FormaTextGeometrySnapshot?) {
+        if textGeometry?.nodeId != snapshot?.nodeId {
+            baseWritingDirection = nil
+        }
         if textGeometry != snapshot {
             textGeometry = snapshot
+            bumpDirty()
+        }
+    }
+
+    fileprivate mutating func setBaseWritingDirection(_ direction: FormaWritingDirection?) {
+        if baseWritingDirection != direction {
+            baseWritingDirection = direction
             bumpDirty()
         }
     }
@@ -1043,6 +1173,29 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
         activatedAxIds.append(nodeId)
         if activatedAxIds.count > Self.maxBufferedActivations {
             activatedAxIds.removeFirst(activatedAxIds.count - Self.maxBufferedActivations)
+        }
+        bumpDirty()
+        return true
+    }
+
+    fileprivate func isEligibleCustomAction(nodeId: UInt64, actionName: String) -> Bool {
+        let projected = FormaAccessibilityProjection.project(nodes: axNodes)
+        guard let node = projected.first(where: { $0.id == nodeId }),
+              node.effectiveEnabled,
+              let action = node.agentActions.first(where: { $0.name == actionName }),
+              action.risk != 2 else {
+            return false
+        }
+        return true
+    }
+
+    fileprivate mutating func recordCustomAction(nodeId: UInt64, actionName: String) -> Bool {
+        guard isEligibleCustomAction(nodeId: nodeId, actionName: actionName) else {
+            return false
+        }
+        activatedAxCustomActions.append(FormaAxCustomActionEvent(nodeId: nodeId, actionName: actionName))
+        if activatedAxCustomActions.count > Self.maxBufferedActivations {
+            activatedAxCustomActions.removeFirst(activatedAxCustomActions.count - Self.maxBufferedActivations)
         }
         bumpDirty()
         return true
@@ -1171,6 +1324,16 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         }
     }
 
+    /// Updates scene environment and forwards it through the appearance callback (e.g. `setAppearance`).
+    public func syncEnvironment(
+        sceneId: String,
+        environment: FormaEnvironmentState,
+        onAppearance: ((FormaEnvironmentState) throws -> Void)? = nil
+    ) throws {
+        try updateEnvironment(sceneId: sceneId, environment: environment)
+        try onAppearance?(environment)
+    }
+
     /// Replaces the VoiceOver accessibility node snapshot for a scene.
     public func updateAxTree(sceneId: String, nodes: [FormaAxNode]) throws {
         try mutate(sceneId: sceneId) { session in
@@ -1183,6 +1346,30 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         try mutate(sceneId: sceneId) { session in
             session.setTextGeometry(snapshot)
         }
+    }
+
+    /// Records an explicit base writing direction override from `UITextInput.setBaseWritingDirection`.
+    public func setBaseWritingDirection(sceneId: String, direction: FormaWritingDirection?) throws {
+        try mutate(sceneId: sceneId) { session in
+            session.setBaseWritingDirection(direction)
+        }
+    }
+
+    /// Resolves base writing direction from explicit override, selection rects, text scalars, or layout fallback.
+    public func resolvedWritingDirection(
+        sceneId: String,
+        utf16Offset: Int,
+        fallbackIsRtl: Bool
+    ) -> FormaWritingDirection {
+        if let session = scene(id: sceneId) {
+            if let override = session.baseWritingDirection, override != .natural {
+                return override
+            }
+            if let isRtl = session.textGeometry?.isRightToLeft(atUtf16Offset: utf16Offset) {
+                return isRtl ? .rightToLeft : .leftToRight
+            }
+        }
+        return fallbackIsRtl ? .rightToLeft : .leftToRight
     }
 
     /// Returns the synced caret rect or a safe non-zero pre-sync default rect.
@@ -1243,6 +1430,64 @@ public final class FormaSceneRegistry: @unchecked Sendable {
     public func activateAxNode(sceneId: String, nodeId: UInt64) throws -> Bool {
         try mutate(sceneId: sceneId) { session in
             session.recordActivation(nodeId: nodeId)
+        }
+    }
+
+    /// Read-only eligibility check for a non-destructive custom accessibility action.
+    public func canPerformAxCustomAction(
+        sceneId: String,
+        nodeId: UInt64,
+        actionName: String
+    ) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[sceneId] else {
+            throw FormaHostError.sceneNotFound(sceneId)
+        }
+        return session.isEligibleCustomAction(nodeId: nodeId, actionName: actionName)
+    }
+
+    /// Gates a host `onAccessibilityCustomAction` override behind `canPerformAxCustomAction`.
+    @discardableResult
+    public func dispatchAxCustomActionOverride(
+        sceneId: String,
+        nodeId: UInt64,
+        actionName: String,
+        overrideHandler: (UInt64, String) -> Bool
+    ) throws -> Bool {
+        guard try canPerformAxCustomAction(
+            sceneId: sceneId,
+            nodeId: nodeId,
+            actionName: actionName
+        ) else {
+            return false
+        }
+        return overrideHandler(nodeId, actionName)
+    }
+
+    /// Validates eligibility first, optionally runs `dispatch` outside the registry lock,
+    /// and records/dirties only when `dispatch` (if provided) returns `true`.
+    @discardableResult
+    public func performAxCustomAction(
+        sceneId: String,
+        nodeId: UInt64,
+        actionName: String,
+        dispatch: ((UInt64, String) -> Bool)? = nil
+    ) throws -> Bool {
+        guard try canPerformAxCustomAction(
+            sceneId: sceneId,
+            nodeId: nodeId,
+            actionName: actionName
+        ) else {
+            return false
+        }
+        if let dispatch {
+            guard dispatch(nodeId, actionName) else {
+                return false
+            }
+        }
+        return try mutate(sceneId: sceneId) { session in
+            session.recordCustomAction(nodeId: nodeId, actionName: actionName)
         }
     }
 

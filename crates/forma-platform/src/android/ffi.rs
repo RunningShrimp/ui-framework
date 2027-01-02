@@ -180,6 +180,7 @@ pub(crate) fn attach_gpu_window(
 /// # Safety
 /// 调用方须保证非空指针指向有效的 `ANativeWindow` 并在挂接期间存活。
 #[must_use]
+// SAFETY: caller guarantees any non-null `ptr` points to a live `ANativeWindow` for the attach lifetime.
 pub unsafe fn window_handle_from_raw(ptr: *mut ANativeWindow) -> Option<OpaqueWindowHandle> {
     OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
@@ -189,6 +190,7 @@ pub unsafe fn window_handle_from_raw(ptr: *mut ANativeWindow) -> Option<OpaqueWi
 /// # Safety
 /// 调用方须保证非空指针指向有效的 `AInputQueue` 并在挂接期间存活。
 #[must_use]
+// SAFETY: caller guarantees any non-null `ptr` points to a live `AInputQueue` for the attach lifetime.
 pub unsafe fn input_queue_handle_from_raw(ptr: *mut AInputQueue) -> Option<OpaqueInputQueueHandle> {
     OpaqueInputQueueHandle::from_raw_addr(ptr as usize)
 }
@@ -653,6 +655,8 @@ mod hybrid_ffi {
         fn dlclose(handle: *mut c_void) -> c_int;
     }
 
+    // SAFETY: caller guarantees `handle` is a valid `dlopen` handle, `name` is NUL-terminated, and
+    // `T` matches a pointer-sized C function/data symbol checked via `size_of::<T>()` below.
     unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
         if core::mem::size_of::<T>() != core::mem::size_of::<*mut c_void>() {
             return None;

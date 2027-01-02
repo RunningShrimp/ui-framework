@@ -1,12 +1,17 @@
 package com.formaui.e2e;
 
+import android.content.Context;
+import android.graphics.Matrix;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 
 /**
  * Empty-buffer-safe API 24+ {@link android.view.inputmethod.InputConnection} backed by a bounded
@@ -19,19 +24,123 @@ final class FormaInputConnection extends BaseInputConnection {
     private static final int IME_PHASE_UPDATED = 1;
     private static final int IME_PHASE_ENDED = 2;
 
+    private final View hostView;
     private final StringBuilder buffer = new StringBuilder();
     private int selStart;
     private int selEnd;
     private int compStart = -1;
     private int compEnd = -1;
     private int batchDepth;
+    private boolean cursorUpdatesMonitor;
+    private boolean hasCaretRect;
+    private float caretX;
+    private float caretY;
+    private float caretLineTop;
+    private float caretLineBottom;
 
     FormaInputConnection(View targetView, EditorInfo outAttrs) {
         super(targetView, true);
+        this.hostView = targetView;
         if (outAttrs != null) {
             outAttrs.initialSelStart = 0;
             outAttrs.initialSelEnd = 0;
         }
+    }
+
+    /** Show the soft keyboard for the bound host view via {@link InputMethodManager}. */
+    boolean showSoftInput() {
+        InputMethodManager imm = resolveImm();
+        if (imm == null || hostView == null) {
+            return false;
+        }
+        try {
+            return imm.showSoftInput(hostView, InputMethodManager.SHOW_IMPLICIT);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Publish current selection, composing span, screen-offset matrix, and last real caret rect. */
+    void updateCursorAnchorInfo() {
+        publishCursorAnchorInfo();
+    }
+
+    /** Clear cached caret metrics on blur so subsequent cursor updates omit insertion marker. */
+    void clearCaretRect() {
+        this.hasCaretRect = false;
+    }
+
+    /** Record real caret metrics and publish selection, composing span, and screen-offset matrix. */
+    void updateCursorAnchorInfo(float x, float y, float lineTop, float lineBottom) {
+        if (!Float.isFinite(x)
+                || !Float.isFinite(y)
+                || !Float.isFinite(lineTop)
+                || !Float.isFinite(lineBottom)) {
+            return;
+        }
+        float safeBottom = Math.max(lineTop, lineBottom);
+        float safeBaseline = Math.max(lineTop, Math.min(y, safeBottom));
+        this.caretX = x;
+        this.caretY = safeBaseline;
+        this.caretLineTop = lineTop;
+        this.caretLineBottom = safeBottom;
+        this.hasCaretRect = true;
+        publishCursorAnchorInfo();
+    }
+
+    private void publishCursorAnchorInfo() {
+        InputMethodManager imm = resolveImm();
+        if (imm == null || hostView == null) {
+            return;
+        }
+        CursorAnchorInfo.Builder builder = new CursorAnchorInfo.Builder();
+        builder.setSelectionRange(selStart, selEnd);
+        if (compStart >= 0 && compEnd > compStart && compEnd <= buffer.length()) {
+            builder.setComposingText(compStart, buffer.substring(compStart, compEnd));
+        }
+        Matrix screenMatrix = new Matrix(hostView.getMatrix());
+        int[] screenLoc = new int[2];
+        hostView.getLocationOnScreen(screenLoc);
+        // Replace translation with screen coordinates so view translationX/Y is not double-counted.
+        float[] vals = new float[9];
+        screenMatrix.getValues(vals);
+        vals[Matrix.MTRANS_X] = screenLoc[0];
+        vals[Matrix.MTRANS_Y] = screenLoc[1];
+        screenMatrix.setValues(vals);
+        builder.setMatrix(screenMatrix);
+        if (hasCaretRect) {
+            builder.setInsertionMarkerLocation(
+                    caretX,
+                    caretLineTop,
+                    caretY,
+                    caretLineBottom,
+                    CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION);
+        }
+        try {
+            imm.updateCursorAnchorInfo(hostView, builder.build());
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private InputMethodManager resolveImm() {
+        if (hostView == null) {
+            return null;
+        }
+        Context ctx = hostView.getContext();
+        if (ctx == null) {
+            return null;
+        }
+        Object svc = ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+        return svc instanceof InputMethodManager ? (InputMethodManager) svc : null;
+    }
+
+    @Override
+    public boolean requestCursorUpdates(int cursorUpdateMode) {
+        cursorUpdatesMonitor = (cursorUpdateMode & InputConnection.CURSOR_UPDATE_MONITOR) != 0;
+        if ((cursorUpdateMode & InputConnection.CURSOR_UPDATE_IMMEDIATE) != 0) {
+            updateCursorAnchorInfo();
+        }
+        return true;
     }
 
     static int snapBackward(CharSequence cs, int index) {
@@ -149,6 +258,9 @@ final class FormaInputConnection extends BaseInputConnection {
         selStart = clamped[0];
         selEnd = clamped[1];
         FormaSurfaceView.nativeOnSetSelection(selStart, selEnd);
+        if (cursorUpdatesMonitor) {
+            updateCursorAnchorInfo();
+        }
         return true;
     }
 
@@ -185,6 +297,9 @@ final class FormaInputConnection extends BaseInputConnection {
         selEnd = cursor;
         FormaSurfaceView.nativeOnComposition(IME_PHASE_UPDATED, incoming);
         FormaSurfaceView.nativeOnSetSelection(selStart, selEnd);
+        if (cursorUpdatesMonitor) {
+            updateCursorAnchorInfo();
+        }
         return true;
     }
 
@@ -201,6 +316,9 @@ final class FormaInputConnection extends BaseInputConnection {
         selEnd = cursor;
         FormaSurfaceView.nativeOnTextInput(incoming);
         FormaSurfaceView.nativeOnSetSelection(selStart, selEnd);
+        if (cursorUpdatesMonitor) {
+            updateCursorAnchorInfo();
+        }
         return true;
     }
 
@@ -215,6 +333,9 @@ final class FormaInputConnection extends BaseInputConnection {
             if (!active.isEmpty()) {
                 FormaSurfaceView.nativeOnComposition(IME_PHASE_ENDED, active);
                 FormaSurfaceView.nativeOnSetSelection(selStart, selEnd);
+                if (cursorUpdatesMonitor) {
+                    updateCursorAnchorInfo();
+                }
             }
         } else {
             compStart = -1;
@@ -238,6 +359,9 @@ final class FormaInputConnection extends BaseInputConnection {
         compStart = -1;
         compEnd = -1;
         FormaSurfaceView.nativeOnDeleteSurrounding(deletedBefore, deletedAfter);
+        if (cursorUpdatesMonitor) {
+            updateCursorAnchorInfo();
+        }
         return true;
     }
 

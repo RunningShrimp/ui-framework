@@ -53,6 +53,21 @@ macro_rules! unsupported_surface {
         pub struct $name:ident { $($field:tt)* }
         ext: $ext:expr,
         reason: $reason:expr,
+        skip_os_shell: true,
+        $(impl_body: { $($inherent:tt)* })?
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Default)]
+        pub struct $name { $($field)* }
+
+        $crate::common::stub::unsupported_surface!(@traits_no_os_shell $name, $ext, $reason);
+        $(impl $name { $($inherent)* })?
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident { $($field:tt)* }
+        ext: $ext:expr,
+        reason: $reason:expr,
         $(impl_body: { $($inherent:tt)* })?
     ) => {
         $(#[$meta])*
@@ -63,6 +78,10 @@ macro_rules! unsupported_surface {
         $(impl $name { $($inherent)* })?
     };
     (@traits $name:ident, $ext:expr, $reason:expr) => {
+        $crate::common::stub::unsupported_surface!(@traits_no_os_shell $name, $ext, $reason);
+        impl $crate::shell::OsShell for $name {}
+    };
+    (@traits_no_os_shell $name:ident, $ext:expr, $reason:expr) => {
         /// 轮询间隔(空壳保留常量以便调用方编译)。
         pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -116,8 +135,6 @@ macro_rules! unsupported_surface {
                 forma_runtime::PlatformCapabilities::NONE
             }
         }
-
-        impl $crate::shell::OsShell for $name {}
 
         impl forma_runtime::PresentTarget for $name {
             fn size(&self, _window: forma_runtime::WindowId) -> Option<forma_runtime::Size<f32>> {

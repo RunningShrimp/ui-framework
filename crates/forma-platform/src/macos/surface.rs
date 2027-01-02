@@ -69,6 +69,7 @@ pub struct MacWindow {
 /// macOS 表面:单进程多窗口,主线程驱动。
 pub struct MacSurface {
     mtm: MainThreadMarker,
+    surface_id: u64,
     app: Retained<NSApplication>,
     menu_target: Retained<ffi::FormaMenuTarget>,
     /// 本表面是否通过 `apply_menu` 接管过应用主菜单(`Drop` 时仅在此情况下清空)。
@@ -105,8 +106,10 @@ pub struct MacSurface {
     active_drag_sources: BTreeMap<u64, Vec<Retained<ffi::FormaDragSource>>>,
     /// 每窗口装饰规格与实时可交互命中矩形（逻辑 dp）。
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
-    /// 活跃系统菜单栏状态项。
-    tray_items: BTreeMap<u64, Retained<objc2_app_kit::NSStatusItem>>,
+    /// 活跃系统菜单栏状态项与对应的派发器/弹出菜单（避免悬垂或引用环）。
+    tray_items: BTreeMap<u64, ffi::MacTrayItem>,
+    /// 处于全窗毛玻璃背景模式的窗口 ID（随窗口缩放同步 `setFrame`）。
+    backdrop_full_windows: std::collections::BTreeSet<u64>,
     /// 父窗口到子弹出面板 (`NSPanel`) 的映射，父窗关闭时级联销毁。
     popup_children: BTreeMap<u64, Vec<WindowId>>,
     /// 壳层句柄 ID 递增器。
@@ -123,6 +126,8 @@ pub struct MacSurface {
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// 主线程已排空的全局热键触发队列（有界 FIFO）。
     pending_hotkey_triggers: VecDeque<u64>,
+    /// Queued shell events (e.g. `DeepLinkOpened` forwarded from `application:openURLs:`).
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
@@ -291,6 +296,61 @@ fn ax_element_value(el: &AxElement, raw_role: Option<u8>) -> Option<&'static str
     }
 }
 
+/// Partitions outgoing `AxRelation` entries into AppKit `titleUIElement` (`LabelledBy`) and
+/// `linkedUIElements` (`DescribedBy`, `ErrorMessage`, `Controls`), ignoring self/missing targets.
+pub(crate) fn partition_ax_relations(
+    owner_id: u64,
+    relations: &[(AxRelation, u64)],
+    live_ids: &BTreeMap<u64, usize>,
+) -> (Option<usize>, Vec<usize>) {
+    let mut title_idx = None;
+    let mut linked = Vec::new();
+    for &(kind, target_id) in relations {
+        if target_id == owner_id {
+            continue;
+        }
+        let Some(&target_idx) = live_ids.get(&target_id) else {
+            continue;
+        };
+        match kind {
+            AxRelation::LabelledBy => {
+                if title_idx.is_none() {
+                    title_idx = Some(target_idx);
+                } else if !linked.contains(&target_idx) {
+                    linked.push(target_idx);
+                }
+            }
+            AxRelation::DescribedBy | AxRelation::ErrorMessage | AxRelation::Controls => {
+                if !linked.contains(&target_idx) {
+                    linked.push(target_idx);
+                }
+            }
+        }
+    }
+    (title_idx, linked)
+}
+
+/// Returns whether a backdrop `region` covers the full logical window within `0.5 dp`.
+pub(crate) fn is_full_window_backdrop(region: Rect, window_width: f32, window_height: f32) -> bool {
+    region.x.abs() <= 0.5
+        && region.y.abs() <= 0.5
+        && (region.width - window_width).abs() <= 0.5
+        && (region.height - window_height).abs() <= 0.5
+}
+
+/// Deduplicates non-empty `agent_actions` names for projection onto `NSAccessibilityCustomAction`.
+pub(crate) fn extract_custom_action_names(
+    agent_actions: &[(String, String, RiskTier)],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, _desc, _risk) in agent_actions {
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
 /// 把 AX 元素表转成 `NSAccessibilityElement` 列表(集中 unsafe 写入至 `ffi`)。
 fn build_ax_elements(
     mtm: MainThreadMarker,
@@ -306,7 +366,7 @@ fn build_ax_elements(
         frame.size.width,
         frame.size.height,
     ];
-    elements
+    let built: Vec<Retained<ffi::FormaAxElement>> = elements
         .iter()
         .map(|e| {
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
@@ -329,9 +389,35 @@ fn build_ax_elements(
                 help.as_deref(),
                 &identifier,
             );
+            let custom_names = extract_custom_action_names(&e.agent_actions);
+            if !custom_names.is_empty() {
+                ffi::configure_ax_custom_actions(mtm, &el, e.id, &custom_names);
+            }
+            el
+        })
+        .collect();
+    let id_to_idx: BTreeMap<u64, usize> = elements
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id, idx))
+        .collect();
+    for (idx, e) in elements.iter().enumerate() {
+        if e.relations.is_empty() {
+            continue;
+        }
+        let (title_idx, linked_indices) = partition_ax_relations(e.id, &e.relations, &id_to_idx);
+        let title_el: Option<&NSAccessibilityElement> = title_idx.map(|i| built[i].as_ref());
+        let linked_els: Vec<&NSAccessibilityElement> = linked_indices
+            .into_iter()
+            .map(|i| built[i].as_ref())
+            .collect();
+        ffi::configure_ax_relations(&built[idx], title_el, &linked_els);
+    }
+    built
+        .into_iter()
+        .map(|el| {
             // FormaAxElement inherits directly from NSAccessibilityElement.
-            let base: Retained<NSAccessibilityElement> = objc2::rc::Retained::into_super(el);
-            base
+            objc2::rc::Retained::into_super(el)
         })
         .collect()
 }
@@ -345,6 +431,7 @@ impl MacSurface {
         let menu_target = ffi::FormaMenuTarget::new(mtm);
         Self {
             mtm,
+            surface_id: ffi::alloc_surface_id(),
             app,
             menu_target,
             menu_installed: false,
@@ -367,6 +454,7 @@ impl MacSurface {
             active_drag_sources: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
             tray_items: BTreeMap::new(),
+            backdrop_full_windows: std::collections::BTreeSet::new(),
             popup_children: BTreeMap::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -375,6 +463,7 @@ impl MacSurface {
             next_carbon_hotkey_id: 1,
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_triggers: VecDeque::new(),
+            pending_shell_events: VecDeque::new(),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
             last_vsync_ns: None,
@@ -463,6 +552,21 @@ impl MacSurface {
         self.pending_ime_events.extend(ffi::take_ime_events());
     }
 
+    /// Drain queued executable `NSAccessibilityCustomAction` invocations (stale IDs filtered).
+    #[must_use]
+    pub fn take_custom_ax_actions(&mut self) -> Vec<(forma_kernel::NodeId, String)> {
+        let live: Vec<u64> = self.ax_elements.iter().map(|e| e.id).collect();
+        let mut out = Vec::new();
+        for (raw_id, action_name) in ffi::take_ax_custom_actions() {
+            if let Some((node_id, _)) =
+                crate::resolve_a11y_reverse_action(raw_id, &live, AxAction::Press)
+            {
+                out.push((node_id, action_name));
+            }
+        }
+        out
+    }
+
     /// 排空已触发的 VoiceOver 反向动作（已过滤过期节点 ID）。
     #[must_use]
     pub fn take_semantic_actions(&mut self) -> Vec<(forma_kernel::NodeId, AxAction)> {
@@ -527,15 +631,20 @@ impl MacSurface {
                 if let Some(effect) = w.effect.take() {
                     effect.removeFromSuperview();
                 }
+                self.backdrop_full_windows.remove(&id.0);
                 return true;
             }
             NativeBackdrop::Acrylic => NSVisualEffectMaterial::UnderWindowBackground,
             NativeBackdrop::Mica => NSVisualEffectMaterial::Sidebar,
         };
+        let is_full = is_full_window_backdrop(region, w.width, w.height);
         let effect = match &w.effect {
-            Some(effect) => effect.clone(),
+            Some(effect) => {
+                ffi::set_effect_autoresizing(effect, is_full);
+                effect.clone()
+            }
             None => {
-                let effect = ffi::make_effect_view(self.mtm, ns_material);
+                let effect = ffi::make_effect_view(self.mtm, ns_material, is_full);
                 w.container.addSubview_positioned_relativeTo(
                     &effect,
                     NSWindowOrderingMode::Below,
@@ -549,6 +658,11 @@ impl MacSurface {
         effect.setFrame(appkit_rect(region, w.height));
         if radius > 0.0 {
             ffi::set_rounded(&effect, radius);
+        }
+        if is_full {
+            self.backdrop_full_windows.insert(id.0);
+        } else {
+            self.backdrop_full_windows.remove(&id.0);
         }
         true
     }
@@ -714,6 +828,25 @@ impl MacSurface {
             }
         })?;
         ffi::perform_ax_press_by_identifier(&win.container, identifier)
+    }
+
+    /// Fires the named `NSAccessibilityCustomAction` on the live `FormaAxElement` matching `identifier`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if the window is closed/unknown or the custom action is missing.
+    #[doc(hidden)]
+    pub fn perform_ns_accessibility_custom_action(
+        &mut self,
+        id: WindowId,
+        identifier: &str,
+        action_name: &str,
+    ) -> Result<(), FormaError> {
+        let win = self.windows.get(&id.0).filter(|w| w.open).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            }
+        })?;
+        ffi::perform_ax_custom_action_by_identifier(&win.container, identifier, action_name)
     }
 
     /// 把 `ax_elements` 挂到活动窗口容器，并按变化类型发布 VoiceOver 通知。
@@ -1045,6 +1178,20 @@ impl MacSurface {
             if size_changed || scale_changed {
                 window.width = width;
                 window.height = height;
+                if size_changed
+                    && self.backdrop_full_windows.contains(raw)
+                    && let Some(effect) = window.effect.as_ref()
+                {
+                    effect.setFrame(appkit_rect(
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width,
+                            height,
+                        },
+                        height,
+                    ));
+                }
                 let (phys_w, phys_h) = ffi::physical_dims(width, height, window.scale);
                 if let Some(layer) = window.gpu_layer.as_ref() {
                     ffi::set_layer_drawable_size(layer, f64::from(phys_w), f64::from(phys_h));
@@ -1077,6 +1224,7 @@ impl MacSurface {
         if !closed_ids.is_empty() {
             let any_open = self.windows.values().any(|w| w.open);
             for raw in closed_ids {
+                self.backdrop_full_windows.remove(&raw);
                 ffi::clear_ime_state_for_window(raw, !any_open);
             }
         }
@@ -1281,8 +1429,8 @@ impl MacSurface {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for id in ids {
-            if let Some(item) = self.tray_items.remove(&id) {
-                ffi::remove_status_item(mtm, &item);
+            if let Some(tray) = self.tray_items.remove(&id) {
+                ffi::remove_status_item(mtm, self.surface_id, id, &tray);
             }
         }
         let hk_ids: Vec<u64> = self
@@ -1303,8 +1451,8 @@ impl Drop for MacSurface {
     fn drop(&mut self) {
         self.drain_tray_removals();
         if let Some(mtm) = MainThreadMarker::new() {
-            for (_id, item) in core::mem::take(&mut self.tray_items) {
-                ffi::remove_status_item(mtm, &item);
+            for (id, tray) in core::mem::take(&mut self.tray_items) {
+                ffi::remove_status_item(mtm, self.surface_id, id, &tray);
             }
             for (_id, (hk_ref, _carbon_id)) in core::mem::take(&mut self.hotkey_items) {
                 ffi::unregister_global_hotkey(mtm, hk_ref);
@@ -1323,6 +1471,7 @@ impl Drop for MacSurface {
             ffi::clear_ime_state_for_window(window_id, idx + 1 == total);
             ffi::clear_drag_drop_events_for_window(window_id);
         }
+        ffi::remove_tray_shell_events_for_surface(self.surface_id);
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
             self.app.setMainMenu(None);
@@ -1457,6 +1606,7 @@ impl Surface for MacSurface {
                 self.last_mouse_down_event = None;
             }
             self.chrome_specs.remove(&id.0);
+            self.backdrop_full_windows.remove(&id.0);
         }
         if self.active == Some(id) {
             self.active = self
@@ -1658,10 +1808,10 @@ impl crate::shell::OsShell for MacSurface {
         &mut self,
         spec: &crate::shell::TraySpec,
     ) -> Result<crate::shell::TrayHandle, FormaError> {
-        let item = ffi::create_status_item(self.mtm, spec)?;
         let id = self.next_shell_id;
+        let tray = ffi::create_status_item(self.mtm, self.surface_id, id, spec)?;
         self.next_shell_id = self.next_shell_id.saturating_add(1);
-        self.tray_items.insert(id, item);
+        self.tray_items.insert(id, tray);
         Ok(crate::shell::TrayHandle::new(
             id,
             Some(std::sync::Arc::clone(&self.pending_tray_removals)),
@@ -1670,8 +1820,8 @@ impl crate::shell::OsShell for MacSurface {
 
     fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
         let id = handle.id();
-        if let Some(item) = self.tray_items.remove(&id) {
-            ffi::remove_status_item(self.mtm, &item);
+        if let Some(tray) = self.tray_items.remove(&id) {
+            ffi::remove_status_item(self.mtm, self.surface_id, id, &tray);
         }
         handle.mark_removed();
         Ok(())
@@ -1731,6 +1881,21 @@ impl crate::shell::OsShell for MacSurface {
         ffi::send_notification(self.mtm, spec)
     }
 
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        match kind {
+            crate::shell::PermissionKind::Notifications => {
+                ffi::query_notification_permission(self.mtm)
+            }
+            other => Err(forma_runtime::capability_denied(
+                "permissions",
+                format!("macOS permission query unsupported for {other:?}"),
+            )),
+        }
+    }
+
     fn request_permission(
         &mut self,
         kind: crate::shell::PermissionKind,
@@ -1740,10 +1905,16 @@ impl crate::shell::OsShell for MacSurface {
                 ffi::request_notification_permission(self.mtm)
             }
             other => Err(forma_runtime::capability_denied(
-                "permission",
+                "permissions",
                 format!("macOS permission request unsupported for {other:?}"),
             )),
         }
+    }
+
+    /// Forwarded from `NSApplicationDelegate::application:openURLs:`; validates URI syntax
+    /// and queues [`crate::shell::ShellEvent::DeepLinkOpened`].
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
     }
 
     fn start_drag(
@@ -1786,12 +1957,57 @@ impl crate::shell::OsShell for MacSurface {
         bucket.push(source);
         Ok(())
     }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        let mut events = ffi::drain_tray_shell_events_for_surface(self.surface_id);
+        for hotkey_id in self.pending_hotkey_triggers.drain(..) {
+            events.push(crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id });
+        }
+        events.extend(self.pending_shell_events.drain(..));
+        events
+    }
 }
 
 impl MacSurface {
     /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
     pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
         self.pending_hotkey_triggers.drain(..).collect()
+    }
+
+    /// Inspect live `NSStatusItem` state for `tray_id` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn tray_item_state_for_test(&self, tray_id: u64) -> Option<ffi::MacTrayStateSnapshot> {
+        let tray = self.tray_items.get(&tray_id)?;
+        Some(ffi::snapshot_status_item(self.mtm, tray))
+    }
+
+    /// Simulate primary activation on the live `NSStatusBarButton` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    pub fn trigger_tray_action_for_test(&self, tray_id: u64) -> bool {
+        let Some(tray) = self.tray_items.get(&tray_id) else {
+            return false;
+        };
+        ffi::trigger_status_item_action(self.mtm, tray)
+    }
+
+    /// Simulate clicking menu entry `index` on the live `NSStatusItem`'s retained popup menu.
+    #[doc(hidden)]
+    pub fn trigger_tray_menu_item_for_test(&self, tray_id: u64, index: usize) -> bool {
+        let Some(tray) = self.tray_items.get(&tray_id) else {
+            return false;
+        };
+        ffi::trigger_status_item_menu_action(tray, index)
+    }
+
+    /// Expose `should_popup_tray_menu` to integration tests (`tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn should_popup_tray_menu_for_test(
+        is_right_mouse_up: bool,
+        has_control_modifier: bool,
+    ) -> bool {
+        ffi::should_popup_tray_menu(is_right_mouse_up, has_control_modifier)
     }
 
     /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
@@ -2450,5 +2666,191 @@ mod tests {
         let driver = MacVsyncDriver::new();
         assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
         drop(driver);
+    }
+
+    #[test]
+    fn macos_status_item_icon_menu_click() {
+        assert!(ffi::decode_tray_icon(b"").is_none());
+        assert!(ffi::decode_tray_icon(b"corrupt-image-bytes").is_none());
+        let valid_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert!(ffi::decode_tray_icon(valid_png).is_some());
+        let [t1, t2] = ffi::tray_menu_table_roundtrip_probe(1, 100, 7, 2, 100, 9);
+        assert_eq!(t1, Some((1, 100, 7)));
+        assert_eq!(t2, None);
+        assert!(!ffi::should_popup_tray_menu(false, false));
+        assert!(ffi::should_popup_tray_menu(true, false));
+        assert!(ffi::should_popup_tray_menu(false, true));
+        assert!(ffi::should_popup_tray_menu(true, true));
+    }
+
+    #[test]
+    fn macos_backdrop_resize() {
+        use forma_kernel::Rect;
+
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        let sub = Rect {
+            x: 10.0,
+            y: 12.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        assert!(super::is_full_window_backdrop(full, 320.0, 240.0));
+        assert!(!super::is_full_window_backdrop(sub, 320.0, 240.0));
+        let resized = super::appkit_rect(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 500.0,
+                height: 400.0,
+            },
+            400.0,
+        );
+        assert!((resized.size.width - 500.0).abs() < f64::EPSILON);
+        assert!((resized.size.height - 400.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn macos_frameless_hides_traffic_lights() {
+        use forma_kernel::WindowChromeSpec;
+
+        let frameless = WindowChromeSpec {
+            decorations: false,
+            ..WindowChromeSpec::with_title("Frameless")
+        };
+        let decorated = WindowChromeSpec::with_title("Decorated");
+        assert!(!ffi::should_show_traffic_lights(&frameless));
+        assert!(ffi::should_show_traffic_lights(&decorated));
+    }
+
+    #[test]
+    fn macos_ime_substring_and_replacement() {
+        use objc2_foundation::{NSNotFound, NSRange};
+
+        let sample = "你好世界";
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 1, 2),
+            Some((3, 9, 1, 3))
+        );
+        // Interior zero-length range at scalar boundary must NOT jump to the end.
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 1, 0),
+            Some((3, 3, 1, 1))
+        );
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 0, 0),
+            Some((0, 0, 0, 0))
+        );
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 4, 0),
+            Some((12, 12, 4, 4))
+        );
+        assert_eq!(ffi::utf16_range_to_utf8_bounds(sample, 20, 4), None);
+
+        // Surrogate pair "😀" occupies UTF-16 range [1, 3) and must never be split.
+        let emoji = "a😀b";
+        let (bs, be, us, ue) = ffi::utf16_range_to_utf8_bounds(emoji, 2, 1).unwrap();
+        assert_eq!(&emoji[bs..be], "😀");
+        assert_eq!((us, ue), (1, 3));
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(emoji, 1, 0),
+            Some((1, 1, 1, 1))
+        );
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(emoji, 2, 0),
+            Some((1, 5, 1, 3))
+        );
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(emoji, 3, 0),
+            Some((5, 5, 3, 3))
+        );
+
+        assert_eq!(
+            ffi::apply_utf16_replacement(sample, NSRange::new(1, 2), "啊"),
+            ("你啊界".to_owned(), 1)
+        );
+        assert_eq!(
+            ffi::apply_utf16_replacement(sample, NSRange::new(1, 0), "X"),
+            ("你X好世界".to_owned(), 1)
+        );
+        // Out-of-bounds non-NSNotFound replacementRange must NOT silently append.
+        assert_eq!(
+            ffi::apply_utf16_replacement(sample, NSRange::new(99, 2), "Z"),
+            (sample.to_owned(), 4)
+        );
+        assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 99, 2),
+            None,
+            "OOB range must be rejected before committing active preedit"
+        );
+        // Handler-level regression check: OOB insertText:replacementRange: keeps preedit active.
+        assert!(ffi::probe_oob_insert_keeps_preedit(
+            9_999_001,
+            "你好世界",
+            "Z",
+            99,
+            2
+        ));
+        assert_eq!(
+            ffi::apply_utf16_replacement(sample, NSRange::new(NSNotFound as usize, 0), "新"),
+            ("新".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn macos_ax_relations() {
+        use forma_kernel::{AxRelation, RiskTier};
+        use std::collections::BTreeMap;
+
+        let live = BTreeMap::from([(1u64, 0usize), (2, 1), (3, 2), (4, 3), (5, 4)]);
+        let relations = vec![
+            (AxRelation::LabelledBy, 2),
+            (AxRelation::DescribedBy, 3),
+            (AxRelation::ErrorMessage, 4),
+            (AxRelation::Controls, 5),
+            (AxRelation::Controls, 1),     // self-ref ignored
+            (AxRelation::DescribedBy, 99), // missing target ignored
+            (AxRelation::DescribedBy, 3),  // duplicate ignored
+        ];
+        assert_eq!(
+            super::partition_ax_relations(1, &relations, &live),
+            (Some(1), vec![2, 3, 4])
+        );
+        let actions = vec![
+            (
+                "retry".to_owned(),
+                "Retry request".to_owned(),
+                RiskTier::ReversibleMutation,
+            ),
+            (
+                String::new(),
+                "Empty ignored".to_owned(),
+                RiskTier::ReadOnly,
+            ),
+            (
+                "retry".to_owned(),
+                "Duplicate ignored".to_owned(),
+                RiskTier::ReadOnly,
+            ),
+            (
+                "delete".to_owned(),
+                "Delete".to_owned(),
+                RiskTier::Destructive,
+            ),
+        ];
+        assert_eq!(
+            super::extract_custom_action_names(&actions),
+            vec!["retry".to_owned(), "delete".to_owned()]
+        );
     }
 }

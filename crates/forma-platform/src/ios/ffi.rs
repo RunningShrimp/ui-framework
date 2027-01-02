@@ -165,12 +165,52 @@ impl OwnedPixelBuffer {
 /// # Safety
 /// 调用方须保证非空指针指向有效的 `CALayer` 实例并在挂接期间存活。
 #[must_use]
+// SAFETY: caller guarantees any non-null `ptr` points to a live `CALayer` for the attach lifetime.
 pub unsafe fn layer_handle_from_raw(ptr: *mut c_void) -> Option<OpaqueLayerHandle> {
     OpaqueLayerHandle::from_raw_addr(ptr as usize)
 }
 
-/// Probes `UIScreen.mainScreen.traitCollection.displayGamut` for DisplayP3 and honors
-/// `FORMA_COLOR_SPACE` overrides (`SPEC-V5-04-R3`, `IC-07`).
+/// Queries `UIScreen.mainScreen.potentialEDRHeadroom > 1.0` (iOS 16+) guarded by `respondsToSelector:`.
+/// Returns `false` when unavailable or non-finite.
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+fn query_screen_supports_edr() -> bool {
+    #[cfg(target_pointer_width = "64")]
+    type CGFloat = f64;
+    #[cfg(target_pointer_width = "32")]
+    type CGFloat = f32;
+
+    type MsgSendRetPtr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8;
+    type MsgSendRetCGFloat = unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGFloat;
+
+    // SAFETY: Runs on main thread via `screen_gpu_config`; class/object/selector pointers are
+    // null-checked and guarded by `respondsToSelector:`; non-variadic arm64/x86_64 Apple ABI
+    // signatures match `+[UIScreen mainScreen]` and `-(CGFloat)potentialEDRHeadroom` (iOS SDK `UIScreen.h:103`).
+    unsafe {
+        let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        let cls = objc_getClass(c"UIScreen".as_ptr());
+        let sel_main = sel_registerName(c"mainScreen".as_ptr());
+        let sel_edr = sel_registerName(c"potentialEDRHeadroom".as_ptr());
+        if sel_responds.is_null() || cls.is_null() || sel_main.is_null() || sel_edr.is_null() {
+            return false;
+        }
+        let responds_fn: MsgSendResponds = core::mem::transmute(objc_msgSend as *const ());
+        if responds_fn(cls, sel_responds, sel_main) == 0 {
+            return false;
+        }
+        let ret_ptr: MsgSendRetPtr = core::mem::transmute(objc_msgSend as *const ());
+        let screen = ret_ptr(cls, sel_main);
+        if screen.is_null() || responds_fn(screen, sel_responds, sel_edr) == 0 {
+            return false;
+        }
+        let ret_cgfloat: MsgSendRetCGFloat = core::mem::transmute(objc_msgSend as *const ());
+        let headroom = ret_cgfloat(screen, sel_edr);
+        headroom.is_finite() && headroom > 1.0
+    }
+}
+
+/// Probes `UIScreen.mainScreen.traitCollection.displayGamut` for DisplayP3 and
+/// `potentialEDRHeadroom` for EDR, honoring `FORMA_COLOR_SPACE` overrides (`SPEC-V5-04-R3`, `IC-07`).
 #[cfg(all(feature = "gpu", target_os = "ios"))]
 pub(crate) fn screen_gpu_config() -> forma_render::GpuWindowConfig {
     // Verified in iOS SDK `UIInterface.h`: `UIDisplayGamutUnspecified = -1`, `SRGB = 0`, `P3 = 1`.
@@ -217,7 +257,8 @@ pub(crate) fn screen_gpu_config() -> forma_render::GpuWindowConfig {
             }
         }
     };
-    crate::common::resolve_apple_gpu_window_config(supports_p3, false)
+    let supports_edr = query_screen_supports_edr();
+    crate::common::resolve_apple_gpu_window_config(supports_p3, supports_edr)
 }
 
 #[cfg(all(feature = "gpu", not(target_os = "ios")))]
@@ -315,6 +356,7 @@ pub(crate) fn configure_metal_layer_color_space(
 }
 
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
+// SAFETY: returns a nullable `*const CFDictionary`; caller must null-check and call `CFRelease`.
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
     // SAFETY: `empty` is null-checked below (`empty.is_null()`); CFType callbacks retain it so
     // `CFRelease(empty)` won't leave dangling refs in `props`; `keys`/`values` live across
@@ -515,6 +557,7 @@ impl OwnedMetalTextureCache {
     /// # Safety
     /// `metal_device`, when non-null, must point to a valid Objective-C `MTLDevice` object
     /// alive for the duration of this call.
+    // SAFETY: caller guarantees non-null `metal_device` is a live `MTLDevice` for this call.
     pub(crate) unsafe fn create(metal_device: *mut c_void) -> Result<Self, FormaError> {
         if metal_device.is_null() {
             return Err(forma_runtime::capability_denied(
@@ -576,6 +619,7 @@ fn ensure_ios_webkit_loaded() -> bool {
 /// # Safety
 /// `obj`, when non-null, must point to a valid Objective-C object responding to `setHidden:`
 /// and must be called on the main thread when mutating UIKit/CALayer instances.
+// SAFETY: caller guarantees non-null `obj` responds to `setHidden:` on the main thread.
 pub(crate) unsafe fn objc_set_hidden(obj: *mut c_void, hidden: bool) -> bool {
     if obj.is_null() {
         return false;

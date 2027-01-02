@@ -124,9 +124,10 @@ pub use hybrid::{
     NativeViewHandle, NativeViewRegistry, ResolvedNativeGeometry, resolve_native_geometry,
 };
 pub use shell::{
-    GlobalHotkeyHandle, GlobalHotkeySpec, NativePopupHandle, NativePopupKind, NativePopupSpec,
-    NotificationSpec, OsShell, PermissionKind, PermissionStatus, SaveFileDialogSpec, TrayHandle,
-    TraySpec,
+    GlobalHotkeyHandle, GlobalHotkeySpec, MAX_DEEP_LINK_URI_BYTES, MAX_SHELL_EVENT_QUEUE,
+    NativePopupHandle, NativePopupKind, NativePopupSpec, NotificationSpec, OsPermissionBridge,
+    OsShell, PermissionKind, PermissionStatus, SaveFileDialogSpec, TrayHandle, TrayMenuItem,
+    TraySpec, parse_deep_link_uri,
 };
 
 /// 查询当前宿主系统区域（规范化非空 BCP 47 标签，如 `"en-US"`、`"zh-CN"`、`"ar-SA"`）。

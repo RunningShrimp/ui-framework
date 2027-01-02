@@ -354,6 +354,7 @@ pub struct X11Surface {
     hotkey_items: BTreeMap<u64, (u8, u16)>,
     pending_hotkey_removals: Arc<Mutex<Vec<u64>>>,
     pending_hotkey_triggers: VecDeque<u64>,
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     next_shell_id: u64,
 }
 
@@ -478,6 +479,7 @@ impl X11Surface {
             hotkey_items: BTreeMap::new(),
             pending_hotkey_removals: Arc::new(Mutex::new(Vec::new())),
             pending_hotkey_triggers: VecDeque::new(),
+            pending_shell_events: VecDeque::new(),
             next_shell_id: 1,
         };
         #[cfg(all(
@@ -1180,6 +1182,10 @@ impl X11Surface {
                         .iter()
                         .find(|(_, (kc, mods))| *kc == keycode && *mods == clean_state)
                     {
+                        crate::shell::push_shell_event_bounded(
+                            &mut self.pending_shell_events,
+                            crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id: hk_id },
+                        );
                         if self.pending_hotkey_triggers.len()
                             >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE
                         {
@@ -2136,6 +2142,29 @@ impl crate::shell::OsShell for X11Surface {
             time,
         )
     }
+
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        crate::linux::query_linux_permission("X11", kind)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        self.query_permission(kind)
+    }
+
+    /// Forwarded from desktop URI handler / argv activation.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.pending_shell_events.drain(..).collect()
+    }
 }
 
 trait KeysymAsciiExt {
@@ -2192,8 +2221,14 @@ impl X11Surface {
         feature = "linux-portal"
     ))]
     fn pump_tray_events(&mut self) {
-        for client in self.tray_items.values() {
+        for (&tray_id, client) in &self.tray_items {
             for ev in client.take_events() {
+                if let Some(shell_ev) = crate::linux::tray_event_to_shell_event(tray_id, &ev) {
+                    crate::shell::push_shell_event_bounded(
+                        &mut self.pending_shell_events,
+                        shell_ev,
+                    );
+                }
                 if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
                     let _ = self.pending_tray_events.pop_front();
                 }

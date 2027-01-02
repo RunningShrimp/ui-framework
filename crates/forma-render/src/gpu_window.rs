@@ -308,6 +308,90 @@ pub(crate) enum BlitTransferMode {
     SrgbToLinearHardwareSrgb,
     SrgbToDisplayP3Encoded,
     SrgbToExtendedLinearP3,
+    LinearP3ToDisplayP3Encoded,
+    LinearP3ToSrgb,
+    LinearP3ToLinearSrgb,
+}
+
+/// Maps a swapchain `TextureFormat` to the linear Display P3 source blit transfer mode
+/// required when `offscreen_format == Rgba16Float` (`SPEC-V6-02-R1`).
+///
+/// Returns `None` for unsupported formats instead of silently falling back to passthrough.
+#[must_use]
+pub(crate) fn linear_p3_blit_mode(surface_format: wgpu::TextureFormat) -> Option<BlitTransferMode> {
+    match surface_format {
+        // Avoid double-linearizing when both offscreen and swapchain are linear-P3 `Rgba16Float`.
+        wgpu::TextureFormat::Rgba16Float => Some(BlitTransferMode::SrgbPassthrough),
+        wgpu::TextureFormat::Rgb10a2Unorm => Some(BlitTransferMode::LinearP3ToDisplayP3Encoded),
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
+            Some(BlitTransferMode::LinearP3ToSrgb)
+        }
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            Some(BlitTransferMode::LinearP3ToLinearSrgb)
+        }
+        unsupported => {
+            let _ = unsupported;
+            None
+        }
+    }
+}
+
+/// Filters out `Rgba16Float` from advertised surface formats when the adapter cannot filter,
+/// render, sample, and copy it as an offscreen/present target.
+#[must_use]
+pub(crate) fn filter_surface_formats_for_adapter(
+    formats: &[wgpu::TextureFormat],
+    rgba16f_usable: bool,
+) -> Vec<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .filter(|fmt| rgba16f_usable || *fmt != wgpu::TextureFormat::Rgba16Float)
+        .collect()
+}
+
+/// Pure offscreen format selector honoring `ColorSpacePreference` and adapter feature flags.
+#[must_use]
+pub(crate) fn select_offscreen_format_from_features(
+    pref: ColorSpacePreference,
+    surface_format: wgpu::TextureFormat,
+    rgba16f_filterable: bool,
+    rgba16f_usages: wgpu::TextureUsages,
+) -> wgpu::TextureFormat {
+    let wants_wide = matches!(
+        pref,
+        ColorSpacePreference::HdrExtendedLinear | ColorSpacePreference::DisplayP3
+    ) || surface_format == wgpu::TextureFormat::Rgba16Float;
+    let supported =
+        rgba16f_filterable && rgba16f_usages.contains(crate::gpu::REQUIRED_OFFSCREEN_HDR_USAGES);
+    if wants_wide && supported {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    }
+}
+
+/// Selects the offscreen working target format for `GpuWindowBackend` (`SPEC-V6-02-R1`).
+#[must_use]
+pub(crate) fn select_offscreen_working_format(
+    adapter: &wgpu::Adapter,
+    pref: ColorSpacePreference,
+    surface_format: wgpu::TextureFormat,
+) -> wgpu::TextureFormat {
+    let (filterable, _usable) = crate::gpu::rgba16f_format_usable(adapter);
+    let features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    select_offscreen_format_from_features(pref, surface_format, filterable, features.allowed_usages)
+}
+
+/// Returns `true` when damaged presentation must take the full composite path instead of
+/// the SDR `Rgba8Unorm` fast blit path.
+#[must_use]
+pub(crate) const fn should_route_damaged_to_full_composite(
+    is_hdr: bool,
+    blur_hit: bool,
+    ext_hit: bool,
+) -> bool {
+    is_hdr || blur_hit || ext_hit
 }
 
 /// Result of pure swapchain format negotiation (`SPEC-V4-06-R2`).
@@ -333,16 +417,21 @@ pub(crate) const fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
 
 struct RebuiltGpuStack {
     // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
-    // so `surface` must tear down before `blit`, `blur`, `renderer`, `queue`, and `device`
-    // (including when dropped early on re-entrant `DeviceLost`).
+    // so `surface` must tear down before `blit`, `scene_blit`, `blur`, `ext_pipeline`,
+    // `wide_pipeline`, `renderer`, `queue`, and `device` (including on re-entrant `DeviceLost`).
     surface: wgpu::Surface<'static>,
     blit: Option<PresentBlitPipeline>,
+    scene_blit: Option<PresentBlitPipeline>,
     blur: crate::dual_kawase::DualKawasePipelines,
+    ext_pipeline: crate::gpu::ExternalTexturePipeline,
+    wide_pipeline: crate::gpu::WideColorPipeline,
     renderer: std::sync::Mutex<vello::Renderer>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     config: wgpu::SurfaceConfiguration,
     effective_color_space: ColorSpacePreference,
+    offscreen_format: wgpu::TextureFormat,
+    rgba16f_filterable: bool,
     signals: Arc<RecoverySignals>,
 }
 
@@ -390,7 +479,8 @@ pub enum GpuSurfaceSource {
         /// `ANativeWindow` 指针。
         native_window_ptr: u64,
     },
-    /// Web Canvas 元素句柄标识（仅 `wasm32` 消费）。
+    /// Web Canvas 元素句柄标识（仅 `wasm32` 由 `forma_platform::web::WebGpuCanvasTarget` 消费；
+    /// 保留枚举变体以维持 `ADR-025` 兼容，不经 `GpuWindowBackend::attach` 挂接）。
     WebCanvas {
         /// Canvas ID 哈希标识。
         canvas_id_hash: u64,
@@ -452,7 +542,13 @@ pub struct GpuWindowBackend {
     upload_tex: Option<wgpu::Texture>,
     /// 当交换链格式非 `Rgba8Unorm`（如 Apple Metal `Bgra8Unorm`）时启用的零分配 blit 管线。
     blit: Option<PresentBlitPipeline>,
+    /// Linear Display P3 `Rgba16Float` 离屏 -> 交换链转换管线（仅 `offscreen_format == Rgba16Float` 启用）。
+    scene_blit: Option<PresentBlitPipeline>,
     blur: crate::dual_kawase::DualKawasePipelines,
+    /// Retained external GPU textures dropped before `ext_pipeline`, `renderer`, `queue`, and `device`.
+    ext_table: std::sync::Mutex<crate::gpu::ExternalTextureTable>,
+    ext_pipeline: crate::gpu::ExternalTexturePipeline,
+    wide_pipeline: crate::gpu::WideColorPipeline,
     renderer: std::sync::Mutex<vello::Renderer>,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -463,6 +559,10 @@ pub struct GpuWindowBackend {
     config: wgpu::SurfaceConfiguration,
     requested_config: GpuWindowConfig,
     effective_color_space: ColorSpacePreference,
+    offscreen_format: wgpu::TextureFormat,
+    rgba16f_filterable: bool,
+    texture_counters: forma_kernel::ExternalTextureCounters,
+    ext_texture_recovery_drops: u64,
     last_frame_counters: crate::gpu::GpuFrameCounters,
     fonts: ByteBudgetLru<u64, crate::gpu::CachedFont>,
     image_cache: crate::gpu::ImageBlobCache,
@@ -568,6 +668,24 @@ fn fs_srgb_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(src_tex, src_samp, in.uv);
     return vec4<f32>(linear_srgb_to_linear_p3(srgb_to_linear3(c.rgb)), c.a);
 }
+
+@fragment
+fn fs_linear_p3_to_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(linear_to_srgb3(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
+}
+
+@fragment
+fn fs_linear_p3_to_srgb(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(linear_to_srgb3(clamp(linear_p3_to_linear_srgb(c.rgb), vec3<f32>(0.0), vec3<f32>(1.0))), c.a);
+}
+
+@fragment
+fn fs_linear_p3_to_linear_srgb(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(clamp(linear_p3_to_linear_srgb(c.rgb), vec3<f32>(0.0), vec3<f32>(1.0)), c.a);
+}
 "#;
 
 /// Fullscreen triangle WGSL blit pipeline converting `Rgba8Unorm` scene/upload textures to the
@@ -595,6 +713,9 @@ impl PresentBlitPipeline {
             BlitTransferMode::SrgbToLinearHardwareSrgb => "fs_srgb_to_linear",
             BlitTransferMode::SrgbToDisplayP3Encoded => "fs_srgb_to_p3",
             BlitTransferMode::SrgbToExtendedLinearP3 => "fs_srgb_to_linear_p3",
+            BlitTransferMode::LinearP3ToDisplayP3Encoded => "fs_linear_p3_to_p3",
+            BlitTransferMode::LinearP3ToSrgb => "fs_linear_p3_to_srgb",
+            BlitTransferMode::LinearP3ToLinearSrgb => "fs_linear_p3_to_linear_srgb",
         };
         let blit_source = format!("{}\n{}", crate::common::COLOR_MATH_WGSL, PRESENT_BLIT_WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -990,6 +1111,29 @@ fn map_surface_target(
                 )))
             }
         }
+        GpuSurfaceSource::OhosNativeWindow { native_window_ptr } => {
+            #[cfg(all(target_os = "linux", target_env = "ohos"))]
+            {
+                let win =
+                    core::ptr::NonNull::new(native_window_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} handle is null or zero")))?;
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Ohos(
+                        wgpu::rwh::OhosDisplayHandle::new(),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::OhosNdk(
+                        wgpu::rwh::OhosNdkWindowHandle::new(win),
+                    ),
+                })
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+            {
+                let _ = native_window_ptr;
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
         GpuSurfaceSource::AndroidNativeWindow { native_window_ptr } => {
             #[cfg(target_os = "android")]
             {
@@ -1052,10 +1196,10 @@ fn map_surface_target(
                 )))
             }
         }
-        other => {
-            let _ = other;
-            Err(denied(format!(
-                "{platform_name} surface bridge requires platform native window adapter"
+        GpuSurfaceSource::WebCanvas { canvas_id_hash } => {
+            let _ = canvas_id_hash;
+            Err(denied(String::from(
+                "WebCanvas is routed through forma_platform::web::WebGpuCanvasTarget, not GpuWindowBackend::attach",
             )))
         }
     }
@@ -1144,6 +1288,7 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
 /// # Safety
 /// 调用方须保证 `source` 含有的原生窗口/层句柄当前真实有效且未被销毁，并在本函数返回的
 /// `wgpu::Surface` 存活期间持续有效；重建时须先 drop 旧 `Surface` 再调用本函数。
+// SAFETY: caller guarantees `source`'s native handle outlives the returned `Surface` and prior surfaces are dropped.
 unsafe fn create_surface_checked(
     instance: &wgpu::Instance,
     source: GpuSurfaceSource,
@@ -1154,6 +1299,52 @@ unsafe fn create_surface_checked(
     unsafe { instance.create_surface_unsafe(target) }.map_err(|e| FormaError::CapabilityDenied {
         extension: String::from("render-gpu-window"),
         reason: format!("surface 创建失败: {e}"),
+    })
+}
+
+struct CoreGpuPipelines {
+    blit: Option<PresentBlitPipeline>,
+    scene_blit: Option<PresentBlitPipeline>,
+    blur: crate::dual_kawase::DualKawasePipelines,
+    ext_pipeline: crate::gpu::ExternalTexturePipeline,
+    wide_pipeline: crate::gpu::WideColorPipeline,
+    renderer: std::sync::Mutex<vello::Renderer>,
+}
+
+fn build_core_gpu_pipelines(
+    device: &wgpu::Device,
+    neg: NegotiatedSurfaceFormat,
+    offscreen_format: wgpu::TextureFormat,
+) -> Result<CoreGpuPipelines, FormaError> {
+    let blit = neg
+        .needs_blit
+        .then(|| PresentBlitPipeline::new_with_mode(device, neg.format, neg.transfer_mode));
+    let scene_blit = if offscreen_format == wgpu::TextureFormat::Rgba16Float {
+        let mode = linear_p3_blit_mode(neg.format).ok_or_else(|| FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: format!(
+                "no linear-P3 present blit mode for surface format {:?}",
+                neg.format
+            ),
+        })?;
+        Some(PresentBlitPipeline::new_with_mode(device, neg.format, mode))
+    } else {
+        None
+    };
+    let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
+        device,
+        "render-gpu-window",
+    )?);
+    let blur = crate::dual_kawase::DualKawasePipelines::new_for_format(device, offscreen_format);
+    let ext_pipeline = crate::gpu::ExternalTexturePipeline::new(device);
+    let wide_pipeline = crate::gpu::WideColorPipeline::default();
+    Ok(CoreGpuPipelines {
+        blit,
+        scene_blit,
+        blur,
+        ext_pipeline,
+        wide_pipeline,
+        renderer,
     })
 }
 
@@ -1170,19 +1361,18 @@ fn build_gpu_stack_for_surface(
     let signals = Arc::new(RecoverySignals::new());
     wire_device_callbacks(&device, Arc::clone(&signals));
     let caps = surface.get_capabilities(&adapter);
-    // Gate wide-gamut / HDR negotiation to Apple until non-Apple colorspace metadata
-    // (DXGI scRGB / Wayland wp_color_management_v1 / Android Dataspace) is wired.
-    let effective_pref = if cfg!(target_vendor = "apple") {
-        requested_config.color_space
-    } else {
-        ColorSpacePreference::SdrSrgb
-    };
+    let (rgba16f_filterable, rgba16f_usable) = crate::gpu::rgba16f_format_usable(&adapter);
+    let usable_formats = filter_surface_formats_for_adapter(&caps.formats, rgba16f_usable);
+    // NOTE: Non-Apple OS compositor colorspace metadata (`DXGI_COLOR_SPACE_*` /
+    // Wayland `wp_color_management_v1` / Android `ADATASPACE`) is tracked as a follow-up task.
     let (neg, usage, alpha_mode) = resolve_surface_config_for(
-        &caps.formats,
+        &usable_formats,
         caps.usages,
         &caps.alpha_modes,
-        effective_pref,
+        requested_config.color_space,
     )?;
+    let offscreen_format =
+        select_offscreen_working_format(&adapter, requested_config.color_space, neg.format);
     let config = wgpu::SurfaceConfiguration {
         usage,
         format: neg.format,
@@ -1194,23 +1384,21 @@ fn build_gpu_stack_for_surface(
         desired_maximum_frame_latency: 2,
     };
     surface.configure(&device, &config);
-    let blit = neg
-        .needs_blit
-        .then(|| PresentBlitPipeline::new_with_mode(&device, neg.format, neg.transfer_mode));
-    let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
-        &device,
-        "render-gpu-window",
-    )?);
-    let blur = crate::dual_kawase::DualKawasePipelines::new(&device);
+    let pipes = build_core_gpu_pipelines(&device, neg, offscreen_format)?;
     Ok(RebuiltGpuStack {
         surface,
-        blit,
-        blur,
-        renderer,
+        blit: pipes.blit,
+        scene_blit: pipes.scene_blit,
+        blur: pipes.blur,
+        ext_pipeline: pipes.ext_pipeline,
+        wide_pipeline: pipes.wide_pipeline,
+        renderer: pipes.renderer,
         queue,
         device,
         config,
         effective_color_space: neg.effective_color_space,
+        offscreen_format,
+        rgba16f_filterable,
         signals,
     })
 }
@@ -1219,6 +1407,7 @@ fn build_gpu_stack_for_surface(
 ///
 /// # Safety
 /// 同 [`create_surface_checked`]：调用前须先 drop 旧 `Surface`，且 `source` 含有的原生句柄仍有效。
+// SAFETY: caller guarantees prior `Surface` is dropped and `source`'s native handle remains live.
 unsafe fn rebuild_gpu_resources(
     instance: &wgpu::Instance,
     source: GpuSurfaceSource,
@@ -1254,11 +1443,13 @@ impl GpuWindowBackend {
     ///   `wl_display` 与 `wl_surface`。
     /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向存活的 `xcb_connection_t`,
     ///   `screen` 为非负 X11 screen 索引,`window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
+    /// - [`GpuSurfaceSource::OhosNativeWindow`]: `native_window_ptr` 指向存活的 `OHNativeWindow`。
     /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
     /// 非当前平台支持的目标 / 指针无效 / 尺寸为 0 / adapter 或 device 请求失败 /
     /// renderer 创建失败 / surface 能力不支持 `Rgba8Unorm`/`Bgra8Unorm` 或无 alpha mode 时返回 `FormaError`。
+    // SAFETY: caller guarantees `source`'s native handle is live and dropped after `GpuWindowBackend`.
     pub unsafe fn attach(
         source: GpuSurfaceSource,
         width: u16,
@@ -1275,6 +1466,7 @@ impl GpuWindowBackend {
     ///
     /// # Errors
     /// Same error conditions as [`Self::attach`].
+    // SAFETY: caller guarantees `source`'s native handle is live and dropped after `GpuWindowBackend`.
     pub unsafe fn attach_with_config(
         source: GpuSurfaceSource,
         width: u16,
@@ -1309,7 +1501,11 @@ impl GpuWindowBackend {
             damage_offscreen: None,
             upload_tex: None,
             blit: stack.blit,
+            scene_blit: stack.scene_blit,
             blur: stack.blur,
+            ext_table: std::sync::Mutex::new(crate::gpu::ExternalTextureTable::default()),
+            ext_pipeline: stack.ext_pipeline,
+            wide_pipeline: stack.wide_pipeline,
             renderer: stack.renderer,
             queue: stack.queue,
             device: stack.device,
@@ -1320,12 +1516,141 @@ impl GpuWindowBackend {
             config: stack.config,
             requested_config,
             effective_color_space: stack.effective_color_space,
+            offscreen_format: stack.offscreen_format,
+            rgba16f_filterable: stack.rgba16f_filterable,
+            texture_counters: forma_kernel::ExternalTextureCounters::default(),
+            ext_texture_recovery_drops: 0,
             last_frame_counters: crate::gpu::GpuFrameCounters::default(),
             fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: crate::gpu::ImageBlobCache::default(),
             missing_font_count: 0,
             skipped_present_count: 0,
         })
+    }
+
+    #[cfg(test)]
+    fn new_headless_for_test(
+        width: u16,
+        height: u16,
+        requested_config: GpuWindowConfig,
+        surface_format: wgpu::TextureFormat,
+    ) -> Result<Self, FormaError> {
+        let instance = crate::common::create_wgpu_instance();
+        let adapter = crate::common::assert_gpu_adapter_available("new_headless_for_test");
+        let (device, queue) = request_device_pair(&adapter)?;
+        let signals = Arc::new(RecoverySignals::new());
+        wire_device_callbacks(&device, Arc::clone(&signals));
+        let (rgba16f_filterable, rgba16f_usable) = crate::gpu::rgba16f_format_usable(&adapter);
+        let usable_formats = filter_surface_formats_for_adapter(&[surface_format], rgba16f_usable);
+        let (neg, usage, alpha_mode) = resolve_surface_config_for(
+            &usable_formats,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            &[wgpu::CompositeAlphaMode::Opaque],
+            requested_config.color_space,
+        )?;
+        let offscreen_format =
+            select_offscreen_working_format(&adapter, requested_config.color_space, neg.format);
+        let pipes = build_core_gpu_pipelines(&device, neg, offscreen_format)?;
+        let config = wgpu::SurfaceConfiguration {
+            usage,
+            format: neg.format,
+            width: u32::from(width),
+            height: u32::from(height),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        Ok(Self {
+            surface: None,
+            offscreen: None,
+            damage_offscreen: None,
+            upload_tex: None,
+            blit: pipes.blit,
+            scene_blit: pipes.scene_blit,
+            blur: pipes.blur,
+            ext_table: std::sync::Mutex::new(crate::gpu::ExternalTextureTable::default()),
+            ext_pipeline: pipes.ext_pipeline,
+            wide_pipeline: pipes.wide_pipeline,
+            renderer: pipes.renderer,
+            queue,
+            device,
+            instance,
+            // Sentinel null handle: never passed to `create_surface_checked` in headless tests.
+            surface_source: GpuSurfaceSource::AppleMetalLayer { layer_ptr: 0 },
+            recovery: DeviceRecoveryController::new(signals),
+            scene: vello::Scene::new(),
+            config,
+            requested_config,
+            effective_color_space: neg.effective_color_space,
+            offscreen_format,
+            rgba16f_filterable,
+            texture_counters: forma_kernel::ExternalTextureCounters::default(),
+            ext_texture_recovery_drops: 0,
+            last_frame_counters: crate::gpu::GpuFrameCounters::default(),
+            fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
+            image_cache: crate::gpu::ImageBlobCache::default(),
+            missing_font_count: 0,
+            skipped_present_count: 0,
+        })
+    }
+
+    /// Actual offscreen working target format (`Rgba8Unorm` or `Rgba16Float`).
+    #[must_use]
+    pub fn offscreen_format(&self) -> wgpu::TextureFormat {
+        self.offscreen_format
+    }
+
+    /// Retain a zero-copy external GPU texture for direct compositing in window frames (`SPEC-V6-02-R1`).
+    ///
+    /// Callers must unregister before calling `wgpu::Texture::destroy()`. After device-lost recovery,
+    /// prior entries are tombstoned and must be re-registered with a strictly greater `generation`.
+    ///
+    /// # Errors
+    /// Same validation and staleness errors as [`crate::gpu::GpuBackend::register_external_texture_import`].
+    pub fn register_external_texture(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+        texture: &wgpu::Texture,
+    ) -> Result<(), FormaError> {
+        crate::gpu::register_external_texture_checked(
+            &self.device,
+            &self.ext_table,
+            &self.ext_pipeline,
+            self.rgba16f_filterable,
+            &self.texture_counters,
+            view_id,
+            texture,
+        )
+    }
+
+    /// Detach and drop the retained external texture for `view_id`, leaving a generation tombstone.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::StaleNode`] if `view_id.generation == 0`, slot is absent, mismatched, or tombstoned.
+    pub fn unregister_external_texture(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Result<(), FormaError> {
+        let mut guard = self
+            .ext_table
+            .lock()
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("external texture registry mutex poisoned"),
+            })?;
+        guard.unregister(view_id)
+    }
+
+    /// Snapshot of zero-copy external texture counters (`read_pixels_calls`, `cpu_memcpy_bytes`, `gpu_imports`).
+    #[must_use]
+    pub fn external_texture_probe(&self) -> forma_kernel::ExternalTextureProbe {
+        self.texture_counters.snapshot()
+    }
+
+    /// Cumulative count of live external textures dropped and tombstoned across device-lost recoveries.
+    #[must_use]
+    pub fn ext_texture_recovery_drops(&self) -> u64 {
+        self.ext_texture_recovery_drops
     }
 
     /// Effective swapchain color space after downward fallback (`SPEC-V4-06-R2`).
@@ -1375,6 +1700,7 @@ impl GpuWindowBackend {
         self.damage_offscreen = None;
         self.upload_tex = None;
         self.blit = None;
+        self.scene_blit = None;
         self.surface = None;
     }
 
@@ -1404,15 +1730,28 @@ impl GpuWindowBackend {
             Ok((Arc::clone(&stack.signals), stack))
         })?;
         if let Some(stack) = payload {
-            // Atomic commit: old device/queue/renderer/blur stay live until rebuild succeeds.
+            // Atomic commit: old device/queue/renderer/blur/ext state stay live until rebuild succeeds.
+            let dropped = self
+                .ext_table
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_for_device_lost();
+            self.ext_texture_recovery_drops = self
+                .ext_texture_recovery_drops
+                .saturating_add(dropped as u64);
             self.surface = Some(stack.surface);
             self.blit = stack.blit;
+            self.scene_blit = stack.scene_blit;
             self.blur = stack.blur;
+            self.ext_pipeline = stack.ext_pipeline;
+            self.wide_pipeline = stack.wide_pipeline;
             self.renderer = stack.renderer;
             self.queue = stack.queue;
             self.device = stack.device;
             self.config = stack.config;
             self.effective_color_space = stack.effective_color_space;
+            self.offscreen_format = stack.offscreen_format;
+            self.rgba16f_filterable = stack.rgba16f_filterable;
             self.scene.reset();
             self.image_cache = crate::gpu::ImageBlobCache::default();
         }
@@ -1667,18 +2006,26 @@ impl GpuWindowBackend {
         })
     }
 
-    fn render_and_present_with_blur(
+    fn render_frame_to_target(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
-        frame_tex: wgpu::SurfaceTexture,
+        target: &wgpu::Texture,
         dirty_rect: Option<forma_kernel::Rect>,
         start: std::time::Instant,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
-            Some(t) if t.width() == w && t.height() == h => t.clone(),
+            Some(t) if t.width() == w && t.height() == h && t.format() == self.offscreen_format => {
+                t.clone()
+            }
             _ => {
-                let t = create_offscreen(&self.device, w, h);
+                let t = crate::common::create_offscreen_texture_with_format(
+                    &self.device,
+                    w,
+                    h,
+                    self.offscreen_format,
+                    "forma-gpu-window-offscreen",
+                );
                 self.offscreen = Some(t.clone());
                 t
             }
@@ -1690,7 +2037,12 @@ impl GpuWindowBackend {
             let y1 = ((r.y + r.height).ceil().max(0.0) as u32).min(h);
             (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
         });
+        let is_hdr = self.offscreen_format == wgpu::TextureFormat::Rgba16Float;
         let mut counters = crate::gpu::GpuFrameCounters::default();
+        let ext_table = self
+            .ext_table
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = crate::gpu::prepare_composite_plan(
             &mut self.scene,
             &self.renderer,
@@ -1699,8 +2051,8 @@ impl GpuWindowBackend {
             &self.queue,
             w,
             h,
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
+            self.offscreen_format,
+            Some(&*ext_table),
             &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
@@ -1717,7 +2069,7 @@ impl GpuWindowBackend {
         );
         let mut blur_slot = 0usize;
         let mut comp_slot = 0usize;
-        counters.encoded_blurs_per_frame = self.blur.encode_all(
+        let encoded = self.blur.encode_all(
             &self.device,
             &self.queue,
             &mut encoder,
@@ -1726,26 +2078,45 @@ impl GpuWindowBackend {
             dirty_rect,
             &mut blur_slot,
             &mut comp_slot,
-            None,
-            None,
+            Some((&mut self.ext_pipeline, &*ext_table)),
+            is_hdr.then_some((&mut self.wide_pipeline, plan.wide_ops.as_slice())),
         );
+        counters.encoded_blurs_per_frame = encoded.blurs;
+        counters.encoded_ext_textures = encoded.ext_textures;
+        counters.encoded_wide_rects = encoded.wide_rects;
+        let present_blit = if self.scene_blit.is_some() {
+            &mut self.scene_blit
+        } else {
+            &mut self.blit
+        };
         encode_present_to_surface(
             &mut encoder,
             &self.device,
-            &mut self.blit,
+            present_blit,
             self.config.format,
             &texture,
-            &frame_tex.texture,
+            target,
             None,
         )?;
         crate::gpu::submit_counted_encoder(&self.queue, encoder, &mut counters);
         self.last_frame_counters = counters;
-        frame_tex.present();
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls: plan.draw_calls,
             gpu_time_ns: 0,
         })
+    }
+
+    fn render_and_present_with_blur(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+        frame_tex: wgpu::SurfaceTexture,
+        dirty_rect: Option<forma_kernel::Rect>,
+        start: std::time::Instant,
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        let stats = self.render_frame_to_target(frame, &frame_tex.texture, dirty_rect, start)?;
+        frame_tex.present();
+        Ok(stats)
     }
 
     fn render_and_present_full(
@@ -1807,7 +2178,7 @@ impl GpuWindowBackend {
         }
         let offscreen_ready = matches!(
             self.offscreen.as_ref(),
-            Some(t) if t.width() == w && t.height() == h
+            Some(t) if t.width() == w && t.height() == h && t.format() == self.offscreen_format
         );
         if !offscreen_ready {
             return self.present_frame(frame);
@@ -1844,9 +2215,17 @@ impl GpuWindowBackend {
             width: bw as f32,
             height: bh as f32,
         };
+        let is_hdr = self.offscreen_format == wgpu::TextureFormat::Rgba16Float;
+        let ext_hit = {
+            let ext_table = self
+                .ext_table
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::gpu::damage_touches_live_ext_texture(&frame.items, ext_table, initial_bbox)?
+        };
         let blurs = crate::gpu::collect_blur_ops(&frame.items);
-        let (expanded_bbox, any_hit) = crate::gpu::expand_dirty_for_blurs(initial_bbox, &blurs);
-        if any_hit {
+        let (expanded_bbox, blur_hit) = crate::gpu::expand_dirty_for_blurs(initial_bbox, &blurs);
+        if should_route_damaged_to_full_composite(is_hdr, blur_hit, ext_hit) {
             return self.render_and_present_with_blur(
                 frame,
                 surface_tex,
@@ -1959,9 +2338,12 @@ impl GpuWindowBackend {
         })
     }
 
-    /// GPU 显存总水位(估算口径)= 持久离屏 + 交换链 + 脏区/上传/模糊池纹理与 uniform 缓冲。
+    /// GPU 显存总水位(估算口径)= 持久离屏 + 交换链 + 脏区/上传/模糊池/外部纹理/宽色域管线纹理与 uniform 缓冲。
     #[must_use]
     pub fn gpu_memory_bytes(&self) -> Option<u64> {
+        let offscreen_bytes = self.offscreen.as_ref().map_or(0u64, |t| {
+            crate::common::texture_bytes(t.width(), t.height(), t.format()) as u64
+        });
         let tex_bytes = |opt: &Option<wgpu::Texture>| {
             opt.as_ref().map_or(0u64, |t| {
                 crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
@@ -1971,12 +2353,20 @@ impl GpuWindowBackend {
             .saturating_mul(u64::from(self.config.height))
             .saturating_mul(bytes_per_pixel(self.config.format))
             .saturating_mul(u64::from(self.config.desired_maximum_frame_latency));
+        let ext_bytes = self
+            .ext_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allocated_bytes();
         Some(
-            tex_bytes(&self.offscreen)
+            offscreen_bytes
                 .saturating_add(swap)
                 .saturating_add(tex_bytes(&self.damage_offscreen))
                 .saturating_add(tex_bytes(&self.upload_tex))
-                .saturating_add(self.blur.allocated_bytes()),
+                .saturating_add(self.blur.allocated_bytes())
+                .saturating_add(ext_bytes)
+                .saturating_add(self.ext_pipeline.allocated_bytes())
+                .saturating_add(self.wide_pipeline.allocated_bytes()),
         )
     }
 
@@ -1996,6 +2386,9 @@ impl GpuWindowBackend {
         self.damage_offscreen = None;
         self.upload_tex = None;
         if let Some(blit) = self.blit.as_mut() {
+            blit.clear_cache();
+        }
+        if let Some(blit) = self.scene_blit.as_mut() {
             blit.clear_cache();
         }
         self.blur.clear_pool();
@@ -3173,5 +3566,708 @@ mod tests {
             (super::DeviceRecoveryState::FailedFallbackCpu, None)
         );
         assert_eq!(attempts, 2);
+    }
+
+    fn f32_to_f16_test(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let mant = bits & 0x007f_ffff;
+        if exp <= 102 {
+            return sign;
+        }
+        if exp >= 143 {
+            return sign | 0x7c00;
+        }
+        if exp <= 112 {
+            let m = mant | 0x0080_0000;
+            let shift = 113 - exp;
+            return sign | ((m >> (shift + 13)) as u16);
+        }
+        let h_exp = ((exp - 112) as u16) << 10;
+        let h_mant = (mant >> 13) as u16;
+        sign | h_exp | h_mant
+    }
+
+    #[test]
+    fn gpu_window_renders_external_texture_and_wide_rect_without_readback() {
+        use forma_kernel::{
+            ColorSpace, NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, SceneItem,
+            WideColor,
+        };
+
+        let mut backend = GpuWindowBackend::new_headless_for_test(
+            64,
+            64,
+            super::GpuWindowConfig {
+                color_space: super::ColorSpacePreference::HdrExtendedLinear,
+            },
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("headless backend");
+        let mem_init = backend.gpu_memory_bytes().unwrap();
+
+        let ext_tex = backend.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-gpu-window-test-ext-tex"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let green_px = [0u8, 220, 40, 255].repeat(16 * 16);
+        backend.queue.write_texture(
+            ext_tex.as_image_copy(),
+            &green_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16 * 4),
+                rows_per_image: Some(16),
+            },
+            wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+        );
+        let nv_id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        backend
+            .register_external_texture(nv_id, &ext_tex)
+            .expect("register external texture");
+        let mem_after_register = backend.gpu_memory_bytes().unwrap();
+        assert!(
+            mem_after_register > mem_init,
+            "mem_after_register={mem_after_register} mem_init={mem_init}"
+        );
+        assert_eq!(backend.external_texture_probe().gpu_imports, 1);
+
+        let target = backend.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-gpu-window-test-target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: backend.surface_format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let frame = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: nv_id,
+                    rect: Rect {
+                        x: 4.0,
+                        y: 4.0,
+                        width: 24.0,
+                        height: 24.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                }),
+                SceneItem::WideRect {
+                    rect: Rect {
+                        x: 34.0,
+                        y: 4.0,
+                        width: 24.0,
+                        height: 24.0,
+                    },
+                    radii: [0.0; 4],
+                    color: WideColor {
+                        space: ColorSpace::DisplayP3,
+                        r: 1.0,
+                        g: 0.5,
+                        b: 0.0,
+                        alpha: 1.0,
+                    },
+                    clip: None,
+                },
+            ],
+        };
+        backend
+            .render_frame_to_target(&frame, &target, None, std::time::Instant::now())
+            .expect("render_frame_to_target");
+
+        // Assert zero-copy probe & frame counters BEFORE test-side readback.
+        let probe = backend.external_texture_probe();
+        let counters = backend.last_frame_counters();
+        assert_eq!(probe.read_pixels_calls, 0);
+        assert_eq!(probe.cpu_memcpy_bytes, 0);
+        assert!(
+            counters.encoded_ext_textures >= 1,
+            "expected encoded_ext_textures >= 1, got {}",
+            counters.encoded_ext_textures
+        );
+        assert_eq!(
+            backend.offscreen_format(),
+            wgpu::TextureFormat::Rgba16Float,
+            "adapter should negotiate Rgba16Float offscreen target for HdrExtendedLinear"
+        );
+        assert!(
+            counters.encoded_wide_rects >= 1,
+            "expected encoded_wide_rects >= 1, got {}",
+            counters.encoded_wide_rects
+        );
+        let mem_after_render = backend.gpu_memory_bytes().unwrap();
+        assert!(
+            mem_after_render > mem_after_register,
+            "mem_after_render={mem_after_render} mem_after_register={mem_after_register}"
+        );
+
+        let staging = crate::common::create_readback_buffer(&backend.device, 64, 64, "gw-test-rb");
+        let pixels = crate::common::readback_texture(
+            &backend.device,
+            &backend.queue,
+            &target,
+            64,
+            64,
+            &staging,
+            "gw-test-rb",
+        )
+        .expect("readback target");
+        let ext_px = &pixels[((16 * 64) + 16) * 4..((16 * 64) + 16) * 4 + 4];
+        assert!(
+            ext_px[1] >= 200 && ext_px[0] <= 25 && ext_px[3] >= 245,
+            "external texture pixel must be vivid green (not black/washed out), got {ext_px:?}"
+        );
+        let wide_px = &pixels[((16 * 64) + 46) * 4..((16 * 64) + 46) * 4 + 4];
+        assert!(
+            wide_px[0] >= 220 && (20..=150).contains(&wide_px[1]) && wide_px[3] >= 245,
+            "wide rect pixel must be vivid DisplayP3 orange (not black/washed out), got {wide_px:?}"
+        );
+
+        backend
+            .unregister_external_texture(nv_id)
+            .expect("unregister");
+        assert!(matches!(
+            backend.unregister_external_texture(nv_id),
+            Err(FormaError::StaleNode)
+        ));
+    }
+
+    #[test]
+    fn color_space_negotiation_selects_rgba16float_on_non_apple_when_supported() {
+        let full = crate::gpu::REQUIRED_OFFSCREEN_HDR_USAGES;
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::HdrExtendedLinear,
+                wgpu::TextureFormat::Bgra8Unorm,
+                true,
+                full,
+            ),
+            wgpu::TextureFormat::Rgba16Float
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::DisplayP3,
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                true,
+                full,
+            ),
+            wgpu::TextureFormat::Rgba16Float
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::HdrExtendedLinear,
+                wgpu::TextureFormat::Bgra8Unorm,
+                false,
+                full,
+            ),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::HdrExtendedLinear,
+                wgpu::TextureFormat::Bgra8Unorm,
+                true,
+                full ^ wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::HdrExtendedLinear,
+                wgpu::TextureFormat::Bgra8Unorm,
+                true,
+                full ^ wgpu::TextureUsages::COPY_SRC,
+            ),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::SdrSrgb,
+                wgpu::TextureFormat::Rgba8Unorm,
+                true,
+                full,
+            ),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            super::select_offscreen_format_from_features(
+                super::ColorSpacePreference::SdrSrgb,
+                wgpu::TextureFormat::Rgba16Float,
+                true,
+                full,
+            ),
+            wgpu::TextureFormat::Rgba16Float
+        );
+
+        let filtered =
+            super::filter_surface_formats_for_adapter(&[wgpu::TextureFormat::Rgba16Float], false);
+        assert!(filtered.is_empty());
+        assert!(matches!(
+            super::resolve_surface_config_for(
+                &filtered,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+                &[wgpu::CompositeAlphaMode::Opaque],
+                super::ColorSpacePreference::HdrExtendedLinear,
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Rgba16Float),
+            Some(super::BlitTransferMode::SrgbPassthrough)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Rgb10a2Unorm),
+            Some(super::BlitTransferMode::LinearP3ToDisplayP3Encoded)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Rgba8Unorm),
+            Some(super::BlitTransferMode::LinearP3ToSrgb)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Bgra8Unorm),
+            Some(super::BlitTransferMode::LinearP3ToSrgb)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Rgba8UnormSrgb),
+            Some(super::BlitTransferMode::LinearP3ToLinearSrgb)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::Bgra8UnormSrgb),
+            Some(super::BlitTransferMode::LinearP3ToLinearSrgb)
+        );
+        assert_eq!(
+            super::linear_p3_blit_mode(wgpu::TextureFormat::R8Unorm),
+            None
+        );
+
+        let web_err = match super::map_surface_target(
+            GpuSurfaceSource::WebCanvas { canvas_id_hash: 1 },
+            "WebCanvas",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("WebCanvas must be rejected by GpuWindowBackend::attach"),
+        };
+        match web_err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("WebGpuCanvasTarget"),
+                    "expected WebGpuCanvasTarget guidance, got: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gpu_window_device_lost_tombstones_external_textures() {
+        let mut backend = GpuWindowBackend::new_headless_for_test(
+            32,
+            32,
+            super::GpuWindowConfig::default(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("headless backend");
+        let ext_tex = backend.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-gw-lost-ext"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let id = forma_kernel::NativeViewId {
+            index: 2,
+            generation: 1,
+        };
+        backend.register_external_texture(id, &ext_tex).unwrap();
+        let dropped = backend
+            .ext_table
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_for_device_lost();
+        assert_eq!(dropped, 1);
+        let table = backend
+            .ext_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(table.lookup_status(id), Err(FormaError::StaleNode));
+        assert_eq!(table.allocated_bytes(), 0);
+        drop(table);
+        assert_eq!(
+            backend.register_external_texture(id, &ext_tex),
+            Err(FormaError::StaleNode)
+        );
+    }
+
+    #[test]
+    fn damage_touches_live_ext_texture_and_hdr_guard() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, Rect, SceneItem};
+
+        assert!(super::should_route_damaged_to_full_composite(
+            true, false, false
+        ));
+        assert!(super::should_route_damaged_to_full_composite(
+            false, true, false
+        ));
+        assert!(super::should_route_damaged_to_full_composite(
+            false, false, true
+        ));
+        assert!(!super::should_route_damaged_to_full_composite(
+            false, false, false
+        ));
+
+        let backend = GpuWindowBackend::new_headless_for_test(
+            64,
+            64,
+            super::GpuWindowConfig::default(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .expect("headless backend");
+        let ext_tex = backend.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-gw-damage-ext"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let id = NativeViewId {
+            index: 1,
+            generation: 1,
+        };
+        backend.register_external_texture(id, &ext_tex).unwrap();
+        let items = [SceneItem::NativeViewSlot(NativeViewSlot {
+            view_id: id,
+            rect: Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            clip_radius: 0.0,
+            clip_rect: None,
+            z_order: 0,
+            occluding_rects: Vec::new(),
+        })];
+        {
+            let table = backend
+                .ext_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                crate::gpu::damage_touches_live_ext_texture(
+                    &items,
+                    &table,
+                    Rect {
+                        x: 15.0,
+                        y: 15.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ),
+                Ok(true)
+            );
+            assert_eq!(
+                crate::gpu::damage_touches_live_ext_texture(
+                    &items,
+                    &table,
+                    Rect {
+                        x: 40.0,
+                        y: 40.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                ),
+                Ok(false)
+            );
+        }
+        backend.unregister_external_texture(id).unwrap();
+        let table = backend
+            .ext_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            crate::gpu::damage_touches_live_ext_texture(
+                &items,
+                &table,
+                Rect {
+                    x: 40.0,
+                    y: 40.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+            ),
+            Err(FormaError::StaleNode)
+        );
+    }
+
+    #[test]
+    fn present_blit_linear_p3_to_srgb_and_hdr_roundtrip() {
+        let (_adapter, device, queue) =
+            crate::common::require_test_device("present_blit_linear_p3_to_srgb_and_hdr_roundtrip");
+        let (w, h) = (4u32, 4u32);
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-linear-p3-src"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let px_f16: [u16; 4] = [
+            f32_to_f16_test(0.822_462_1),
+            f32_to_f16_test(0.033_194_1),
+            f32_to_f16_test(0.017_082_7),
+            f32_to_f16_test(1.0),
+        ];
+        let mut src_bytes = Vec::with_capacity((w * h * 8) as usize);
+        for _ in 0..(w * h) {
+            for ch in px_f16 {
+                src_bytes.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+        queue.write_texture(
+            src.as_image_copy(),
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 8),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let dst_srgb = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-linear-p3-dst-srgb"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut blit_srgb = super::PresentBlitPipeline::new_with_mode(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            super::BlitTransferMode::LinearP3ToSrgb,
+        );
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-linear-p3-srgb-enc"),
+        });
+        blit_srgb.encode(&mut enc, &device, &src, &dst_srgb, None);
+        queue.submit([enc.finish()]);
+        let staging_srgb = crate::common::create_readback_buffer(&device, w, h, "blit-p3-srgb");
+        let srgb_out = crate::common::readback_texture(
+            &device,
+            &queue,
+            &dst_srgb,
+            w,
+            h,
+            &staging_srgb,
+            "blit-p3-srgb",
+        )
+        .unwrap();
+        assert!(srgb_out[0].abs_diff(255) <= 2, "r={}", srgb_out[0]);
+        assert!(srgb_out[1] <= 2, "g={}", srgb_out[1]);
+        assert!(srgb_out[2] <= 2, "b={}", srgb_out[2]);
+        assert!(srgb_out[3].abs_diff(255) <= 2, "a={}", srgb_out[3]);
+
+        let dst_hdr = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-linear-p3-dst-hdr"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut blit_hdr = super::PresentBlitPipeline::new_with_mode(
+            &device,
+            wgpu::TextureFormat::Rgba16Float,
+            super::BlitTransferMode::SrgbPassthrough,
+        );
+        let mut enc_hdr = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-linear-p3-hdr-enc"),
+        });
+        blit_hdr.encode(&mut enc_hdr, &device, &src, &dst_hdr, None);
+        queue.submit([enc_hdr.finish()]);
+        let staging_hdr =
+            crate::common::create_readback_buffer_with_bpp(&device, w, h, 8, "p3-hdr");
+        let hdr_out = crate::common::readback_texture_raw(
+            &device,
+            &queue,
+            &dst_hdr,
+            w,
+            h,
+            8,
+            &staging_hdr,
+            "p3-hdr",
+        )
+        .unwrap();
+        let r = crate::common::f16_to_f32(u16::from_le_bytes([hdr_out[0], hdr_out[1]]));
+        let g = crate::common::f16_to_f32(u16::from_le_bytes([hdr_out[2], hdr_out[3]]));
+        let b = crate::common::f16_to_f32(u16::from_le_bytes([hdr_out[4], hdr_out[5]]));
+        let a = crate::common::f16_to_f32(u16::from_le_bytes([hdr_out[6], hdr_out[7]]));
+        assert!((r - 0.822_462_1).abs() < 0.02, "r={r}");
+        assert!((g - 0.033_194_1).abs() < 0.02, "g={g}");
+        assert!((b - 0.017_082_7).abs() < 0.02, "b={b}");
+        assert!((a - 1.0).abs() < 0.01, "a={a}");
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    #[test]
+    fn ohos_native_window_target_denied_off_ohos() {
+        let non_null_err = match super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0x1000,
+            },
+            "OhosNativeWindow",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("OhosNativeWindow must be denied off OHOS targets"),
+        };
+        match non_null_err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("not compiled on this target OS"),
+                    "expected target-OS denial reason, got: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // SAFETY: null handle is rejected by `validate_handle` before any platform call.
+        let null_err = match unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource::OhosNativeWindow {
+                    native_window_ptr: 0,
+                },
+                32,
+                32,
+            )
+        } {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow handle must be denied"),
+        };
+        match null_err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("null"),
+                    "expected null-handle denial reason, got: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    #[test]
+    fn ohos_native_window_target_rejects_null_and_maps_valid_ptr() {
+        let null_err = match super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0,
+            },
+            "OhosNativeWindow",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow must be rejected on OHOS"),
+        };
+        assert!(matches!(null_err, FormaError::CapabilityDenied { .. }));
+
+        // SAFETY: null handle is rejected by `validate_handle` before any platform call.
+        let attach_null_err = match unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource::OhosNativeWindow {
+                    native_window_ptr: 0,
+                },
+                32,
+                32,
+            )
+        } {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow attach must be denied on OHOS"),
+        };
+        assert!(matches!(
+            attach_null_err,
+            FormaError::CapabilityDenied { .. }
+        ));
+
+        let valid = super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0x1000,
+            },
+            "OhosNativeWindow",
+        )
+        .expect("non-null OhosNativeWindow must map on OHOS");
+        match valid {
+            wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Ohos(_)),
+                raw_window_handle: wgpu::rwh::RawWindowHandle::OhosNdk(win),
+            } => {
+                assert_eq!(win.native_window.as_ptr() as usize, 0x1000);
+            }
+            _ => panic!("unexpected OHOS SurfaceTargetUnsafe variant"),
+        }
     }
 }

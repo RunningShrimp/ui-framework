@@ -16,8 +16,12 @@ const RTLD_LAZY: c_int = 1;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    #[cfg(feature = "gpu")]
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
+// SAFETY: caller guarantees `handle` is a valid non-null `dlopen` handle, `name` is NUL-terminated,
+// and `T` matches a pointer-sized ELF symbol checked via `size_of::<T>()` below.
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
     if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
         return None;
@@ -135,8 +139,8 @@ mod vk_xcb {
     use forma_kernel::FormaError;
     use forma_runtime::capability_denied;
 
-    use super::super::wire::{EXT, invalid_op};
-    use super::{RTLD_LAZY, dlopen, load_sym};
+    use super::super::wire::{DlCloseGuard, EXT, invalid_op};
+    use super::{RTLD_LAZY, dlclose, dlopen, load_sym};
 
     /// Classifies Vulkan-XCB attach failures so transient errors remain retryable.
     pub(in super::super) enum GpuAttachError {
@@ -253,9 +257,11 @@ mod vk_xcb {
         vk_get_qf_props: PfnVkGetPhysicalDeviceQueueFamilyProperties,
     }
 
-    // SAFETY: Loaded C function pointers from permanently opened shared libraries are immutable and thread-safe.
+    // SAFETY: Loaded C function pointers from shared libraries retained via `into_raw()` on full
+    // init success are immutable and thread-safe for the process lifetime.
     unsafe impl Send for X11FfiTable {}
-    // SAFETY: Same as Send above; symbols are never unloaded (no `dlclose`).
+    // SAFETY: Same as Send above; handles are closed via `DlCloseGuard` only on failed init and
+    // never unloaded once `X11FfiTable` is returned.
     unsafe impl Sync for X11FfiTable {}
 
     static FFI_TABLE: OnceLock<Option<X11FfiTable>> = OnceLock::new();
@@ -263,27 +269,60 @@ mod vk_xcb {
     fn ffi_table() -> Option<&'static X11FfiTable> {
         FFI_TABLE
             .get_or_init(|| {
-                // SAFETY: Static NUL-terminated library names with RTLD_LAZY (1); handles are intentionally
-                // never dlclosed so graphics drivers remain mapped for process lifetime.
-                let xcb = unsafe { dlopen(c"libxcb.so.1".as_ptr(), RTLD_LAZY) };
-                let vk = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_LAZY) };
-                if xcb.is_null() || vk.is_null() {
+                // SAFETY: Static NUL-terminated library name with RTLD_LAZY (1); closed by
+                // `xcb_guard` on any failure path and retained via `into_raw()` on success.
+                let xcb_raw = unsafe { dlopen(c"libxcb.so.1".as_ptr(), RTLD_LAZY) };
+                if xcb_raw.is_null() {
                     return None;
                 }
-                // SAFETY: `xcb` and `vk` are non-null handles from `dlopen`; symbol names are static C strings.
-                unsafe {
-                    Some(X11FfiTable {
-                        xcb_connect: load_sym(xcb, c"xcb_connect")?,
-                        xcb_connection_has_error: load_sym(xcb, c"xcb_connection_has_error")?,
-                        xcb_disconnect: load_sym(xcb, c"xcb_disconnect")?,
-                        vk_enumerate_ext: load_sym(vk, c"vkEnumerateInstanceExtensionProperties")?,
-                        vk_create_instance: load_sym(vk, c"vkCreateInstance")?,
-                        vk_destroy_instance: load_sym(vk, c"vkDestroyInstance")?,
-                        vk_get_instance_proc_addr: load_sym(vk, c"vkGetInstanceProcAddr")?,
-                        vk_enumerate_physical_devices: load_sym(vk, c"vkEnumeratePhysicalDevices")?,
-                        vk_get_qf_props: load_sym(vk, c"vkGetPhysicalDeviceQueueFamilyProperties")?,
-                    })
+                let xcb_guard = DlCloseGuard::new(xcb_raw, |h| {
+                    // SAFETY: `h` is a non-null handle from `dlopen` above and no resolved symbol
+                    // escapes on the failure path.
+                    unsafe {
+                        let _ = dlclose(h);
+                    }
+                });
+                // SAFETY: Static NUL-terminated library name with RTLD_LAZY (1); returning `None`
+                // drops `xcb_guard`, closing `libxcb.so.1`.
+                let vk_raw = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_LAZY) };
+                if vk_raw.is_null() {
+                    return None;
                 }
+                let vk_guard = DlCloseGuard::new(vk_raw, |h| {
+                    // SAFETY: `h` is a non-null handle from `dlopen` above and no resolved symbol
+                    // escapes on the failure path.
+                    unsafe {
+                        let _ = dlclose(h);
+                    }
+                });
+                // SAFETY: `xcb_raw` and `vk_raw` are non-null handles from `dlopen`; symbol names
+                // are static C strings. Both guards drop (calling `dlclose` LIFO) on any `?`.
+                let table = unsafe {
+                    X11FfiTable {
+                        xcb_connect: load_sym(xcb_raw, c"xcb_connect")?,
+                        xcb_connection_has_error: load_sym(xcb_raw, c"xcb_connection_has_error")?,
+                        xcb_disconnect: load_sym(xcb_raw, c"xcb_disconnect")?,
+                        vk_enumerate_ext: load_sym(
+                            vk_raw,
+                            c"vkEnumerateInstanceExtensionProperties",
+                        )?,
+                        vk_create_instance: load_sym(vk_raw, c"vkCreateInstance")?,
+                        vk_destroy_instance: load_sym(vk_raw, c"vkDestroyInstance")?,
+                        vk_get_instance_proc_addr: load_sym(vk_raw, c"vkGetInstanceProcAddr")?,
+                        vk_enumerate_physical_devices: load_sym(
+                            vk_raw,
+                            c"vkEnumeratePhysicalDevices",
+                        )?,
+                        vk_get_qf_props: load_sym(
+                            vk_raw,
+                            c"vkGetPhysicalDeviceQueueFamilyProperties",
+                        )?,
+                    }
+                };
+                // Disarm guards so drivers stay mapped for process lifetime.
+                let _ = xcb_guard.into_raw();
+                let _ = vk_guard.into_raw();
+                Some(table)
             })
             .as_ref()
     }
@@ -432,6 +471,8 @@ mod vk_xcb {
         false
     }
 
+    // SAFETY: caller guarantees `inst` is a live `VkInstance`, `name` is NUL-terminated, and
+    // `T` matches a pointer-sized Vulkan function pointer checked via `size_of::<T>()` below.
     unsafe fn load_instance_fn<T: Copy>(
         table: &X11FfiTable,
         inst: VkInstance,
@@ -503,12 +544,13 @@ mod vk_xcb {
             destroy: table.vk_destroy_instance,
         };
 
-        // SAFETY: `inst_guard.inst` is a live `VkInstance` created above.
         let (create_xcb, destroy_surface, xcb_present_support): (
             PfnVkCreateXcbSurfaceKHR,
             PfnVkDestroySurfaceKHR,
             PfnVkGetPhysicalDeviceXcbPresentationSupportKHR,
-        ) = unsafe {
+        ) =
+            // SAFETY: `inst_guard.inst` is a live `VkInstance` created above.
+            unsafe {
             (
                 load_instance_fn(table, inst_guard.inst, c"vkCreateXcbSurfaceKHR").ok_or_else(
                     || {

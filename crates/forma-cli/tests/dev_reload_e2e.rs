@@ -16,7 +16,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use forma_ax::{
-    AgentActionDispatcher, AgentActionSpec, AxContext, LiveAxBridge, LiveAxConfig, SessionProfile,
+    AgentActionDispatcher, AgentActionSpec, AuditJournal, AxContext, DevReloadPolicy, LiveAxBridge,
+    LiveAxConfig, SessionProfile,
 };
 use forma_cli::attach::{AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, ProtocolSession};
 use forma_cli::dev::{ChangeKind, DevConfig, DevReloadEvent, run_dev_with_events};
@@ -26,8 +27,19 @@ use forma_runtime_ts::{TsRuntime, dispatch_dev_reload_rpc};
 use serde_json::{Value, json};
 
 const HOST_ENV: &str = "FORMA_DEV_TEST_HOST";
+const JOURNAL_DIR_ENV: &str = "FORMA_DEV_TEST_JOURNAL_DIR";
+#[cfg(windows)]
+const NAMED_PIPE_ENV: &str = "FORMA_DEV_TEST_NAMED_PIPE";
 const TOKEN: &str = "dev-reload-e2e-secret";
 const HOST_TEST_NAME: &str = "dev_reload_test_host_entry";
+
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct NullActions;
 
@@ -83,25 +95,32 @@ fn dev_reload_test_host_entry() {
         return;
     }
     let token = std::env::var(DEFAULT_ATTACH_TOKEN_ENV).expect("token env set by parent");
+    #[cfg(unix)]
     let unix_sock = std::env::var_os("FORMA_DEV_TEST_UNIX_SOCK").map(PathBuf::from);
+    #[cfg(not(unix))]
+    let unix_sock: Option<PathBuf> = None;
+    let journal_dir =
+        PathBuf::from(std::env::var_os(JOURNAL_DIR_ENV).expect("journal dir env set by parent"));
+    let journal = AuditJournal::open(&journal_dir).expect("open AuditJournal");
     let mut runtime = TsRuntime::new(320, 240);
     runtime.eval(&app_js("Before: ")).expect("initial eval");
     let _ = runtime.tick_with_inputs(&[]).expect("initial tick");
 
     let mut bridge = LiveAxBridge::from_config(LiveAxConfig {
         tcp_addr: Some("127.0.0.1:0".parse().unwrap()),
-        unix_socket: unix_sock.clone(),
+        unix_socket: unix_sock,
         named_pipe: None,
         bearer_token: token,
         profile: SessionProfile::Sandbox,
     })
     .expect("bind LiveAxBridge")
-    .with_dev_reload();
+    .with_journal(journal)
+    .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev);
 
     let ready = json!({
         "pid": std::process::id(),
         "tcp_addr": bridge.tcp_addr().expect("tcp addr").to_string(),
-        "unix_socket": unix_sock.map(|p| p.display().to_string()),
+        "unix_socket": bridge.unix_socket_path().map(|p| p.display().to_string()),
     });
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "READY {ready}").unwrap();
@@ -192,16 +211,20 @@ struct HostProcessGuard {
     stdout: BufReader<std::process::ChildStdout>,
     pid: u32,
     tcp_addr: String,
+    #[cfg(unix)]
     unix_socket: Option<PathBuf>,
     sock_dir: Option<PathBuf>,
+    _journal_dir: DirGuard,
 }
 
 impl HostProcessGuard {
     fn spawn(with_unix: bool) -> Self {
         let exe = std::env::current_exe().expect("test exe path");
+        let journal_dir = DirGuard(temp_watch_dir("journal"));
         let mut cmd = Command::new(exe);
         cmd.args(["--exact", HOST_TEST_NAME, "--ignored", "--nocapture"])
             .env(HOST_ENV, "1")
+            .env(JOURNAL_DIR_ENV, &journal_dir.0)
             .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -247,6 +270,7 @@ impl HostProcessGuard {
         let pid = ready["pid"].as_u64().expect("pid") as u32;
         assert_eq!(pid, child.id());
         let tcp_addr = ready["tcp_addr"].as_str().expect("tcp_addr").to_owned();
+        #[cfg(unix)]
         let unix_socket = ready["unix_socket"].as_str().map(PathBuf::from);
         Self {
             child,
@@ -254,8 +278,10 @@ impl HostProcessGuard {
             stdout,
             pid,
             tcp_addr,
+            #[cfg(unix)]
             unix_socket,
             sock_dir,
+            _journal_dir: journal_dir,
         }
     }
 
@@ -310,32 +336,148 @@ fn temp_watch_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn write_with_monotonic_mtime(path: &Path, content: &str, last_mtime: &mut SystemTime) {
+struct ChildAndDirGuard {
+    watcher: Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    watch_dir: Option<PathBuf>,
+    sock_dir: Option<PathBuf>,
+    journal_dir: Option<PathBuf>,
+}
+
+impl ChildAndDirGuard {
+    fn new(watch_dir: PathBuf, sock_dir: Option<PathBuf>, journal_dir: Option<PathBuf>) -> Self {
+        Self {
+            watcher: None,
+            child: None,
+            stdin: None,
+            watch_dir: Some(watch_dir),
+            sock_dir,
+            journal_dir,
+        }
+    }
+
+    fn attach_child(&mut self, child: Child, stdin: ChildStdin) {
+        self.stdin = Some(stdin);
+        self.child = Some(child);
+    }
+
+    fn attach_watcher(&mut self, stop_tx: mpsc::Sender<()>, handle: thread::JoinHandle<()>) {
+        self.watcher = Some((stop_tx, handle));
+    }
+}
+
+impl Drop for ChildAndDirGuard {
+    fn drop(&mut self) {
+        // Stop and join watcher first so no new RPCs or watch_dir polls race teardown.
+        if let Some((stop_tx, handle)) = self.watcher.take() {
+            let _ = stop_tx.send(());
+            let _ = handle.join();
+        }
+        // Best-effort graceful QUIT, close stdin, then force-kill and reap before deleting dirs.
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(dir) = self.watch_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if let Some(dir) = self.sock_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if let Some(dir) = self.journal_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn configure_fuic_ipc(
+    cmd: &mut Command,
+    label: &str,
+    sock_dir_out: &mut Option<PathBuf>,
+) -> AttachTarget {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = label;
+        let base = fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
+        let sock_dir = base.join(format!("fdr-fuic-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&sock_dir);
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("ax.sock");
+        // Register sock_dir before set_permissions so a panic there still triggers RAII cleanup.
+        *sock_dir_out = Some(sock_dir.clone());
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        cmd.env("FORMA_DEV_TEST_UNIX_SOCK", &sock_path);
+        AttachTarget::UnixSocket {
+            path: sock_path,
+            token: Some(TOKEN.to_owned()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = sock_dir_out;
+        // Must start with `forma_runtime::WINDOWS_PIPE_PREFIX` (`\\.\pipe\forma-ax-`).
+        let pipe_name = format!(
+            r"\\.\pipe\forma-ax-dev-{label}-{}-{nanos}",
+            std::process::id()
+        );
+        cmd.env(NAMED_PIPE_ENV, &pipe_name);
+        AttachTarget::NamedPipe {
+            path: pipe_name,
+            token: Some(TOKEN.to_owned()),
+        }
+    }
+}
+
+fn write_fuic_atomic(path: &Path, bytes: &[u8], prev: &mut SystemTime) {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .expect("valid UTF-8 watched filename");
-    // Write to a sibling temp file ignored by `classify_change`, set its mtime first, then
-    // atomically rename so the watcher observes exactly one event per edit.
+    // Sibling `.{file_name}.tmp` has extension `.tmp`, ignored by `classify_change`.
     let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .expect("open sibling temp file");
-    file.write_all(content.as_bytes()).expect("write temp file");
-    file.flush().expect("flush temp file");
-    let cur = file
-        .metadata()
-        .expect("stat temp file")
-        .modified()
-        .expect("temp mtime");
-    let next = (*last_mtime).max(cur) + Duration::from_secs(2);
-    file.set_modified(next).expect("set temp mtime");
-    drop(file);
-    fs::rename(&tmp, path).expect("atomic rename into watched path");
-    *last_mtime = next;
+    let result = (|| -> std::io::Result<SystemTime> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let cur = file.metadata()?.modified()?;
+        // +2s strictly advances past FAT32 2s granularity as well as NTFS/HFS+/APFS/ext4.
+        let next = (*prev).max(cur) + Duration::from_secs(2);
+        file.set_modified(next)?;
+        drop(file);
+        // On Windows, std `fs::rename` calls `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
+        fs::rename(&tmp, path)?;
+        Ok(next)
+    })();
+    match result {
+        Ok(next) => *prev = next,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            panic!(
+                "atomic write {} via {} failed: {err}",
+                path.display(),
+                tmp.display()
+            );
+        }
+    }
+}
+
+fn write_with_monotonic_mtime(path: &Path, content: &str, last_mtime: &mut SystemTime) {
+    write_fuic_atomic(path, content.as_bytes(), last_mtime);
 }
 
 fn inspect_tree_text(target: &AttachTarget) -> String {
@@ -745,7 +887,17 @@ fn dev_reload_fuic_test_host_entry() {
         return;
     }
     let token = std::env::var(DEFAULT_ATTACH_TOKEN_ENV).expect("token env set by parent");
+    #[cfg(unix)]
     let unix_sock = std::env::var_os("FORMA_DEV_TEST_UNIX_SOCK").map(PathBuf::from);
+    #[cfg(not(unix))]
+    let unix_sock: Option<PathBuf> = None;
+    #[cfg(windows)]
+    let named_pipe = std::env::var(NAMED_PIPE_ENV).ok();
+    #[cfg(not(windows))]
+    let named_pipe: Option<String> = None;
+    let journal_dir =
+        PathBuf::from(std::env::var_os(JOURNAL_DIR_ENV).expect("journal dir env set by parent"));
+    let journal = AuditJournal::open(&journal_dir).expect("open AuditJournal");
     let mut engine = FrameEngine::new(Size {
         width: 320.0,
         height: 240.0,
@@ -797,18 +949,20 @@ fn dev_reload_fuic_test_host_entry() {
 
     let mut bridge = LiveAxBridge::from_config(LiveAxConfig {
         tcp_addr: Some("127.0.0.1:0".parse().unwrap()),
-        unix_socket: unix_sock.clone(),
-        named_pipe: None,
+        unix_socket: unix_sock,
+        named_pipe,
         bearer_token: token,
         profile: SessionProfile::Sandbox,
     })
     .expect("bind LiveAxBridge")
-    .with_dev_reload();
+    .with_journal(journal)
+    .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev);
 
     let ready = json!({
         "pid": std::process::id(),
         "tcp_addr": bridge.tcp_addr().expect("tcp addr").to_string(),
-        "unix_socket": unix_sock.map(|p| p.display().to_string()),
+        "unix_socket": bridge.unix_socket_path().map(|p| p.display().to_string()),
+        "named_pipe": bridge.named_pipe_name(),
     });
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "READY {ready}").unwrap();
@@ -875,6 +1029,7 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
     );
 
     let watch_dir = temp_watch_dir("fuic-rollback");
+    let mut guard = ChildAndDirGuard::new(watch_dir.clone(), None, None);
     let fuic_path = watch_dir.join("app.FUIC");
     let make_text_fuic = |text: &str| {
         encode_batch(&[
@@ -894,76 +1049,70 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
     fs::write(&fuic_path, &initial).unwrap();
     let mut mtime = fs::metadata(&fuic_path).unwrap().modified().unwrap();
 
-    let sock_dir = PathBuf::from(format!("/tmp/ffu-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&sock_dir);
-    fs::create_dir_all(&sock_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let sock_path = sock_dir.join("ax.sock");
+    let journal_dir = temp_watch_dir("fuic-journal");
+    guard.journal_dir = Some(journal_dir.clone());
     let exe = std::env::current_exe().expect("test exe");
-    let mut child = Command::new(exe)
-        .args([
-            "--exact",
-            "dev_reload_fuic_test_host_entry",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("FORMA_DEV_FUIC_HOST", "1")
-        .env("FORMA_DEV_TEST_UNIX_SOCK", &sock_path)
-        .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn fuic host");
-    let mut stdin = child.stdin.take().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "dev_reload_fuic_test_host_entry",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("FORMA_DEV_FUIC_HOST", "1")
+    .env(JOURNAL_DIR_ENV, &journal_dir)
+    .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    let target = configure_fuic_ipc(&mut cmd, "fuic", &mut guard.sock_dir);
+
+    let mut child = cmd.spawn().expect("spawn fuic host");
+    let stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    guard.attach_child(child, stdin);
+
     let ready_line = read_line_with_prefix(&mut stdout, "READY ");
-    let ready: Value = serde_json::from_str(ready_line.trim_start_matches("READY ")).unwrap();
+    let ready: Value =
+        serde_json::from_str(ready_line.trim().strip_prefix("READY ").unwrap()).unwrap();
     let host_pid = ready["pid"].as_u64().unwrap();
+    assert_eq!(host_pid, u64::from(guard.child.as_ref().unwrap().id()));
+    #[cfg(unix)]
+    assert!(ready["unix_socket"].as_str().is_some());
+    #[cfg(windows)]
+    if let AttachTarget::NamedPipe { ref path, .. } = target {
+        assert_eq!(ready["named_pipe"].as_str(), Some(path.as_str()));
+    }
 
-    let target = AttachTarget::UnixSocket {
-        path: sock_path,
-        token: Some(TOKEN.to_owned()),
-    };
-    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir.clone(), target);
+    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir, target);
+    guard.attach_watcher(stop_tx, handle);
 
-    let write_bytes = |path: &Path, bytes: &[u8], prev: &mut SystemTime| {
-        for _ in 0..50 {
-            fs::write(path, bytes).unwrap();
-            let now = fs::metadata(path).unwrap().modified().unwrap();
-            if now > *prev {
-                *prev = now;
-                return;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-        panic!("mtime did not advance");
-    };
     let query_text = |stdin: &mut ChildStdin, stdout: &mut BufReader<std::process::ChildStdout>| {
         writeln!(stdin, "TEXT").unwrap();
         stdin.flush().unwrap();
         read_line_with_prefix(stdout, "TEXT ")
-            .trim_start_matches("TEXT ")
+            .trim()
+            .strip_prefix("TEXT ")
+            .unwrap()
             .trim()
             .to_owned()
     };
 
     // 1. Valid update commits cleanly.
     let v2 = make_text_fuic("FUIC-V2");
-    write_bytes(&fuic_path, &v2, &mut mtime);
+    write_fuic_atomic(&fuic_path, &v2, &mut mtime);
     let ev1 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(ev1.kind, ChangeKind::FuicIr);
     let out1 = ev1.outcome.unwrap();
     assert_eq!(out1["ok"], true, "{out1}");
     assert_eq!(out1["pid"], host_pid, "{out1}");
-    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+    assert_eq!(
+        query_text(guard.stdin.as_mut().unwrap(), &mut stdout),
+        "FUIC-V2"
+    );
 
     // 2. Malformed mid-edit truncated .fuic rejected, PID alive, previous UI intact.
-    write_bytes(&fuic_path, &v2[..4], &mut mtime);
+    write_fuic_atomic(&fuic_path, &v2[..4], &mut mtime);
     let ev2 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(ev2.kind, ChangeKind::FuicIr);
     let out2 = ev2.outcome.unwrap();
@@ -971,13 +1120,16 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
     assert_eq!(out2["pid"], host_pid, "{out2}");
     assert_eq!(out2["error"]["stage"], "fuic_decode", "{out2}");
     assert!(
-        child.try_wait().unwrap().is_none(),
+        guard.child.as_mut().unwrap().try_wait().unwrap().is_none(),
         "host PID must stay alive"
     );
-    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+    assert_eq!(
+        query_text(guard.stdin.as_mut().unwrap(), &mut stdout),
+        "FUIC-V2"
+    );
 
     // 3. Oversized .fuic (> 512 KiB) blocked by watcher security check.
-    write_bytes(
+    write_fuic_atomic(
         &fuic_path,
         &vec![0u8; MAX_RELOAD_FUIC_BYTES + 1],
         &mut mtime,
@@ -985,21 +1137,108 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
     let ev3 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(ev3.kind, ChangeKind::FuicIr);
     assert!(ev3.outcome.is_err(), "{ev3:?}");
-    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+    assert_eq!(
+        query_text(guard.stdin.as_mut().unwrap(), &mut stdout),
+        "FUIC-V2"
+    );
 
     // 4. Subsequent valid .fuic recovers cleanly.
     let v3 = make_text_fuic("FUIC-V3");
-    write_bytes(&fuic_path, &v3, &mut mtime);
+    write_fuic_atomic(&fuic_path, &v3, &mut mtime);
     let ev4 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let out4 = ev4.outcome.unwrap();
     assert_eq!(out4["ok"], true, "{out4}");
-    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V3");
+    assert_eq!(
+        query_text(guard.stdin.as_mut().unwrap(), &mut stdout),
+        "FUIC-V3"
+    );
+}
 
-    let _ = stop_tx.send(());
-    handle.join().unwrap();
-    let _ = writeln!(stdin, "QUIT");
-    let _ = stdin.flush();
-    let _ = child.wait();
-    let _ = fs::remove_dir_all(watch_dir);
-    let _ = fs::remove_dir_all(sock_dir);
+#[test]
+fn write_fuic_atomic_replaces_existing_file_advances_mtime_and_leaves_no_tmp() {
+    let dir = temp_watch_dir("atomic-fuic");
+    let _guard = ChildAndDirGuard::new(dir.clone(), None, None);
+    let path = dir.join("app.FUIC");
+    fs::write(&path, b"OLD").unwrap();
+    let initial_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut prev = initial_mtime;
+
+    write_fuic_atomic(&path, b"NEW-PAYLOAD", &mut prev);
+
+    assert_eq!(fs::read(&path).unwrap(), b"NEW-PAYLOAD");
+    let after_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(after_mtime > initial_mtime);
+    assert_eq!(after_mtime, prev);
+    assert!(!dir.join(".app.FUIC.tmp").exists());
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("app.FUIC")]);
+}
+
+#[test]
+fn child_and_dir_guard_kills_child_and_removes_dirs_on_early_drop() {
+    use std::net::{SocketAddr, TcpStream};
+
+    let watch_dir = temp_watch_dir("guard-drop");
+    let mut guard = ChildAndDirGuard::new(watch_dir.clone(), None, None);
+    let journal_dir = temp_watch_dir("guard-drop-journal");
+    guard.journal_dir = Some(journal_dir.clone());
+
+    let exe = std::env::current_exe().expect("test exe");
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "dev_reload_fuic_test_host_entry",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("FORMA_DEV_FUIC_HOST", "1")
+    .env(JOURNAL_DIR_ENV, &journal_dir)
+    .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+
+    let target = configure_fuic_ipc(&mut cmd, "guard-drop", &mut guard.sock_dir);
+    #[cfg(unix)]
+    let sock_dir = guard.sock_dir.clone().expect("unix sock dir");
+    #[cfg(unix)]
+    assert!(matches!(target, AttachTarget::UnixSocket { .. }));
+    #[cfg(windows)]
+    let pipe_name = match target {
+        AttachTarget::NamedPipe { path, .. } => path,
+        other => panic!("expected NamedPipe target on Windows, got {other:?}"),
+    };
+
+    let mut child = cmd.spawn().expect("spawn fuic host");
+    let stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    guard.attach_child(child, stdin);
+
+    let ready_line = read_line_with_prefix(&mut stdout, "READY ");
+    let ready: Value =
+        serde_json::from_str(ready_line.trim().strip_prefix("READY ").unwrap()).unwrap();
+    let tcp_addr: SocketAddr = ready["tcp_addr"].as_str().unwrap().parse().unwrap();
+    #[cfg(unix)]
+    assert!(ready["unix_socket"].as_str().is_some());
+    #[cfg(windows)]
+    assert_eq!(ready["named_pipe"].as_str(), Some(pipe_name.as_str()));
+
+    assert!(TcpStream::connect_timeout(&tcp_addr, Duration::from_millis(200)).is_ok());
+    assert!(watch_dir.exists());
+    assert!(journal_dir.exists());
+    #[cfg(unix)]
+    assert!(sock_dir.exists());
+
+    drop(guard);
+
+    assert!(!watch_dir.exists());
+    assert!(!journal_dir.exists());
+    #[cfg(unix)]
+    assert!(!sock_dir.exists());
+    #[cfg(windows)]
+    assert!(forma_ax::connect_named_pipe(&pipe_name, Duration::from_millis(150)).is_err());
+    assert!(TcpStream::connect_timeout(&tcp_addr, Duration::from_millis(200)).is_err());
 }

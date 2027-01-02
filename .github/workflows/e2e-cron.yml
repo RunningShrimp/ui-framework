@@ -67,24 +67,199 @@ jobs:
             target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm \
             --target web --out-dir examples/forma-shell-web-demo/pkg
 
-      - name: serve demo
-        run: |
-          python3 -m http.server 8080 --directory examples/forma-shell-web-demo &
-          sleep 1
-
-      - name: start chrome
-        run: |
-          google-chrome --headless=new --disable-gpu --no-first-run \
-            --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-e2e about:blank &
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9222/json/version >/dev/null; then break; fi
-            sleep 1
-          done
-
-      - name: e2e
+      - name: serve demo, probe webgl/webgpu adapter & run chrome cdp e2e
         env:
           E2E_SCREENSHOT: tests/e2e/out/screenshot.png
-        run: node tests/e2e/e2e.mjs
+          EXPECT_BACKEND: "webgpu,webgl2"
+        run: |
+          set -euo pipefail
+          CHROME_PROFILE="$(mktemp -d "${TMPDIR:-/tmp}/chrome-e2e.XXXXXX")"
+          CHROME_LOG="$(mktemp "${TMPDIR:-/tmp}/chrome-e2e-log.XXXXXX")"
+          SERVER_PID=""
+          CHROME_PID=""
+
+          cleanup() {
+            local status=$?
+            if [ -n "$CHROME_PID" ]; then
+              kill "$CHROME_PID" 2>/dev/null || true
+              wait "$CHROME_PID" 2>/dev/null || true
+            fi
+            if [ -n "$SERVER_PID" ]; then
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            if [ "$status" -ne 0 ] && [ -f "$CHROME_LOG" ]; then
+              echo "--- chrome.log ---" >&2
+              tail -n 60 "$CHROME_LOG" >&2 || true
+            fi
+            rm -rf "$CHROME_PROFILE" "$CHROME_LOG"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/forma-shell-web-demo >/dev/null 2>&1 &
+          SERVER_PID=$!
+          server_ready=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: static HTTP server exited prematurely" >&2
+              exit 1
+            fi
+            if curl -sf http://127.0.0.1:8080/index.html >/dev/null; then
+              server_ready=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "$server_ready" -ne 1 ]; then
+            echo "ERROR: static HTTP server did not become ready on 127.0.0.1:8080" >&2
+            exit 1
+          fi
+
+          # Aligned with scripts/check-web-e2e.sh:330 (SwiftShader WebGL under headless ANGLE).
+          google-chrome \
+            --headless=new \
+            --no-sandbox \
+            --no-first-run \
+            --no-default-browser-check \
+            --disable-background-networking \
+            --disable-gpu \
+            --enable-unsafe-swiftshader \
+            --use-gl=angle \
+            --use-angle=swiftshader-webgl \
+            --remote-debugging-address=127.0.0.1 \
+            --remote-debugging-port=9222 \
+            --user-data-dir="$CHROME_PROFILE" \
+            about:blank >"$CHROME_LOG" 2>&1 &
+          CHROME_PID=$!
+          chrome_ready=0
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+              echo "ERROR: headless Chrome exited prematurely" >&2
+              exit 1
+            fi
+            if curl -sf http://127.0.0.1:9222/json/version >/dev/null; then
+              chrome_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$chrome_ready" -ne 1 ]; then
+            echo "ERROR: headless Chrome CDP did not become ready on 127.0.0.1:9222" >&2
+            exit 1
+          fi
+
+          # Explicit real WebGL2 / WebGPU adapter creation probe (replaces bare ! grep --disable-gpu).
+          node --input-type=module <<'JS'
+          const cdpPort = 9222;
+          const timeoutMs = 15000;
+          let ws;
+          let targetId;
+          let nextId = 1;
+          const pending = new Map();
+
+          function send(method, params = {}, sessionId = undefined) {
+            const id = nextId++;
+            const payload = { id, method, params };
+            if (sessionId) payload.sessionId = sessionId;
+            ws.send(JSON.stringify(payload));
+            return new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                if (pending.has(id)) {
+                  pending.delete(id);
+                  reject(new Error(`CDP ${method} timed out (${timeoutMs}ms)`));
+                }
+              }, timeoutMs);
+              pending.set(id, {
+                resolve: (v) => { clearTimeout(timer); resolve(v); },
+                reject: (e) => { clearTimeout(timer); reject(e); },
+              });
+            });
+          }
+
+          try {
+            const ver = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
+            if (!ver.ok) throw new Error(`CDP /json/version HTTP ${ver.status}`);
+            const { webSocketDebuggerUrl } = await ver.json();
+            ws = new WebSocket(webSocketDebuggerUrl);
+            await new Promise((resolve, reject) => {
+              ws.onopen = resolve;
+              ws.onerror = (ev) => reject(new Error(`CDP WebSocket error: ${ev.message ?? ev}`));
+            });
+            ws.onmessage = (ev) => {
+              const msg = JSON.parse(ev.data);
+              if (msg.id && pending.has(msg.id)) {
+                const { resolve, reject } = pending.get(msg.id);
+                pending.delete(msg.id);
+                if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
+                else resolve(msg.result);
+              }
+            };
+            ({ targetId } = await send("Target.createTarget", { url: "about:blank" }));
+            const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+            const evalRes = await send(
+              "Runtime.evaluate",
+              {
+                expression: `(async () => {
+                  const canvas = document.createElement("canvas");
+                  canvas.width = 64;
+                  canvas.height = 64;
+                  const webgl2 = { ok: false, renderer: null, unmaskedRenderer: null, version: null, error: null };
+                  try {
+                    const gl = canvas.getContext("webgl2");
+                    if (gl) {
+                      webgl2.ok = true;
+                      webgl2.renderer = gl.getParameter(gl.RENDERER);
+                      webgl2.version = gl.getParameter(gl.VERSION);
+                      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+                      if (dbg) webgl2.unmaskedRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+                    } else {
+                      webgl2.error = "getContext('webgl2') returned null";
+                    }
+                  } catch (e) {
+                    webgl2.error = String(e);
+                  }
+                  const webgpu = { hasNavigatorGpu: Boolean(navigator.gpu), ok: false, info: null, error: null };
+                  if (navigator.gpu) {
+                    try {
+                      const adapter = await navigator.gpu.requestAdapter();
+                      if (adapter) {
+                        webgpu.ok = true;
+                        const info = adapter.info ?? (typeof adapter.requestAdapterInfo === "function" ? await adapter.requestAdapterInfo() : null);
+                        webgpu.info = info ? { vendor: info.vendor ?? "", architecture: info.architecture ?? "", device: info.device ?? "", description: info.description ?? "" } : {};
+                      } else {
+                        webgpu.error = "requestAdapter() returned null";
+                      }
+                    } catch (e) {
+                      webgpu.error = String(e);
+                    }
+                  }
+                  return { webgl2, webgpu };
+                })()`,
+                awaitPromise: true,
+                returnByValue: true,
+              },
+              sessionId,
+            );
+            if (evalRes.exceptionDetails) {
+              throw new Error(`adapter probe exception: ${evalRes.exceptionDetails.text}`);
+            }
+            const report = evalRes.result.value;
+            console.log(`ADAPTER_PROBE ${JSON.stringify(report)}`);
+            if (!report?.webgl2?.ok && !report?.webgpu?.ok) {
+              throw new Error(`neither WebGL2 context nor WebGPU adapter could be created: ${JSON.stringify(report)}`);
+            }
+          } finally {
+            if (targetId && ws?.readyState === WebSocket.OPEN) {
+              await send("Target.closeTarget", { targetId }).catch(() => {});
+            }
+            ws?.close();
+          }
+          JS
+
+          mkdir -p tests/e2e/out
+          node tests/e2e/e2e.mjs
 
       - name: upload screenshot
         if: always()
@@ -92,4 +267,4 @@ jobs:
         with:
           name: e2e-screenshot
           path: tests/e2e/out/screenshot.png
-          if-no-files-found: ignore
+          if-no-files-found: error

@@ -4,7 +4,9 @@ import android.app.Activity;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -53,6 +55,7 @@ final class FormaFoldTracker {
             if (loader == null) {
                 loader = activity.getClassLoader();
             }
+            final WeakReference<Activity> activityRef = new WeakReference<>(activity);
             Object proxy = Proxy.newProxyInstance(
                     loader,
                     new Class<?>[] {consumerClass},
@@ -71,7 +74,14 @@ final class FormaFoldTracker {
                                         + Integer.toHexString(System.identityHashCode(proxyObj));
                             }
                             if ("accept".equals(name) && args != null && args.length == 1 && args[0] != null) {
-                                handleLayoutInfo(args[0], getDisplayFeatures, foldingClass, getState, getBounds, safeDensity);
+                                float currentDensity = readCurrentDensity(activityRef.get(), safeDensity);
+                                handleLayoutInfo(
+                                        args[0],
+                                        getDisplayFeatures,
+                                        foldingClass,
+                                        getState,
+                                        getBounds,
+                                        currentDensity);
                             }
                             return null;
                         }
@@ -143,6 +153,16 @@ final class FormaFoldTracker {
         } catch (IllegalAccessException | InvocationTargetException | LinkageError | SecurityException ignored) {
             Log.w(TAG, "failed reading FoldingFeature posture");
         }
+    }
+
+    private static float readCurrentDensity(Activity activity, float fallback) {
+        if (activity != null && activity.getResources() != null) {
+            DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+            if (dm != null && Float.isFinite(dm.density) && dm.density > 0.0f) {
+                return dm.density;
+            }
+        }
+        return Float.isFinite(fallback) && fallback > 0.0f ? fallback : 1.0f;
     }
 
     private static float toNonNegativeDp(int px, float density) {

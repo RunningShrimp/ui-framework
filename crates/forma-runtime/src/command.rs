@@ -94,7 +94,7 @@ struct CommandEntry {
 
 /// 统一命令注册表:集中管理命令元数据与 HITL 闸门。
 pub struct CommandRegistry {
-    entries: BTreeMap<CommandId, CommandEntry>,
+    entries: Vec<(CommandId, CommandEntry)>,
     order: Vec<CommandId>,
 }
 
@@ -110,7 +110,7 @@ impl CommandRegistry {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
             order: Vec::new(),
         }
     }
@@ -124,21 +124,24 @@ impl CommandRegistry {
         spec: CommandSpec,
         handler: impl CommandHandler,
     ) -> Result<(), FormaError> {
-        if self.entries.contains_key(&spec.id) {
+        let id = spec.id;
+        let Err(idx) = self.entries.binary_search_by_key(&id.0, |(k, _)| k.0) else {
             return Err(FormaError::InvalidOperation {
                 reason: format!(
                     "command '{}' (id={}) already registered",
                     spec.name, spec.id.0
                 ),
             });
-        }
-        let id = spec.id;
+        };
         self.entries.insert(
-            id,
-            CommandEntry {
-                spec,
-                handler: Box::new(handler),
-            },
+            idx,
+            (
+                id,
+                CommandEntry {
+                    spec,
+                    handler: Box::new(handler),
+                },
+            ),
         );
         self.order.push(id);
         Ok(())
@@ -146,21 +149,23 @@ impl CommandRegistry {
 
     /// 注销指定命令并清理其在顺序列表中的记录。
     pub fn unregister(&mut self, id: &CommandId) -> bool {
-        if self.entries.remove(id).is_none() {
+        let Ok(idx) = self.entries.binary_search_by_key(&id.0, |(k, _)| k.0) else {
             return false;
-        }
+        };
+        self.entries.remove(idx);
         self.order.retain(|existing| existing != id);
         true
     }
 
     /// 查询命令当前是否可用。
     pub fn is_enabled(&self, id: &CommandId, ctx: &ReactiveContext) -> Result<bool, FormaError> {
-        let entry = self
+        let idx = self
             .entries
-            .get(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
+            .binary_search_by_key(&id.0, |(k, _)| k.0)
+            .map_err(|_| FormaError::InvalidOperation {
                 reason: format!("command id={} not found", id.0),
             })?;
+        let entry = &self.entries[idx].1;
         match &entry.spec.enabled {
             Some(memo) => memo.get(ctx),
             None => Ok(true),
@@ -211,12 +216,13 @@ impl CommandRegistry {
         cmd_ctx: CommandContext,
         ledger: Option<&mut HitlLedger>,
     ) -> Result<PayloadValue, FormaError> {
-        let entry = self
+        let idx = self
             .entries
-            .get_mut(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
+            .binary_search_by_key(&id.0, |(k, _)| k.0)
+            .map_err(|_| FormaError::InvalidOperation {
                 reason: format!("command id={} not found", id.0),
             })?;
+        let entry = &mut self.entries[idx].1;
 
         if entry.spec.risk_tier == RiskTier::Destructive {
             let Some(ledger) = ledger else {
