@@ -773,7 +773,13 @@ pub fn bake_gradient_row(stops: &[(f32, [u8; 4])], out_row: &mut [u8]) {
         .filter(|(t, _)| t.is_finite())
         .map(|&(t, c)| (t.clamp(0.0, 1.0), c))
         .collect();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 1..sorted.len() {
+        let mut j = i;
+        while j > 0 && sorted[j - 1].0.total_cmp(&sorted[j].0).is_gt() {
+            sorted.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     if sorted.is_empty() {
         for px in out_row.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             *px = [0, 0, 0, 0];

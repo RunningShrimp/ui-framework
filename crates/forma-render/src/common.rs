@@ -131,7 +131,13 @@ pub(crate) fn build_peniko_gradient(paint: &Paint) -> Option<Gradient> {
                 color: to_color(rgba).into(),
             })
             .collect();
-        out.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        for i in 1..out.len() {
+            let mut j = i;
+            while j > 0 && out[j - 1].offset.total_cmp(&out[j].offset).is_gt() {
+                out.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         out
     };
     match paint {

@@ -47,7 +47,7 @@ pub use web_surface::WebSurface;
 pub use aria_mirror::{AriaMirrorNode, build_aria_mirror, role_to_aria};
 pub use clipboard_dnd::{WebClipboardDndState, normalize_web_drop_uris};
 pub use fuic_host::FuicWebHost;
-pub use navigation::{WebNavigationHost, normalize_route};
+pub use navigation::{RouteSubscription, WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 use std::cell::RefCell;
@@ -854,6 +854,110 @@ pub fn format_ime_input_style(
     (key, style)
 }
 
+/// Format a `matchMedia` resolution query for the sanitized `devicePixelRatio`
+/// (`SPEC-V6-05-R4`, `PG-07`).
+#[must_use]
+pub fn format_resolution_media_query(dpr: f64) -> String {
+    let clamped = sanitize_dpr(dpr);
+    let scaled = (clamped * 10_000.0).round() as u32;
+    let mut out = String::with_capacity(28);
+    out.push_str("(resolution: ");
+    push_u32_decimal(&mut out, scaled / 10_000);
+    let mut frac = scaled % 10_000;
+    if frac > 0 {
+        out.push('.');
+        let mut div = 1_000u32;
+        while frac > 0 && div > 0 {
+            out.push(char::from(b'0' + (frac / div) as u8));
+            frac %= div;
+            div /= 10;
+        }
+    }
+    out.push_str("dppx)");
+    out
+}
+
+fn push_u32_decimal(out: &mut String, mut val: u32) {
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
+    while val > 0 {
+        buf[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(char::from(buf[len]));
+    }
+}
+
+/// Tracks canvas CSS size and sanitized DPR for `ResizeObserver` and
+/// `matchMedia('(resolution: ...dppx)')` callbacks (`SPEC-V6-05-R4`, `PG-07`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WebSurfaceMetrics {
+    width: u32,
+    height: u32,
+    dpr: f64,
+}
+
+impl WebSurfaceMetrics {
+    /// Construct initial sanitized surface metrics (width/height clamped to `>= 1`).
+    #[must_use]
+    pub const fn new(width: u32, height: u32, raw_dpr: f64) -> Self {
+        Self {
+            width: if width == 0 { 1 } else { width },
+            height: if height == 0 { 1 } else { height },
+            dpr: sanitize_dpr(raw_dpr),
+        }
+    }
+
+    /// Update dimensions and DPR from `ResizeObserver` or `window resize`, emitting
+    /// `ShellEvent::Resized` only when size or DPR changed.
+    pub fn on_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        raw_dpr: f64,
+    ) -> Option<forma_runtime::ShellEvent> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let d = sanitize_dpr(raw_dpr);
+        if w == self.width && h == self.height && (d - self.dpr).abs() <= f64::EPSILON {
+            return None;
+        }
+        self.width = w;
+        self.height = h;
+        self.dpr = d;
+        Some(forma_runtime::ShellEvent::Resized {
+            id: forma_runtime::WindowId(1),
+            width: w,
+            height: h,
+            scale_factor: d as f32,
+        })
+    }
+
+    /// Update DPR from `matchMedia('(resolution: ...dppx)')`, emitting
+    /// `(ShellEvent::ScaleChanged, next_query)` when DPR changed.
+    pub fn on_dpr_change(&mut self, raw_dpr: f64) -> Option<(forma_runtime::ShellEvent, String)> {
+        let d = sanitize_dpr(raw_dpr);
+        if (d - self.dpr).abs() <= f64::EPSILON {
+            return None;
+        }
+        self.dpr = d;
+        Some((
+            forma_runtime::ShellEvent::ScaleChanged {
+                id: forma_runtime::WindowId(1),
+                scale_factor: d as f32,
+            },
+            format_resolution_media_query(d),
+        ))
+    }
+}
+
 /// 由逻辑窗口尺寸与 `devicePixelRatio` 计算画布后备像素尺寸。
 ///
 /// - `dpr` 收敛到 `[1.0, 4.0]`(低于 1 无意义,高于 4 只烧内存);
@@ -1478,5 +1582,66 @@ mod tests {
             }
             assert_eq!(drops.get(), 12);
         }
+    }
+
+    #[test]
+    fn web_resize_observer_dpr() {
+        use forma_runtime::{ShellEvent, WindowId};
+
+        assert_eq!(
+            super::format_resolution_media_query(1.0),
+            "(resolution: 1dppx)"
+        );
+        assert_eq!(
+            super::format_resolution_media_query(1.5),
+            "(resolution: 1.5dppx)"
+        );
+        assert_eq!(
+            super::format_resolution_media_query(2.0),
+            "(resolution: 2dppx)"
+        );
+        assert_eq!(
+            super::format_resolution_media_query(f64::NAN),
+            "(resolution: 1dppx)"
+        );
+        assert_eq!(
+            super::format_resolution_media_query(8.0),
+            "(resolution: 4dppx)"
+        );
+
+        let mut metrics = super::WebSurfaceMetrics::new(800, 600, 1.0);
+        assert_eq!(metrics.on_resize(800, 600, 1.0), None);
+        assert_eq!(
+            metrics.on_resize(1024, 600, 1.0),
+            Some(ShellEvent::Resized {
+                id: WindowId(1),
+                width: 1024,
+                height: 600,
+                scale_factor: 1.0,
+            })
+        );
+        // Constant logical size with monitor DPR jump emits ScaleChanged and re-arms media query.
+        assert_eq!(metrics.on_dpr_change(1.0), None);
+        assert_eq!(
+            metrics.on_dpr_change(2.0),
+            Some((
+                ShellEvent::ScaleChanged {
+                    id: WindowId(1),
+                    scale_factor: 2.0,
+                },
+                String::from("(resolution: 2dppx)"),
+            ))
+        );
+        assert_eq!(metrics.on_dpr_change(2.0), None);
+        assert_eq!(
+            metrics.on_dpr_change(1.5),
+            Some((
+                ShellEvent::ScaleChanged {
+                    id: WindowId(1),
+                    scale_factor: 1.5,
+                },
+                String::from("(resolution: 1.5dppx)"),
+            ))
+        );
     }
 }

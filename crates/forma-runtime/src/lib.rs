@@ -60,7 +60,7 @@ pub use forma_design::{
 };
 pub use forma_kernel::{FoldPosture, FoldState, RenderBackend};
 pub use forma_layout::{LeafSpan, LeafTextDirection, LengthPercentageAuto, Point, Position, Size};
-pub use forma_text::GlyphRenderConfig;
+pub use forma_text::{CaretAffinity, GlyphRenderConfig};
 pub use headless::HeadlessShell;
 pub use hitl::{
     ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_OUTSTANDING_APPROVALS,

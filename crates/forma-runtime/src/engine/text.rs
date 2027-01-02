@@ -1267,6 +1267,11 @@ impl FrameEngine {
                 1.0
             };
             let span_specs = text_spans_at_scale(leaf, text_scale);
+            let locale = leaf
+                .locale
+                .as_deref()
+                .and_then(super::normalize_posix_locale)
+                .unwrap_or_else(|| super::normalize_posix_locale(&self.locale).unwrap_or_default());
             let key = GlyphCacheKey {
                 content: leaf.content.clone(),
                 font_size_bits: leaf.font_size.to_bits(),
@@ -1283,6 +1288,8 @@ impl FrameEngine {
                 x_bits: x.to_bits(),
                 y_bits: y.to_bits(),
                 available_bits: available.to_bits(),
+                direction: leaf.direction,
+                locale,
             };
             if self.editor.glyph_keys.get(node) == Some(&key) {
                 self.editor.glyph_cache_hits = self.editor.glyph_cache_hits.saturating_add(1);
@@ -1698,7 +1705,6 @@ impl FrameEngine {
     }
     /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x` 与视觉 BiDi+ZWJ `ArrowLeft`/`ArrowRight`)。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
         if matches!(key, Key::ArrowLeft | Key::ArrowRight)
             && let Some(leaf) = self.scene.leaf_texts.get(node).cloned()
             && !leaf.content.is_empty()

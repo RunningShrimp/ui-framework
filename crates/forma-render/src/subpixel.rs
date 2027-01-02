@@ -653,4 +653,75 @@ mod tests {
             "zero-coverage translucent pixel at bounds corner must remain bit-exact"
         );
     }
+
+    #[test]
+    fn subpixel_order_wired() {
+        let font_bytes = include_bytes!("../../forma-text/assets/NotoSans-Regular.ttf");
+        let font_id = 99u64;
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 40.0,
+                    },
+                    rgba: [255, 255, 255, 255],
+                    clip: None,
+                },
+                SceneItem::GlyphRun {
+                    run: GlyphRunData {
+                        font_id,
+                        font_index: 0,
+                        font_size: 20.0,
+                        rgba: [0, 0, 0, 255],
+                        is_color: false,
+                        variations: Vec::new(),
+                        glyphs: vec![PositionedGlyph {
+                            glyph_id: 36,
+                            x: 12.0,
+                            y: 28.0,
+                        }],
+                    },
+                    bounds: Rect {
+                        x: 8.0,
+                        y: 6.0,
+                        width: 40.0,
+                        height: 30.0,
+                    },
+                    clip: None,
+                },
+            ],
+        };
+
+        let mut gray = CpuBackend::new(64, 40);
+        assert_eq!(gray.subpixel_order(), SubpixelOrder::Grayscale);
+        gray.register_font_bytes(font_id, std::sync::Arc::from(&font_bytes[..]))
+            .unwrap();
+        gray.submit_frame(&frame).unwrap();
+
+        let mut rgb = CpuBackend::new(64, 40);
+        rgb.set_subpixel_order(SubpixelOrder::Rgb);
+        assert_eq!(rgb.subpixel_order(), SubpixelOrder::Rgb);
+        rgb.register_font_bytes(font_id, std::sync::Arc::from(&font_bytes[..]))
+            .unwrap();
+        rgb.submit_frame(&frame).unwrap();
+
+        let mut bgr = CpuBackend::new(64, 40);
+        bgr.set_subpixel_order(SubpixelOrder::Bgr);
+        assert_eq!(bgr.subpixel_order(), SubpixelOrder::Bgr);
+        bgr.register_font_bytes(font_id, std::sync::Arc::from(&font_bytes[..]))
+            .unwrap();
+        bgr.submit_frame(&frame).unwrap();
+
+        let g_buf = gray.readback_rgba(None).unwrap();
+        let r_buf = rgb.readback_rgba(None).unwrap();
+        let b_buf = bgr.readback_rgba(None).unwrap();
+        assert_ne!(g_buf.rgba, r_buf.rgba);
+        assert_ne!(r_buf.rgba, b_buf.rgba);
+        assert!(r_buf.rgba.as_chunks::<4>().0.iter().any(|p| p[0] != p[2]));
+        assert!(b_buf.rgba.as_chunks::<4>().0.iter().any(|p| p[0] != p[2]));
+    }
 }

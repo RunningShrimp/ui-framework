@@ -503,14 +503,21 @@ fn start_impl() -> Result<(), JsValue> {
     Ok(())
 }
 
+fn current_demo() -> Result<Rc<RefCell<Demo>>, JsValue> {
+    DEMO.with(|d| d.borrow().clone())
+        .ok_or_else(|| JsValue::from_str("demo 未初始化"))
+}
+
 /// 异步协商 `#stage` 渲染后端（`WebGPU` → `WebGL2` → 原生 DPR `Canvas2d`）并提交首帧。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn negotiate_backend() -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, reject| {
-        let demo_rc = DEMO.with(|d| d.borrow().clone());
-        let Some(demo_rc) = demo_rc else {
-            let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("demo 未初始化"));
-            return;
+        let demo_rc = match current_demo() {
+            Ok(demo) => demo,
+            Err(e) => {
+                let _ = reject.call1(&JsValue::UNDEFINED, &e);
+                return;
+            }
         };
         let target_opt = match demo_rc.try_borrow_mut() {
             Ok(mut d) => d.target.take(),
@@ -574,102 +581,78 @@ pub fn negotiate_backend() -> js_sys::Promise {
 /// 宿主每帧调用:消费输入/IME 事件 → 按需渲染 Workbench 并同步 ARIA 与 URL hash。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn tick() -> Result<(), JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => demo.borrow_mut().frame().map_err(err),
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    demo.borrow_mut().frame().map_err(err)
 }
 
 /// 动态注册外部字体字节到 Workbench 壳层与隔离预览引擎,并标记下一帧重绘。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn register_font_bytes(bytes: &[u8]) -> Result<(), JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => {
-            let mut demo = demo.borrow_mut();
-            demo.app.register_font_bytes(bytes.to_vec()).map_err(err)?;
-            demo.dirty = true;
-            Ok(())
-        }
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    let mut demo = demo.borrow_mut();
+    demo.app.register_font_bytes(bytes.to_vec()).map_err(err)?;
+    demo.dirty = true;
+    Ok(())
 }
 
 /// 调试探针:返回当前 `WorkbenchApp::router_hash()`。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_hash() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(demo.borrow().app.router_hash()),
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    Ok(demo.borrow().app.router_hash())
 }
 
 /// 调试探针:返回指定 shell action 的逻辑坐标中心 `"x,y"`,找不到返回 `""`。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_action_center(name: &str) -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(match demo.borrow().app.action_center(name) {
-            Some((x, y)) => format!("{x:.2},{y:.2}"),
-            None => String::new(),
-        }),
-        None => Err(JsValue::from_str("demo 未初始化")),
+    let demo = current_demo()?;
+    Ok(match demo.borrow().app.action_center(name) {
+        Some((x, y)) => format!("{x:.2},{y:.2}"),
+        None => String::new(),
     })
 }
 
 /// 调试探针:返回首个已挂载 `Role::TextInput` 的逻辑坐标中心 `"x,y"`,找不到返回 `""`。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_text_input_center() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(match demo.borrow().app.text_input_center() {
-            Some((x, y)) => format!("{x:.2},{y:.2}"),
-            None => String::new(),
-        }),
-        None => Err(JsValue::from_str("demo 未初始化")),
+    let demo = current_demo()?;
+    Ok(match demo.borrow().app.text_input_center() {
+        Some((x, y)) => format!("{x:.2},{y:.2}"),
+        None => String::new(),
     })
 }
 
 /// 调试探针:返回 shell AX 树节点数。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_ax_count() -> Result<u32, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => {
-            Ok(u32::try_from(demo.borrow().app.shell_ax().entries().count()).unwrap_or(u32::MAX))
-        }
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    Ok(u32::try_from(demo.borrow().app.shell_ax().entries().count()).unwrap_or(u32::MAX))
 }
 
 /// 调试探针:返回当前目录搜索框查询文本。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_search_query() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(demo.borrow().search_query.clone()),
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    Ok(demo.borrow().search_query.clone())
 }
 
 /// 调试探针:直接设置目录搜索框查询文本(用于验证后复位)。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_set_search_query(query: &str) -> Result<(), JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => {
-            let mut demo = demo.borrow_mut();
-            demo.search_query = query.to_owned();
-            demo.preedit.clear();
-            demo.app.set_search_query(query).map_err(err)?;
-            demo.dirty = true;
-            demo.frame().map_err(err)
-        }
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    let mut demo = demo.borrow_mut();
+    demo.search_query = query.to_owned();
+    demo.preedit.clear();
+    demo.app.set_search_query(query).map_err(err)?;
+    demo.dirty = true;
+    demo.frame().map_err(err)
 }
 
 /// 调试探针:返回尚未消费的壳事件数。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_queued() -> Result<u32, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(demo.borrow().surface.queued_event_count()),
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    Ok(demo.borrow().surface.queued_event_count())
 }
 
 fn format_present_stats(d: &Demo) -> String {
@@ -716,129 +699,123 @@ fn format_present_stats(d: &Demo) -> String {
 /// 调试探针:返回帧跳过/提交统计及 `WebPresentCounters`(JSON)。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_present_stats() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => Ok(format_present_stats(&demo.borrow())),
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    Ok(format_present_stats(&demo.borrow()))
 }
 
 /// 调试探针:在隔离的两帧 `SceneDirect` 序列中验证局部 `damage`、`BackdropBlur` 与 `WideRect` 遥测。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_probe_scene_effects() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => {
-            let mut d = demo.borrow_mut();
-            let supports_direct = d
-                .target
-                .as_ref()
-                .is_some_and(PresentTarget::supports_scene_direct);
-            if !supports_direct {
-                return Err(JsValue::from_str("scene_direct unsupported"));
-            }
-            let viewport = Size {
+    let demo = current_demo()?;
+    let mut d = demo.borrow_mut();
+    let supports_direct = d
+        .target
+        .as_ref()
+        .is_some_and(PresentTarget::supports_scene_direct);
+    if !supports_direct {
+        return Err(JsValue::from_str("scene_direct unsupported"));
+    }
+    let viewport = Size {
+        width: VIEWPORT_WIDTH as f32,
+        height: VIEWPORT_HEIGHT as f32,
+    };
+    let dpr = d.dpr;
+    let base = RecordedSceneFrame {
+        frame_index: 1,
+        items: vec![SceneItem::WideRect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
                 width: VIEWPORT_WIDTH as f32,
                 height: VIEWPORT_HEIGHT as f32,
-            };
-            let dpr = d.dpr;
-            let base = RecordedSceneFrame {
-                frame_index: 1,
-                items: vec![SceneItem::WideRect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: VIEWPORT_WIDTH as f32,
-                        height: VIEWPORT_HEIGHT as f32,
-                    },
-                    radii: [0.0; 4],
-                    color: WideColor {
-                        space: ColorSpace::Srgb,
-                        r: 0.94,
-                        g: 0.95,
-                        b: 0.97,
-                        alpha: 1.0,
-                    },
-                    clip: None,
-                }],
-            };
-            let fx = RecordedSceneFrame {
-                frame_index: 2,
-                items: vec![
-                    SceneItem::BackdropBlur {
-                        rect: Rect {
-                            x: 20.0,
-                            y: 20.0,
-                            width: 80.0,
-                            height: 40.0,
-                        },
-                        radii: [8.0; 4],
-                        sigma: 6.0,
-                        tint: [255, 255, 255, 128],
-                        clip: None,
-                    },
-                    SceneItem::WideRect {
-                        rect: Rect {
-                            x: 24.0,
-                            y: 24.0,
-                            width: 60.0,
-                            height: 30.0,
-                        },
-                        radii: [4.0; 4],
-                        color: WideColor {
-                            space: ColorSpace::ExtendedLinear,
-                            r: 1.35,
-                            g: 0.25,
-                            b: 0.05,
-                            alpha: 0.9,
-                        },
-                        clip: None,
-                    },
-                ],
-            };
-            let mut partial_inc = 0u64;
-            let demo_ref = &mut *d;
-            if let Some(target) = demo_ref.target.as_mut() {
-                demo_ref
-                    .app
-                    .sync_shell_fonts_to_target(target)
-                    .map_err(err)?;
-                let _ = target
-                    .present_frame(
-                        WindowId(1),
-                        PresentFrame::SceneDirect {
-                            scene: Arc::new(base),
-                            damage: Vec::new(),
-                            viewport,
-                            scale_factor: dpr,
-                        },
-                    )
-                    .map_err(err)?;
-                let outcome = target
-                    .present_frame(
-                        WindowId(1),
-                        PresentFrame::SceneDirect {
-                            scene: Arc::new(fx),
-                            damage: vec![Rect {
-                                x: 16.0,
-                                y: 16.0,
-                                width: 128.0,
-                                height: 96.0,
-                            }],
-                            viewport,
-                            scale_factor: dpr,
-                        },
-                    )
-                    .map_err(err)?;
-                if matches!(outcome, PresentOutcome::PresentedPartial { .. }) {
-                    partial_inc = 1;
-                }
-                d.last_counters = target.present_counters();
-            }
-            d.partial_frames = d.partial_frames.saturating_add(partial_inc);
-            d.dirty = true;
-            Ok(format_present_stats(&d))
+            },
+            radii: [0.0; 4],
+            color: WideColor {
+                space: ColorSpace::Srgb,
+                r: 0.94,
+                g: 0.95,
+                b: 0.97,
+                alpha: 1.0,
+            },
+            clip: None,
+        }],
+    };
+    let fx = RecordedSceneFrame {
+        frame_index: 2,
+        items: vec![
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 20.0,
+                    y: 20.0,
+                    width: 80.0,
+                    height: 40.0,
+                },
+                radii: [8.0; 4],
+                sigma: 6.0,
+                tint: [255, 255, 255, 128],
+                clip: None,
+            },
+            SceneItem::WideRect {
+                rect: Rect {
+                    x: 24.0,
+                    y: 24.0,
+                    width: 60.0,
+                    height: 30.0,
+                },
+                radii: [4.0; 4],
+                color: WideColor {
+                    space: ColorSpace::ExtendedLinear,
+                    r: 1.35,
+                    g: 0.25,
+                    b: 0.05,
+                    alpha: 0.9,
+                },
+                clip: None,
+            },
+        ],
+    };
+    let mut partial_inc = 0u64;
+    let demo_ref = &mut *d;
+    if let Some(target) = demo_ref.target.as_mut() {
+        demo_ref
+            .app
+            .sync_shell_fonts_to_target(target)
+            .map_err(err)?;
+        let _ = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::SceneDirect {
+                    scene: Arc::new(base),
+                    damage: Vec::new(),
+                    viewport,
+                    scale_factor: dpr,
+                },
+            )
+            .map_err(err)?;
+        let outcome = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::SceneDirect {
+                    scene: Arc::new(fx),
+                    damage: vec![Rect {
+                        x: 16.0,
+                        y: 16.0,
+                        width: 128.0,
+                        height: 96.0,
+                    }],
+                    viewport,
+                    scale_factor: dpr,
+                },
+            )
+            .map_err(err)?;
+        if matches!(outcome, PresentOutcome::PresentedPartial { .. }) {
+            partial_inc = 1;
         }
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+        d.last_counters = target.present_counters();
+    }
+    d.partial_frames = d.partial_frames.saturating_add(partial_inc);
+    d.dirty = true;
+    Ok(format_present_stats(&d))
 }
 
 type SharedWorkerPool = Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>;
@@ -937,66 +914,57 @@ pub fn debug_worker_smoke(mode: &str) -> js_sys::Promise {
 /// 调试探针:返回 Workbench 运行态快照(JSON)。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_stats() -> Result<String, JsValue> {
-    DEMO.with(|d| match d.borrow().as_ref() {
-        Some(demo) => {
-            let d = demo.borrow();
-            let preview = d.app.preview();
-            let addons = preview.addons();
-            let ax_count = d.app.shell_ax().entries().count();
-            let pixel_buffer_bytes = u64::from(d.backing_w)
-                .saturating_mul(u64::from(d.backing_h))
-                .saturating_mul(4);
-            let (
-                context_lost,
-                context_restored_count,
-                context_loss_message,
-                implicit_cpu,
-                last_err,
-            ) = match d.target.as_ref() {
-                Some(target) => (
-                    target.is_context_lost(),
-                    target.context_restored_count(),
-                    target.last_context_loss_message(),
-                    target.implicit_canvas2d_from_cpu(),
-                    target.last_negotiation_error().unwrap_or(""),
-                ),
-                None => (
-                    d.context_lost,
-                    d.context_restored_count,
-                    d.context_loss_message.clone(),
-                    false,
-                    "",
-                ),
-            };
-            Ok(format!(
-                "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"implicit_canvas2d_from_cpu\":{},\"last_negotiation_error\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
-                preview.instance_id(),
-                json_escape(&preview.active_case().id),
-                json_escape(addons.theme.slug()),
-                json_escape(addons.brand.slug()),
-                d.app.mobile_tab(),
-                d.app.command_palette_open(),
-                json_escape(&d.search_query),
-                json_escape(&d.preedit),
-                ax_count,
-                VIEWPORT_WIDTH,
-                VIEWPORT_HEIGHT,
-                d.backing_w,
-                d.backing_h,
-                d.last_tick_ms,
-                json_escape(&d.app.router_hash()),
-                d.active_backend.as_str(),
-                d.dpr,
-                context_lost,
-                context_restored_count,
-                json_escape(&context_loss_message),
-                implicit_cpu,
-                json_escape(last_err),
-                pixel_buffer_bytes,
-            ))
-        }
-        None => Err(JsValue::from_str("demo 未初始化")),
-    })
+    let demo = current_demo()?;
+    let d = demo.borrow();
+    let preview = d.app.preview();
+    let addons = preview.addons();
+    let ax_count = d.app.shell_ax().entries().count();
+    let pixel_buffer_bytes = u64::from(d.backing_w)
+        .saturating_mul(u64::from(d.backing_h))
+        .saturating_mul(4);
+    let (context_lost, context_restored_count, context_loss_message, implicit_cpu, last_err) =
+        match d.target.as_ref() {
+            Some(target) => (
+                target.is_context_lost(),
+                target.context_restored_count(),
+                target.last_context_loss_message(),
+                target.implicit_canvas2d_from_cpu(),
+                target.last_negotiation_error().unwrap_or(""),
+            ),
+            None => (
+                d.context_lost,
+                d.context_restored_count,
+                d.context_loss_message.clone(),
+                false,
+                "",
+            ),
+        };
+    Ok(format!(
+        "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"implicit_canvas2d_from_cpu\":{},\"last_negotiation_error\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
+        preview.instance_id(),
+        json_escape(&preview.active_case().id),
+        json_escape(addons.theme.slug()),
+        json_escape(addons.brand.slug()),
+        d.app.mobile_tab(),
+        d.app.command_palette_open(),
+        json_escape(&d.search_query),
+        json_escape(&d.preedit),
+        ax_count,
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        d.backing_w,
+        d.backing_h,
+        d.last_tick_ms,
+        json_escape(&d.app.router_hash()),
+        d.active_backend.as_str(),
+        d.dpr,
+        context_lost,
+        context_restored_count,
+        json_escape(&context_loss_message),
+        implicit_cpu,
+        json_escape(last_err),
+        pixel_buffer_bytes,
+    ))
 }
 
 fn route_fragment(route: &str) -> Option<&str> {

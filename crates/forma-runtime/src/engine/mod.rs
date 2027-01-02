@@ -896,8 +896,9 @@ impl FrameEngine {
             trimmed.to_owned()
         };
         let next_dir = resolve_layout_direction(&next);
+        let locale_changed = self.locale != next;
         self.locale = next;
-        if self.layout_direction != next_dir {
+        if self.layout_direction != next_dir || locale_changed {
             self.layout_direction = next_dir;
             self.scene.mark_structure_dirty();
         }
@@ -1014,6 +1015,11 @@ impl FrameEngine {
     #[must_use]
     pub fn caret(&self, node: NodeId) -> Option<usize> {
         self.editor.caret.get(node).copied()
+    }
+    /// Query the BiDi caret affinity stored for `node` (`SPEC-V6-05-R3`).
+    #[must_use]
+    pub fn text_caret_affinity(&self, node: NodeId) -> Option<forma_text::CaretAffinity> {
+        self.editor.caret_affinity.get(node).copied()
     }
     /// 查询节点文本选区字节区间。
     #[must_use]

@@ -305,6 +305,34 @@ pub fn query_system_locale() -> String {
     }
 }
 
+/// Query Linux LCD subpixel configuration (`SPEC-V6-05-R3`, `IC-02`).
+///
+/// Checks explicit `FORMA_SUBPIXEL_ORDER` first, then `XFT_RGBA`; when unavailable (or vertical
+/// stripes like `vrgb`/`vbgr`), honestly falls back to `Grayscale` with `fallback_diagnostic = true`.
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn query_display_subpixel_info() -> crate::DisplaySubpixelInfo {
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    let xft_rgba = std::env::var("XFT_RGBA")
+        .ok()
+        .and_then(|v| crate::common::parse_subpixel_order_str(&v));
+    crate::common::resolve_display_subpixel_info(xft_rgba, None, env_val.as_deref())
+}
+
+/// Apply Linux display subpixel configuration (or an explicit override) to a [`forma_render::CpuBackend`].
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub fn configure_cpu_subpixel_order(
+    backend: &mut forma_render::CpuBackend,
+    explicit: Option<forma_render::subpixel::SubpixelOrder>,
+) -> crate::DisplaySubpixelInfo {
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    let xft_rgba = std::env::var("XFT_RGBA")
+        .ok()
+        .and_then(|v| crate::common::parse_subpixel_order_str(&v));
+    let info = crate::common::resolve_display_subpixel_info(xft_rgba, explicit, env_val.as_deref());
+    crate::common::apply_subpixel_order(backend, info)
+}
+
 #[cfg(not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))))]
 mod stub {
     use forma_kernel::FormaError;

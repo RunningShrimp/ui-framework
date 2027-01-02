@@ -1916,6 +1916,19 @@ impl crate::VsyncDriver for Win32VsyncDriver {
     }
 }
 
+/// Map Win32 `FE_FONTSMOOTHINGORIENTATION*` (`0` = BGR, `1` = RGB) to [`forma_render::subpixel::SubpixelOrder`].
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const fn decode_cleartype_orientation(
+    orientation: u32,
+) -> Option<forma_render::subpixel::SubpixelOrder> {
+    match orientation {
+        0 => Some(forma_render::subpixel::SubpixelOrder::Bgr),
+        1 => Some(forma_render::subpixel::SubpixelOrder::Rgb),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3251,5 +3264,21 @@ mod tests {
             compute_tsf_acp_from_point_logical(rect, 70.0, 80.0, 4),
             Some(4)
         );
+    }
+
+    #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+    #[test]
+    fn decode_cleartype_orientation_maps_bgr_rgb_and_rejects_unknown() {
+        use forma_render::subpixel::SubpixelOrder;
+
+        assert_eq!(
+            super::decode_cleartype_orientation(0),
+            Some(SubpixelOrder::Bgr)
+        );
+        assert_eq!(
+            super::decode_cleartype_orientation(1),
+            Some(SubpixelOrder::Rgb)
+        );
+        assert_eq!(super::decode_cleartype_orientation(2), None);
     }
 }

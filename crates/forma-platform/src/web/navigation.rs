@@ -5,8 +5,8 @@
 //! [`WebNavigationHost::attach`] binds `window.history`, `window.location`,
 //! `popstate`, and `hashchange` with exact listener cleanup on `Drop`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use forma_kernel::FormaError;
 #[cfg(target_arch = "wasm32")]
@@ -54,17 +54,14 @@ pub fn normalize_route(raw: &str) -> Result<String, FormaError> {
 
 /// Compose a canonical route string from `window.location` parts.
 ///
-/// At root paths (`""`, `"/"`, `"/index.html"`), a non-empty fragment other than `"#"`
-/// is returned standalone (e.g. `"#case=selection-controls"`) so hash routers round-trip
-/// cleanly even when query params like `?font=...` are present; empty or bare `"#"`
-/// fragments normalize `""` and `"/index.html"` to `"/"`.
-///
-/// **Root `/?query#hash` asymmetry:** non-demo callers hosted at `/` or `/index.html`
-/// that need query parameters preserved alongside a non-empty hash fragment must read
-/// `window.location.search` separately; non-root paths return `"{pathname}{search}{hash}"`
-/// (omitting empty or bare `"#"` fragment).
+/// At root paths (`""`, `"/"`, `"/index.html"`), a pure fragment with empty `search`
+/// returns standalone (e.g. `"#case=selection-controls"`) so hash routers round-trip
+/// cleanly; when `search` is non-empty, query parameters are preserved alongside any
+/// non-empty fragment (`/?a=1#h` -> `"/?a=1#h"`, `/?a=1#` -> `"/?a=1"`). Non-root paths
+/// return `"{pathname}{search}{hash}"` (omitting empty or bare `"#"` fragment).
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn extract_route_from_parts(pathname: &str, search: &str, hash: &str) -> String {
+    let s = search.trim();
     let h = hash.trim();
     let has_hash = !h.is_empty() && h != "#";
     let p = if pathname.is_empty() || pathname == "/index.html" {
@@ -73,22 +70,61 @@ pub(crate) fn extract_route_from_parts(pathname: &str, search: &str, hash: &str)
         pathname
     };
     if has_hash {
-        if p == ROOT_ROUTE {
+        if p == ROOT_ROUTE && s.is_empty() {
             return h.to_owned();
         }
-        return format!("{p}{search}{h}");
+        return format!("{p}{s}{h}");
     }
-    format!("{p}{search}")
+    format!("{p}{s}")
 }
 
 type RouteChangeCallback = Rc<RefCell<Box<dyn FnMut(String)>>>;
+
+/// Handle returned by [`WebNavigationHost::on_route_change`] for idempotent unsubscription
+/// (`SPEC-V6-05-R4`).
+///
+/// Intentionally does **not** unsubscribe on `Drop`, so callers that ignore the return value
+/// keep receiving route updates for the lifetime of the host.
+pub struct RouteSubscription {
+    id: u64,
+    state: Weak<RefCell<NavigationState>>,
+    active: Cell<bool>,
+}
+
+impl RouteSubscription {
+    /// Remove the registered callback from its host and release the closure immediately.
+    ///
+    /// Safe and idempotent to call multiple times or after the host has been dropped.
+    pub fn unsubscribe(&self) {
+        if !self.active.replace(false) {
+            return;
+        }
+        if let Some(state) = self.state.upgrade() {
+            let mut removed = Vec::new();
+            {
+                let mut st = state.borrow_mut();
+                let mut idx = 0;
+                while idx < st.callbacks.len() {
+                    if st.callbacks[idx].0 == self.id {
+                        removed.push(st.callbacks.swap_remove(idx).1);
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            // Drop removed callbacks after releasing the RefCell borrow.
+            drop(removed);
+        }
+    }
+}
 
 struct NavigationState {
     /// Always contains at least 1 normalized entry.
     stack: Vec<String>,
     /// Index of current entry within `stack`.
     index: usize,
-    callbacks: Vec<RouteChangeCallback>,
+    next_callback_id: u64,
+    callbacks: Vec<(u64, RouteChangeCallback)>,
 }
 
 impl NavigationState {
@@ -96,6 +132,7 @@ impl NavigationState {
         Self {
             stack: vec![initial],
             index: 0,
+            next_callback_id: 1,
             callbacks: Vec::new(),
         }
     }
@@ -157,7 +194,12 @@ fn notify_callbacks(state: &Rc<RefCell<NavigationState>>, route: &str) {
     // Snapshot Rc handles and release the RefCell borrow on `state` first so
     // callbacks may safely call `current_route`, `push_route`, `pop_route`, or
     // `on_route_change` without panicking on a double borrow.
-    let listeners: Vec<RouteChangeCallback> = state.borrow().callbacks.clone();
+    let listeners: Vec<RouteChangeCallback> = state
+        .borrow()
+        .callbacks
+        .iter()
+        .map(|(_, cb)| Rc::clone(cb))
+        .collect();
     for listener in listeners {
         if let Ok(mut cb) = listener.try_borrow_mut() {
             cb(route.to_owned());
@@ -421,11 +463,19 @@ impl WebNavigationHost {
     }
 
     /// Register a callback invoked when history traversal updates the active route.
-    pub fn on_route_change(&self, cb: impl FnMut(String) + 'static) {
-        self.state
-            .borrow_mut()
-            .callbacks
-            .push(Rc::new(RefCell::new(Box::new(cb))));
+    ///
+    /// Returns a [`RouteSubscription`] whose [`RouteSubscription::unsubscribe`] method
+    /// releases the stored closure idempotently.
+    pub fn on_route_change(&self, cb: impl FnMut(String) + 'static) -> RouteSubscription {
+        let mut st = self.state.borrow_mut();
+        let id = st.next_callback_id;
+        st.next_callback_id = st.next_callback_id.saturating_add(1);
+        st.callbacks.push((id, Rc::new(RefCell::new(Box::new(cb)))));
+        RouteSubscription {
+            id,
+            state: Rc::downgrade(&self.state),
+            active: Cell::new(true),
+        }
     }
 }
 
@@ -499,7 +549,7 @@ mod tests {
 
         assert_eq!(
             extract_route_from_parts("/", "?font=./f.ttf", "#case=selection-controls"),
-            "#case=selection-controls"
+            "/?font=./f.ttf#case=selection-controls"
         );
         assert_eq!(extract_route_from_parts("/index.html", "", "#"), "/");
         assert_eq!(
@@ -608,5 +658,84 @@ mod tests {
             host.current_route(),
             format!("/page/{}", MAX_HISTORY_ENTRIES + 19)
         );
+    }
+
+    #[test]
+    fn web_navigation_root_query_hash() {
+        assert_eq!(extract_route_from_parts("/", "?a=1", "#h"), "/?a=1#h");
+        assert_eq!(extract_route_from_parts("", "?a=1", "#h"), "/?a=1#h");
+        assert_eq!(
+            extract_route_from_parts("/index.html", "?a=1", "#h"),
+            "/?a=1#h"
+        );
+        assert_eq!(extract_route_from_parts("/", "?a=1", "#"), "/?a=1");
+        assert_eq!(extract_route_from_parts("", "?a=1", "#"), "/?a=1");
+        assert_eq!(
+            extract_route_from_parts("/index.html", "?a=1", "#"),
+            "/?a=1"
+        );
+        assert_eq!(
+            extract_route_from_parts("/", "?font=./f.ttf", "#case=selection-controls"),
+            "/?font=./f.ttf#case=selection-controls"
+        );
+        assert_eq!(
+            extract_route_from_parts("/", "", "#case=selection-controls"),
+            "#case=selection-controls"
+        );
+        assert_eq!(
+            extract_route_from_parts("", "", "#case=selection-controls"),
+            "#case=selection-controls"
+        );
+        assert_eq!(
+            extract_route_from_parts("/index.html", "", "#case=selection-controls"),
+            "#case=selection-controls"
+        );
+        assert_eq!(
+            extract_route_from_parts("/orders/42", "?tab=items", "#top"),
+            "/orders/42?tab=items#top"
+        );
+    }
+
+    #[test]
+    fn web_route_unsubscribe() {
+        let host = WebNavigationHost::new();
+        host.push_route("/one").expect("push /one");
+        host.push_route("/two").expect("push /two");
+
+        let dropped_token = Rc::new(());
+        let token_clone = Rc::clone(&dropped_token);
+        let calls_1 = Rc::new(RefCell::new(Vec::new()));
+        let calls_1_cb = Rc::clone(&calls_1);
+        let sub_1 = host.on_route_change(move |route| {
+            let _keep = &token_clone;
+            calls_1_cb.borrow_mut().push(route);
+        });
+
+        let calls_2 = Rc::new(RefCell::new(Vec::new()));
+        let calls_2_cb = Rc::clone(&calls_2);
+        let sub_2 = host.on_route_change(move |route| {
+            calls_2_cb.borrow_mut().push(route);
+        });
+
+        assert_eq!(Rc::strong_count(&dropped_token), 2);
+        assert_eq!(host.pop_route().expect("pop 1").as_deref(), Some("/one"));
+        assert_eq!(*calls_1.borrow(), vec!["/one"]);
+        assert_eq!(*calls_2.borrow(), vec!["/one"]);
+
+        // First unsubscribe releases the stored callback closure immediately.
+        sub_1.unsubscribe();
+        assert_eq!(Rc::strong_count(&dropped_token), 1);
+        // Double unsubscribe must be an idempotent no-op without panicking.
+        sub_1.unsubscribe();
+        assert_eq!(Rc::strong_count(&dropped_token), 1);
+
+        assert_eq!(host.pop_route().expect("pop 2").as_deref(), Some("/"));
+        assert_eq!(*calls_1.borrow(), vec!["/one"]);
+        assert_eq!(*calls_2.borrow(), vec!["/one", "/"]);
+
+        // Unsubscribing after host drop must also be a safe no-op.
+        drop(host);
+        sub_2.unsubscribe();
+        sub_2.unsubscribe();
     }
 }

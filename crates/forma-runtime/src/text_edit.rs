@@ -7,7 +7,9 @@ use forma_kernel::{
     AccessibilityTree, ClipboardPayload, DirtyFlags, GlyphRunData, Key, NodeArena, NodeId,
     NodeTable, Rect, Role,
 };
-use forma_layout::{LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextOverflow};
+use forma_layout::{
+    LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextDirection, LeafTextOverflow,
+};
 
 use crate::scene::SceneGraph;
 
@@ -351,6 +353,8 @@ pub(crate) struct GlyphCacheKey {
     pub(crate) x_bits: u32,
     pub(crate) y_bits: u32,
     pub(crate) available_bits: u32,
+    pub(crate) direction: LeafTextDirection,
+    pub(crate) locale: String,
 }
 
 /// 缓存的单个字形运行批次及其可选富文本色覆盖与包围盒(SPEC-V3-01-R2)。

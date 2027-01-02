@@ -245,6 +245,131 @@ pub(crate) fn resolve_apple_gpu_window_config(
     apple_gpu_window_config(supports_display_p3, supports_edr, env_val.as_deref())
 }
 
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+/// Source that resolved the active LCD subpixel order (`SPEC-V6-05-R3`, `IC-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubpixelSource {
+    /// Explicit caller override or `FORMA_SUBPIXEL_ORDER` configuration.
+    ExplicitConfig,
+    /// OS display configuration reported pixel geometry or ClearType state.
+    OsDisplayConfig,
+    /// OS did not expose hardware subpixel geometry; fell back honestly to grayscale.
+    UnavailableFallback,
+}
+
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+/// Resolved LCD subpixel antialiasing configuration plus diagnostic fallback flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplaySubpixelInfo {
+    /// Effective subpixel order applied to CPU text rasterization.
+    pub order: forma_render::subpixel::SubpixelOrder,
+    /// Origin of `order`.
+    pub source: SubpixelSource,
+    /// `true` when falling back to `Grayscale` because OS geometry was unavailable.
+    pub fallback_diagnostic: bool,
+}
+
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub(crate) fn parse_subpixel_order_str(raw: &str) -> Option<forma_render::subpixel::SubpixelOrder> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rgb" => Some(forma_render::subpixel::SubpixelOrder::Rgb),
+        "bgr" => Some(forma_render::subpixel::SubpixelOrder::Bgr),
+        "none" | "gray" | "grayscale" => Some(forma_render::subpixel::SubpixelOrder::Grayscale),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub(crate) fn resolve_display_subpixel_info(
+    os_reported: Option<forma_render::subpixel::SubpixelOrder>,
+    explicit: Option<forma_render::subpixel::SubpixelOrder>,
+    env_override: Option<&str>,
+) -> DisplaySubpixelInfo {
+    if let Some(order) = explicit {
+        return DisplaySubpixelInfo {
+            order,
+            source: SubpixelSource::ExplicitConfig,
+            fallback_diagnostic: false,
+        };
+    }
+    if let Some(order) = env_override.and_then(parse_subpixel_order_str) {
+        return DisplaySubpixelInfo {
+            order,
+            source: SubpixelSource::ExplicitConfig,
+            fallback_diagnostic: false,
+        };
+    }
+    if let Some(order) = os_reported {
+        return DisplaySubpixelInfo {
+            order,
+            source: SubpixelSource::OsDisplayConfig,
+            fallback_diagnostic: false,
+        };
+    }
+    DisplaySubpixelInfo {
+        order: forma_render::subpixel::SubpixelOrder::Grayscale,
+        source: SubpixelSource::UnavailableFallback,
+        fallback_diagnostic: true,
+    }
+}
+
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub(crate) fn apply_subpixel_order(
+    backend: &mut forma_render::CpuBackend,
+    info: DisplaySubpixelInfo,
+) -> DisplaySubpixelInfo {
+    backend.set_subpixel_order(info.order);
+    info
+}
+
+#[cfg(all(test, feature = "cpu", not(target_arch = "wasm32")))]
+mod subpixel_tests {
+    use forma_render::subpixel::SubpixelOrder;
+
+    use super::{
+        SubpixelSource, apply_subpixel_order, parse_subpixel_order_str,
+        resolve_display_subpixel_info,
+    };
+
+    #[test]
+    fn subpixel_config_precedence_and_backend_wiring() {
+        assert_eq!(parse_subpixel_order_str("RGB"), Some(SubpixelOrder::Rgb));
+        assert_eq!(parse_subpixel_order_str(" bgr "), Some(SubpixelOrder::Bgr));
+        assert_eq!(
+            parse_subpixel_order_str("none"),
+            Some(SubpixelOrder::Grayscale)
+        );
+        assert_eq!(parse_subpixel_order_str("vrgb"), None);
+
+        let fallback = resolve_display_subpixel_info(None, None, None);
+        assert_eq!(fallback.order, SubpixelOrder::Grayscale);
+        assert_eq!(fallback.source, SubpixelSource::UnavailableFallback);
+        assert!(fallback.fallback_diagnostic);
+
+        let os = resolve_display_subpixel_info(Some(SubpixelOrder::Bgr), None, None);
+        assert_eq!(os.order, SubpixelOrder::Bgr);
+        assert_eq!(os.source, SubpixelSource::OsDisplayConfig);
+        assert!(!os.fallback_diagnostic);
+
+        let env = resolve_display_subpixel_info(Some(SubpixelOrder::Bgr), None, Some("rgb"));
+        assert_eq!(env.order, SubpixelOrder::Rgb);
+        assert_eq!(env.source, SubpixelSource::ExplicitConfig);
+
+        let explicit = resolve_display_subpixel_info(
+            Some(SubpixelOrder::Bgr),
+            Some(SubpixelOrder::Grayscale),
+            Some("rgb"),
+        );
+        assert_eq!(explicit.order, SubpixelOrder::Grayscale);
+        assert_eq!(explicit.source, SubpixelSource::ExplicitConfig);
+
+        let mut backend = forma_render::CpuBackend::new(16, 16);
+        let applied = apply_subpixel_order(&mut backend, os);
+        assert_eq!(applied, os);
+        assert_eq!(backend.subpixel_order(), SubpixelOrder::Bgr);
+    }
+}
+
 #[cfg(all(test, feature = "gpu"))]
 mod tests {
     use std::sync::atomic::Ordering;

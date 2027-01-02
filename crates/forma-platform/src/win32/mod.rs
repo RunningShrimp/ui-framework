@@ -57,6 +57,34 @@ pub fn query_system_locale() -> String {
     }
 }
 
+/// Query Windows ClearType LCD subpixel order via `SystemParametersInfoW` (`SPEC-V6-05-R3`, `IC-02`).
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn query_display_subpixel_info() -> crate::DisplaySubpixelInfo {
+    #[cfg(windows)]
+    let os_reported = ffi::query_cleartype_subpixel_order();
+    #[cfg(not(windows))]
+    let os_reported = None;
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    crate::common::resolve_display_subpixel_info(os_reported, None, env_val.as_deref())
+}
+
+/// Apply Windows display subpixel configuration (or an explicit override) to a [`forma_render::CpuBackend`].
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub fn configure_cpu_subpixel_order(
+    backend: &mut forma_render::CpuBackend,
+    explicit: Option<forma_render::subpixel::SubpixelOrder>,
+) -> crate::DisplaySubpixelInfo {
+    #[cfg(windows)]
+    let os_reported = ffi::query_cleartype_subpixel_order();
+    #[cfg(not(windows))]
+    let os_reported = None;
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    let info =
+        crate::common::resolve_display_subpixel_info(os_reported, explicit, env_val.as_deref());
+    crate::common::apply_subpixel_order(backend, info)
+}
+
 #[cfg(not(windows))]
 mod stub {
     use forma_kernel::{

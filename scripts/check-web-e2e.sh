@@ -331,6 +331,7 @@ PY
 jq -e '(.full_demo.total_gz9 | type == "number") and (.web_slim.total_gz9 | type == "number") and .full_demo.total_gz9 <= 1228800 and .web_slim.total_gz9 <= 1192755' "$SIZE_REPORT_PATH" >/dev/null \
   || die "wasm-size-report.json failed AC5 jq gate"
 
+cp "$SLIM_OPT_WASM" "$SLIM_BG_WASM"
 cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
 cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
@@ -684,6 +685,23 @@ try {
   const fontTab = await openTrackedTab(`${baseUrl}/?font=./fonts/NotoSans-Regular.ttf`);
   const sameOriginOk = await evaluate(fontTab.sessionId, "window.formaLoadFont('./fonts/NotoSans-Regular.ttf')");
   assert(sameOriginOk === true, `same-origin formaLoadFont expected true, got ${sameOriginOk}`);
+  const bidiProbe = await evaluate(
+    fontTab.sessionId,
+    `(async () => {
+      const mod = await import('./slim-pkg/web_slim_probe.js');
+      await mod.default('./slim-pkg/web_slim_probe_bg.wasm');
+      const fontBytes = new Uint8Array(await (await fetch('./fonts/NotoSans-Regular.ttf')).arrayBuffer());
+      return JSON.parse(mod.probe_bidi_text(fontBytes));
+    })()`,
+  );
+  assert(bidiProbe.font_loaded === true, `wasm32 BiDi probe font_loaded expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.latin_glyphs > 0, `wasm32 BiDi probe latin_glyphs expected > 0, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.forward_reached_end === true, `wasm32 BiDi probe forward_reached_end expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.backward_returned_start === true, `wasm32 BiDi probe backward_returned_start expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.visited_rtl_interior === true, `wasm32 BiDi probe visited_rtl_interior expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.saw_downstream === true, `wasm32 BiDi probe saw_downstream expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.saw_upstream === true, `wasm32 BiDi probe saw_upstream expected true, got ${JSON.stringify(bidiProbe)}`);
+  assert(bidiProbe.oscillations === 0, `wasm32 BiDi probe oscillations expected 0, got ${JSON.stringify(bidiProbe)}`);
   const crossOriginRejected = await evaluate(fontTab.sessionId, "window.formaLoadFont('https://example.com/font.ttf')");
   assert(crossOriginRejected === false, `cross-origin formaLoadFont expected false, got ${crossOriginRejected}`);
   const dataUrlRejected = await evaluate(fontTab.sessionId, "window.formaLoadFont('data:font/ttf;base64,AAAA')");

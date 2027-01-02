@@ -1289,34 +1289,14 @@ impl WorkbenchApp {
             // Forward primary taps (within click slop) and unconsumed wheel events inside Preview Frame.
             for input in inputs {
                 match input.event_type {
-                    forma_kernel::EventType::PointerDown => {
-                        self.preview_primary_press =
-                            if preview_rect.is_some_and(|r| point_in_rect(input.at, r)) {
-                                Some((input.at.x, input.at.y))
-                            } else {
-                                None
-                            };
-                    }
-                    forma_kernel::EventType::PointerMove => {
-                        if let Some((px, py)) = self.preview_primary_press
-                            && (input.at.x - px).hypot(input.at.y - py) > PREVIEW_CLICK_SLOP_DP
-                        {
-                            self.preview_primary_press = None;
-                        }
-                    }
-                    forma_kernel::EventType::PointerUp => {
-                        let press = self.preview_primary_press.take();
-                        if let Some((px, py)) = press
-                            && (input.at.x - px).hypot(input.at.y - py) <= PREVIEW_CLICK_SLOP_DP
-                            && let Some(rect) = preview_rect
-                            && point_in_rect(input.at, rect)
-                            && rect.width > 1.0
-                            && rect.height > 1.0
-                        {
-                            let (pw, ph) = self.preview.dimensions();
-                            let local_x = ((input.at.x - rect.x) / rect.width) * pw as f32;
-                            let local_y = ((input.at.y - rect.y) / rect.height) * ph as f32;
-                            self.preview.click(local_x, local_y)?;
+                    forma_kernel::EventType::PointerDown
+                    | forma_kernel::EventType::PointerMove
+                    | forma_kernel::EventType::PointerUp => {
+                        if self.handle_preview_pointer_tap(
+                            input.event_type,
+                            input.at,
+                            preview_rect,
+                        )? {
                             needs_sync = true;
                         }
                     }
@@ -1339,63 +1319,26 @@ impl WorkbenchApp {
             for item in extended {
                 match item {
                     ExtendedEngineInput::PointerEvent {
-                        event_type: forma_kernel::EventType::PointerDown,
+                        event_type:
+                            event_type @ (forma_kernel::EventType::PointerDown
+                            | forma_kernel::EventType::PointerMove
+                            | forma_kernel::EventType::PointerUp),
                         sample,
                         ..
                     } => {
                         if sample.pointer_id == 0
-                            && sample.button == Some(forma_kernel::MouseButton::Primary)
+                            && (*event_type == forma_kernel::EventType::PointerMove
+                                || sample.button == Some(forma_kernel::MouseButton::Primary))
+                            && self.handle_preview_pointer_tap(
+                                *event_type,
+                                Point {
+                                    x: sample.x,
+                                    y: sample.y,
+                                },
+                                preview_rect,
+                            )?
                         {
-                            let at = Point {
-                                x: sample.x,
-                                y: sample.y,
-                            };
-                            self.preview_primary_press =
-                                if preview_rect.is_some_and(|r| point_in_rect(at, r)) {
-                                    Some((sample.x, sample.y))
-                                } else {
-                                    None
-                                };
-                        }
-                    }
-                    ExtendedEngineInput::PointerEvent {
-                        event_type: forma_kernel::EventType::PointerMove,
-                        sample,
-                        ..
-                    } => {
-                        if sample.pointer_id == 0
-                            && let Some((px, py)) = self.preview_primary_press
-                            && (sample.x - px).hypot(sample.y - py) > PREVIEW_CLICK_SLOP_DP
-                        {
-                            self.preview_primary_press = None;
-                        }
-                    }
-                    ExtendedEngineInput::PointerEvent {
-                        event_type: forma_kernel::EventType::PointerUp,
-                        sample,
-                        ..
-                    } => {
-                        if sample.pointer_id == 0
-                            && sample.button == Some(forma_kernel::MouseButton::Primary)
-                        {
-                            let press = self.preview_primary_press.take();
-                            let at = Point {
-                                x: sample.x,
-                                y: sample.y,
-                            };
-                            if let Some((px, py)) = press
-                                && (sample.x - px).hypot(sample.y - py) <= PREVIEW_CLICK_SLOP_DP
-                                && let Some(rect) = preview_rect
-                                && point_in_rect(at, rect)
-                                && rect.width > 1.0
-                                && rect.height > 1.0
-                            {
-                                let (pw, ph) = self.preview.dimensions();
-                                let local_x = ((sample.x - rect.x) / rect.width) * pw as f32;
-                                let local_y = ((sample.y - rect.y) / rect.height) * ph as f32;
-                                self.preview.click(local_x, local_y)?;
-                                needs_sync = true;
-                            }
+                            needs_sync = true;
                         }
                     }
                     ExtendedEngineInput::CancelPointer { pointer_id: 0 } => {
@@ -1511,6 +1454,48 @@ impl WorkbenchApp {
             "ts_clicks": self.preview.ts_clicks(),
             "events": self.preview.action_log(),
         })
+    }
+
+    fn handle_preview_pointer_tap(
+        &mut self,
+        event_type: forma_kernel::EventType,
+        at: Point<f32>,
+        preview_rect: Option<Rect>,
+    ) -> Result<bool, FormaError> {
+        match event_type {
+            forma_kernel::EventType::PointerDown => {
+                self.preview_primary_press = if preview_rect.is_some_and(|r| point_in_rect(at, r)) {
+                    Some((at.x, at.y))
+                } else {
+                    None
+                };
+            }
+            forma_kernel::EventType::PointerMove => {
+                if let Some((px, py)) = self.preview_primary_press
+                    && (at.x - px).hypot(at.y - py) > PREVIEW_CLICK_SLOP_DP
+                {
+                    self.preview_primary_press = None;
+                }
+            }
+            forma_kernel::EventType::PointerUp => {
+                let press = self.preview_primary_press.take();
+                if let Some((px, py)) = press
+                    && (at.x - px).hypot(at.y - py) <= PREVIEW_CLICK_SLOP_DP
+                    && let Some(rect) = preview_rect
+                    && point_in_rect(at, rect)
+                    && rect.width > 1.0
+                    && rect.height > 1.0
+                {
+                    let (pw, ph) = self.preview.dimensions();
+                    let local_x = ((at.x - rect.x) / rect.width) * pw as f32;
+                    let local_y = ((at.y - rect.y) / rect.height) * ph as f32;
+                    self.preview.click(local_x, local_y)?;
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     fn preview_frame_world_rect(&self) -> Option<Rect> {

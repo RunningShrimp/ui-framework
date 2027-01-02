@@ -1121,7 +1121,13 @@ impl InputRouter {
                 pairs.push([a.min(b), a.max(b)]);
             }
         })?;
-        pairs.sort();
+        for i in 1..pairs.len() {
+            let mut j = i;
+            while j > 0 && pairs[j - 1] > pairs[j] {
+                pairs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         pairs.dedup();
         Ok(pairs)
     }
@@ -1187,7 +1193,7 @@ impl InputRouter {
             stack.extend(children);
         }
         if !focus_orders.is_empty() && out.iter().any(|node| focus_orders.get(*node).is_some()) {
-            out.sort_by_key(|node| focus_orders.get(*node).copied().unwrap_or(0));
+            crate::geometry::stable_sort_nodes_by_i16(out, focus_orders);
         }
         Ok(())
     }

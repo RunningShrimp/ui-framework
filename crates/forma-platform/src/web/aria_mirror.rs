@@ -54,7 +54,13 @@ fn format_agent_actions_csv(actions: &[(String, String, RiskTier)]) -> String {
             format!("{name}:{tier}")
         })
         .collect();
-    tokens.sort();
+    for i in 1..tokens.len() {
+        let mut j = i;
+        while j > 0 && tokens[j - 1] > tokens[j] {
+            tokens.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     tokens.join(",")
 }
 

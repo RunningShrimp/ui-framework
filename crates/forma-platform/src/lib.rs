@@ -130,6 +130,66 @@ pub use shell::{
     TraySpec, parse_deep_link_uri,
 };
 
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub use common::{DisplaySubpixelInfo, SubpixelSource};
+
+/// Query the active host display LCD subpixel order plus diagnostic fallback flag (`SPEC-V6-05-R3`, `IC-02`).
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn query_display_subpixel_info() -> DisplaySubpixelInfo {
+    #[cfg(target_os = "macos")]
+    {
+        macos::query_display_subpixel_info()
+    }
+    #[cfg(windows)]
+    {
+        win32::query_display_subpixel_info()
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        linux::query_display_subpixel_info()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
+    {
+        let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+        common::resolve_display_subpixel_info(None, None, env_val.as_deref())
+    }
+}
+
+/// Apply the host display subpixel order (or an explicit override) to a [`forma_render::CpuBackend`].
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub fn apply_display_subpixel_order(
+    backend: &mut forma_render::CpuBackend,
+    explicit: Option<forma_render::subpixel::SubpixelOrder>,
+) -> DisplaySubpixelInfo {
+    #[cfg(target_os = "macos")]
+    {
+        macos::configure_cpu_subpixel_order(backend, explicit)
+    }
+    #[cfg(windows)]
+    {
+        win32::configure_cpu_subpixel_order(backend, explicit)
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        linux::configure_cpu_subpixel_order(backend, explicit)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
+    {
+        let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+        let info = common::resolve_display_subpixel_info(None, explicit, env_val.as_deref());
+        common::apply_subpixel_order(backend, info)
+    }
+}
+
 /// 查询当前宿主系统区域（规范化非空 BCP 47 标签，如 `"en-US"`、`"zh-CN"`、`"ar-SA"`）。
 #[must_use]
 pub fn query_system_locale() -> String {

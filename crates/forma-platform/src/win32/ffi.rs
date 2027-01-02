@@ -6072,6 +6072,67 @@ pub(crate) fn prefers_reduced_motion() -> bool {
     ok != 0 && enabled == 0
 }
 
+#[cfg(feature = "cpu")]
+const SPI_GETFONTSMOOTHING_CODE: u32 = 0x004A;
+#[cfg(feature = "cpu")]
+const SPI_GETFONTSMOOTHINGTYPE_CODE: u32 = 0x200A;
+#[cfg(feature = "cpu")]
+const SPI_GETFONTSMOOTHINGORIENTATION_CODE: u32 = 0x2012;
+#[cfg(feature = "cpu")]
+const FE_FONTSMOOTHINGCLEARTYPE_CODE: u32 = 0x0002;
+
+/// Query ClearType LCD subpixel order via `SystemParametersInfoW` (`SPEC-V6-05-R3`, `IC-02`).
+/// Returns `None` when any OS query fails or reports an unrecognized orientation.
+#[cfg(feature = "cpu")]
+pub(crate) fn query_cleartype_subpixel_order() -> Option<forma_render::subpixel::SubpixelOrder> {
+    let mut enabled: i32 = 0;
+    // SAFETY: pvParam points to an initialized stack-local BOOL (i32) for SPI_GETFONTSMOOTHING.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFONTSMOOTHING_CODE,
+            0,
+            (&mut enabled as *mut i32).cast::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    if enabled == 0 {
+        return Some(forma_render::subpixel::SubpixelOrder::Grayscale);
+    }
+    let mut smoothing_type: u32 = 0;
+    // SAFETY: pvParam points to an initialized stack-local UINT (u32) for SPI_GETFONTSMOOTHINGTYPE.
+    let ok_type = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFONTSMOOTHINGTYPE_CODE,
+            0,
+            (&mut smoothing_type as *mut u32).cast::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    if ok_type == 0 {
+        return None;
+    }
+    if smoothing_type != FE_FONTSMOOTHINGCLEARTYPE_CODE {
+        return Some(forma_render::subpixel::SubpixelOrder::Grayscale);
+    }
+    let mut orientation: u32 = 0;
+    // SAFETY: pvParam points to an initialized stack-local UINT (u32) for SPI_GETFONTSMOOTHINGORIENTATION.
+    let ok_ori = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFONTSMOOTHINGORIENTATION_CODE,
+            0,
+            (&mut orientation as *mut u32).cast::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    if ok_ori == 0 {
+        return None;
+    }
+    crate::win32::decode::decode_cleartype_orientation(orientation)
+}
+
 /// 排空 `WM_SETTINGCHANGE` 产生的有界环境事件队列(FIFO)。
 pub(crate) fn drain_env_events() -> Vec<EnvironmentEvent> {
     UI.with(|ui| ui.borrow_mut().env_queue.drain(..).collect())

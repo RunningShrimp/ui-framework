@@ -8888,3 +8888,119 @@ fn text_resettle_partial_invalidation() {
     assert!(engine.cache.final_layout(sibling).is_some());
     assert!(engine.cache.final_layout(sibling_leaf).is_some());
 }
+
+#[test]
+fn glyph_cache_invalidates_on_bidi_and_locale() {
+    let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("zh-CN");
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    let node = engine.create_node();
+    engine.insert_child(root, node, InsertPos::Append).unwrap();
+    engine.set_leaf_text(node, "中 Hello مرحبا", 16.0, 400, None);
+    engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("zh-CN")),
+    );
+
+    engine.tick(&graph, root).unwrap();
+    let (h1, m1) = engine.glyph_outline_stats();
+    assert_eq!((h1, m1), (0, 1));
+
+    // Identical bidi + locale hits the glyph cache.
+    engine.scene.mark_geometry_dirty();
+    engine.tick(&graph, root).unwrap();
+    let (h2, m2) = engine.glyph_outline_stats();
+    assert_eq!((h2 - h1, m2 - m1), (1, 0), "unchanged bidi/locale must hit");
+
+    // Switching LTR -> RTL invalidates the cache.
+    assert!(engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Rtl,
+        Some(String::from("zh-CN")),
+    ));
+    engine.tick(&graph, root).unwrap();
+    let (h3, m3) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h3 - h2, m3 - m2),
+        (0, 1),
+        "direction LTR->RTL must invalidate glyph cache"
+    );
+
+    // Switching RTL -> LTR invalidates again.
+    assert!(engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("zh-CN")),
+    ));
+    engine.tick(&graph, root).unwrap();
+    let (h4, m4) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h4 - h3, m4 - m3),
+        (0, 1),
+        "direction RTL->LTR must invalidate glyph cache"
+    );
+
+    // Switching leaf locale zh-CN -> ja-JP invalidates the cache.
+    assert!(engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("ja-JP")),
+    ));
+    engine.tick(&graph, root).unwrap();
+    let (h5, m5) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h5 - h4, m5 - m4),
+        (0, 1),
+        "locale zh-CN->ja-JP must invalidate glyph cache"
+    );
+
+    // Unnormalized equivalent locale ("ja_jp") normalizes to "ja-JP" and hits.
+    assert!(engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("ja_jp")),
+    ));
+    engine.tick(&graph, root).unwrap();
+    let (h6, m6) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h6 - h5, m6 - m5),
+        (1, 0),
+        "equivalent locale tag must normalize and hit glyph cache"
+    );
+
+    // Clearing leaf locale falls back to engine locale ("zh-CN"), invalidating "ja-JP".
+    assert!(engine.set_leaf_text_bidi(node, forma_layout::LeafTextDirection::Ltr, None));
+    engine.tick(&graph, root).unwrap();
+    let (h7, m7) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h7 - h6, m7 - m6),
+        (0, 1),
+        "falling back to engine locale zh-CN must invalidate ja-JP"
+    );
+
+    // Changing engine locale while leaf.locale is None invalidates the cache.
+    engine.set_locale("ja-JP");
+    engine.tick(&graph, root).unwrap();
+    let (h8, m8) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h8 - h7, m8 - m7),
+        (0, 1),
+        "engine locale change must invalidate inherited glyph cache"
+    );
+}

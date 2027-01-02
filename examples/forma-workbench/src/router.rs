@@ -140,7 +140,13 @@ impl RouterState {
                 _ => {}
             }
         }
-        knobs.sort_by(|a, b| a.0.cmp(&b.0));
+        for i in 1..knobs.len() {
+            let mut j = i;
+            while j > 0 && knobs[j - 1].0 > knobs[j].0 {
+                knobs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         let case_id = case_id.ok_or_else(|| err(String::from("router hash missing `case`")))?;
         Ok(Self {
             case_id,

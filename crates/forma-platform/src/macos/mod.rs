@@ -64,6 +64,29 @@ pub fn query_system_locale() -> String {
     }
 }
 
+/// Query macOS display subpixel geometry (`SPEC-V6-05-R3`, `IC-02`).
+///
+/// Modern AppKit does not expose hardware RGB/BGR stripe geometry and defaults to grayscale
+/// smoothing, so without an explicit override this honestly falls back to `Grayscale` with
+/// `fallback_diagnostic = true`.
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+#[must_use]
+pub fn query_display_subpixel_info() -> crate::DisplaySubpixelInfo {
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    crate::common::resolve_display_subpixel_info(None, None, env_val.as_deref())
+}
+
+/// Apply macOS display subpixel configuration (or an explicit override) to a [`forma_render::CpuBackend`].
+#[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+pub fn configure_cpu_subpixel_order(
+    backend: &mut forma_render::CpuBackend,
+    explicit: Option<forma_render::subpixel::SubpixelOrder>,
+) -> crate::DisplaySubpixelInfo {
+    let env_val = std::env::var("FORMA_SUBPIXEL_ORDER").ok();
+    let info = crate::common::resolve_display_subpixel_info(None, explicit, env_val.as_deref());
+    crate::common::apply_subpixel_order(backend, info)
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
