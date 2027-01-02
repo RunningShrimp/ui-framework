@@ -358,7 +358,7 @@
       "height": 240,
       "path": "ios-sim/sim/default.png",
       "platform": "ios-sim",
-      "renderer": "metal-sim",
+      "renderer": "vello_cpu-sim",
       "scene": "default",
       "sha256": "50f610b54a776dc81621063d57b5139b065b103a8506b577176da3a25e04de20",
       "status": "verified",

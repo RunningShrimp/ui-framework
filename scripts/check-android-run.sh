@@ -224,11 +224,12 @@ for _ in $(seq 1 15); do
 done
 
 # Step 0: Preview (Light, M3ExpressivePack, Buttons & Variants)
+wait_for_log 'e2e_display ' 'display metrics' 5
+wait_for_log 'e2e_safe_area ' 'safe area insets' 5
 step "capture before.png (Preview tab 0)"
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/before.png"
 
 # Emit deterministic app-content PNG excluding OS status/navigation/cutout insets (zero clock/bar drift).
-wait_for_log 'e2e_display ' 'display metrics' 5
 "$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/boot-logcat.txt"
 python3 - "$EVIDENCE_DIR/before.png" "$EVIDENCE_DIR/boot-logcat.txt" "$EVIDENCE_DIR/sim-default.png" <<'PY'
 import math, re, struct, sys, zlib
@@ -249,7 +250,10 @@ safe_matches = re.findall(
     r"e2e_safe_area\s+top=([0-9.]+)\s+right=([0-9.]+)\s+bottom=([0-9.]+)\s+left=([0-9.]+)",
     log_text,
 )
-top_dp, right_dp, bottom_dp, left_dp = (float(v) for v in safe_matches[-1]) if safe_matches else (0.0, 0.0, 0.0, 0.0)
+if not safe_matches:
+    sys.stderr.write("ERROR: missing e2e_safe_area in boot-logcat.txt\n")
+    sys.exit(1)
+top_dp, right_dp, bottom_dp, left_dp = (float(v) for v in safe_matches[-1])
 
 def inset_px(dp: float) -> int:
     # Add 0.1 dp to absorb :.1f formatting truncation in e2e_safe_area logs so no bar edge leaks.

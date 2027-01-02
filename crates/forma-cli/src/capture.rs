@@ -1920,8 +1920,8 @@ fn load_manifest_for_check(goldens_dir: &Path) -> Result<(u64, Value), CliError>
 
 fn default_sim_renderer(active_platform: &str) -> &'static str {
     match active_platform {
-        "android-emu" => "angle-swiftshader",
-        "ios-sim" => "metal-sim",
+        "android-emu" => "vello_cpu-composited",
+        "ios-sim" => "vello_cpu-sim",
         _ => "sim",
     }
 }
@@ -4361,8 +4361,8 @@ mod tests {
 
         // Round-trip --update then --check for both android-emu and ios-sim.
         for (platform, expected_renderer) in [
-            ("android-emu", "angle-swiftshader"),
-            ("ios-sim", "metal-sim"),
+            ("android-emu", "vello_cpu-composited"),
+            ("ios-sim", "vello_cpu-sim"),
         ] {
             let (upd_out, upd_code) = run_capture_backends_with_sim_env(
                 &make_cfg(platform, true),
@@ -4392,8 +4392,8 @@ mod tests {
         )
         .unwrap();
         for (platform, expected_renderer) in [
-            ("android-emu", "angle-swiftshader"),
-            ("ios-sim", "metal-sim"),
+            ("android-emu", "vello_cpu-composited"),
+            ("ios-sim", "vello_cpu-sim"),
         ] {
             assert_eq!(manifest["platforms"][platform]["status"], "verified");
             let key = format!("{platform}/sim/default");
