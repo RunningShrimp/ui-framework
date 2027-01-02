@@ -23,7 +23,8 @@ use forma_kernel::{
     MAX_CLIPBOARD_URI_BYTES, MAX_TOUCH_POINTS,
 };
 use forma_platform::harmonyos::{
-    HarmonyFormFactor, MAX_CONTINUITY_BYTES, OhosTouchPoint, validate_ime_commit_v3,
+    HarmonyFormFactor, MAX_CONTINUITY_BYTES, MAX_LOCALE_TAG_LEN, OhosTouchPoint,
+    map_ohos_a11y_action, validate_bcp47_locale, validate_ime_commit_v3,
 };
 use forma_runtime::ThemeAppearance;
 
@@ -113,6 +114,29 @@ const _: () = {
     assert!(core::mem::offset_of!(FormaOhosTouchPoint, y) == 8);
     assert!(core::mem::offset_of!(FormaOhosTouchPoint, pressure) == 12);
     assert!(core::mem::offset_of!(FormaOhosTouchPoint, kind) == 16);
+};
+
+/// 16 bytes, align 4, zero implicit padding (`SPEC-V6-03-R2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct FormaOhosImeCursorRect {
+    /// Left edge X in logical/world coordinates.
+    pub x: f32,
+    /// Top edge Y in logical/world coordinates.
+    pub y: f32,
+    /// Cursor width in logical/world coordinates.
+    pub width: f32,
+    /// Cursor height in logical/world coordinates.
+    pub height: f32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FormaOhosImeCursorRect>() == 16);
+    assert!(core::mem::align_of::<FormaOhosImeCursorRect>() == 4);
+    assert!(core::mem::offset_of!(FormaOhosImeCursorRect, x) == 0);
+    assert!(core::mem::offset_of!(FormaOhosImeCursorRect, y) == 4);
+    assert!(core::mem::offset_of!(FormaOhosImeCursorRect, width) == 8);
+    assert!(core::mem::offset_of!(FormaOhosImeCursorRect, height) == 12);
 };
 
 /// `3 * sizeof(usize)`, zero implicit padding. All 3 slots must be non-null to register.
@@ -1244,6 +1268,118 @@ pub unsafe extern "C" fn forma_ohos_node_content_unmount(
     // SAFETY: Caller registered a valid C callback for this slot, and `NODE_CONTENT_HOOKS` is
     // released above so re-entrant hook calls cannot deadlock.
     unsafe { unmount_fn(content_handle, window_id, view_id) }
+}
+
+/// Set the session's active BCP-47 system locale (`0` on success, `< 0` on error).
+///
+/// Error codes: `-1` null pointer, `-2` empty/oversized/malformed BCP-47 tag,
+/// `-4` unknown session, `-7` invalid UTF-8.
+///
+/// # Safety
+/// `locale_ptr` must point to at least `locale_len` readable bytes for this call.
+/// Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_set_locale(
+    session_id: u32,
+    locale_ptr: *const u8,
+    locale_len: usize,
+) -> i32 {
+    let bytes = match validate_read_slice(locale_ptr, locale_len, MAX_LOCALE_TAG_LEN) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return ERR_INVALID_UTF8;
+    };
+    let Ok(normalized) = validate_bcp47_locale(raw) else {
+        return ERR_INVALID_ARG;
+    };
+    match crate::set_system_locale(session_id, &normalized) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
+}
+
+/// Read the focused text input's cursor rect into `out_rect` for IME candidate placement.
+///
+/// Returns `1` when written, `0` when no text input is focused (output unchanged), or `< 0` on error.
+///
+/// # Safety
+/// `out_rect` must be null or point to an aligned, writable [`FormaOhosImeCursorRect`].
+/// Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_get_ime_cursor_rect(
+    session_id: u32,
+    out_rect: *mut FormaOhosImeCursorRect,
+) -> i32 {
+    if out_rect.is_null() {
+        return ERR_NULL_PTR;
+    }
+    if !out_rect.is_aligned() {
+        return ERR_INVALID_ARG;
+    }
+    let maybe_rect = match crate::ime_cursor_rect(session_id) {
+        Ok(r) => r,
+        Err(_) => return ERR_RUNTIME,
+    };
+    let Some(rect) = maybe_rect else {
+        return 0;
+    };
+    // SAFETY: `out_rect` was verified non-null and aligned, and caller guarantees it is writable.
+    unsafe {
+        ptr::write(
+            out_rect,
+            FormaOhosImeCursorRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            },
+        );
+    }
+    1
+}
+
+/// Dispatch an `OH_ArkUI_AccessibilityProvider` semantic action on a live session node.
+///
+/// Returns `1` when handled, `0` when the node is absent/stale or unsupported, or `< 0` on error
+/// (`-1` null with non-zero len, `-2` invalid arg/action, `-4` unknown session, `-7` invalid UTF-8).
+///
+/// # Safety
+/// When `text_len > 0`, `text_ptr` must point to at least `text_len` readable bytes for this call.
+/// Must be called on the UI thread owning [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_ax_perform_action(
+    session_id: u32,
+    element_id: u64,
+    action_code: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> i32 {
+    let text_arg = if text_len == 0 {
+        if text_ptr.is_null() {
+            None
+        } else {
+            Some(String::new())
+        }
+    } else {
+        let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+            Ok(slice) => slice,
+            Err(code) => return code,
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return ERR_INVALID_UTF8;
+        };
+        Some(s.to_owned())
+    };
+    if map_ohos_a11y_action(element_id, action_code, text_arg.clone()).is_err() {
+        return ERR_INVALID_ARG;
+    }
+    match crate::dispatch_ax_action(session_id, element_id, action_code, text_arg) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 #[cfg(test)]
@@ -2595,6 +2731,209 @@ mod tests {
                     0.0,
                 ),
                 forma_ohos_abi_handshake(2),
+            ];
+            assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
+            assert_eq!(forma_ohos_session_close(sid), 0);
+        }
+    }
+
+    #[test]
+    fn capi_set_locale_rejects_invalid_utf8_with_err_minus_7() {
+        use forma_platform::harmonyos::ime_a11y::a11y_action_code;
+
+        const RETIRED_PANIC_CODE: i32 = -6;
+        const KEYCODE_TAB: i32 = 2049;
+        let bad_utf8 = [0xFFu8, 0xFEu8];
+        let valid_zh = b"zh-hans-cn";
+        let valid_ar = b"ar-SA";
+        let malformed = b"zh_CN";
+        let with_nul = b"en-US\0";
+        let with_ws = b" en-US";
+        let oversized = vec![b'a'; forma_platform::harmonyos::MAX_LOCALE_TAG_LEN + 1];
+
+        // SAFETY: Test passes valid stack/heap pointers and explicit null/alignment guards.
+        unsafe {
+            let sid = u32::try_from(forma_ohos_session_create(320, 240, 0xC0DE)).unwrap();
+            assert_eq!(forma_ohos_session_mount_demo(sid, 0), 0);
+
+            assert_eq!(
+                forma_ohos_session_set_locale(sid, ptr::null(), 5),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_set_locale(sid, valid_zh.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_set_locale(sid, bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(ERR_INVALID_UTF8, -7);
+            for invalid in [
+                malformed.as_slice(),
+                with_nul.as_slice(),
+                with_ws.as_slice(),
+                oversized.as_slice(),
+            ] {
+                assert_eq!(
+                    forma_ohos_session_set_locale(sid, invalid.as_ptr(), invalid.len()),
+                    ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                forma_ohos_session_set_locale(u32::MAX, valid_zh.as_ptr(), valid_zh.len()),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_set_locale(sid, valid_zh.as_ptr(), valid_zh.len()),
+                0
+            );
+            assert_eq!(crate::system_locale(sid).unwrap(), "zh-Hans-CN");
+            assert_eq!(
+                forma_ohos_session_set_locale(sid, valid_ar.as_ptr(), valid_ar.len()),
+                0
+            );
+            assert_eq!(crate::system_locale(sid).unwrap(), "ar-SA");
+
+            // IME cursor rect guards + focused TextInput lookup.
+            assert_eq!(
+                forma_ohos_session_get_ime_cursor_rect(sid, ptr::null_mut()),
+                ERR_NULL_PTR
+            );
+            let mut align_buf = [0u32; 8];
+            let unaligned =
+                align_buf.as_mut_ptr().cast::<u8>().add(1) as *mut FormaOhosImeCursorRect;
+            assert_eq!(
+                forma_ohos_session_get_ime_cursor_rect(sid, unaligned),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_get_ime_cursor_rect(u32::MAX, align_buf.as_mut_ptr().cast()),
+                ERR_RUNTIME
+            );
+            let sentinel = FormaOhosImeCursorRect {
+                x: 99.0,
+                y: 88.0,
+                width: 77.0,
+                height: 66.0,
+            };
+            let mut rect = sentinel;
+            // Before focusing a text input, returns 0 without mutating output.
+            assert_eq!(forma_ohos_session_get_ime_cursor_rect(sid, &mut rect), 0);
+            assert_eq!(rect, sentinel);
+
+            // Focus Quick Note via Tab and tick so geometry is populated.
+            assert_eq!(forma_ohos_session_on_key(sid, KEYCODE_TAB, 0, 1), 0);
+            assert!(forma_ohos_session_tick(sid) >= 0);
+            assert_eq!(forma_ohos_session_get_ime_cursor_rect(sid, &mut rect), 1);
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.width >= 0.0 && rect.height > 0.0);
+
+            // AccessibilityProvider action dispatch guards + round-trip.
+            let ax_json = crate::accessibility_snapshot_v3(sid).unwrap();
+            let id_marker = "\"id\":";
+            let id_start = ax_json.find(id_marker).unwrap() + id_marker.len();
+            let id_end = ax_json[id_start..]
+                .find(',')
+                .map(|off| id_start + off)
+                .unwrap();
+            let any_id: u64 = ax_json[id_start..id_end].parse().unwrap();
+
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::SET_TEXT,
+                    ptr::null(),
+                    4
+                ),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::SET_TEXT,
+                    bad_utf8.as_ptr(),
+                    bad_utf8.len()
+                ),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::SET_TEXT,
+                    ptr::null(),
+                    0
+                ),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(sid, any_id, 0xFFFF, ptr::null(), 0),
+                ERR_INVALID_ARG
+            );
+            let big_text = vec![b'x'; MAX_TEXT_INPUT_LEN + 1];
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::SET_TEXT,
+                    big_text.as_ptr(),
+                    big_text.len()
+                ),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    u32::MAX,
+                    any_id,
+                    a11y_action_code::CLICK,
+                    ptr::null(),
+                    0
+                ),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    (999u64 << 32) | 1,
+                    a11y_action_code::CLICK,
+                    ptr::null(),
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::GAIN_FOCUS,
+                    ptr::null(),
+                    0
+                ),
+                1
+            );
+            assert_eq!(
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::CLEAR_FOCUS,
+                    ptr::null(),
+                    0
+                ),
+                1
+            );
+            let codes = [
+                forma_ohos_session_set_locale(sid, bad_utf8.as_ptr(), bad_utf8.len()),
+                forma_ohos_session_get_ime_cursor_rect(sid, ptr::null_mut()),
+                forma_ohos_session_ax_perform_action(
+                    sid,
+                    any_id,
+                    a11y_action_code::SET_TEXT,
+                    bad_utf8.as_ptr(),
+                    bad_utf8.len(),
+                ),
             ];
             assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
             assert_eq!(forma_ohos_session_close(sid), 0);

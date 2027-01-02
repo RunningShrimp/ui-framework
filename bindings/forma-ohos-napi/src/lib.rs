@@ -21,8 +21,10 @@ use forma_kernel::{
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonyFoldPosture,
-    HarmonyFormFactor, HarmonySafeInsets, HarmonySurfaceAdapter, OhosTouchPoint, UdmfDropPayload,
-    keymap::map_harmonyos_key_full, parse_fold_creases_json, validate_ime_commit_v3,
+    HarmonyFormFactor, HarmonySafeInsets, HarmonySurfaceAdapter, ImeCursorRect, OhosSemanticAction,
+    OhosTouchPoint, UdmfDropPayload, keymap::map_harmonyos_key_full, map_ohos_a11y_action,
+    ohos_semantic_to_ax_action, parse_fold_creases_json, validate_bcp47_locale,
+    validate_ime_commit_v3,
 };
 use forma_render::CpuBackend;
 use forma_runtime::{
@@ -35,8 +37,8 @@ use forma_runtime::{
 
 pub use capi::{
     FORMA_OHOS_ABI_VERSION, FORMA_OHOS_ERR_ABI_MISMATCH, FormaOhosAppearance, FormaOhosFormFactor,
-    FormaOhosNodeContentHooks, FormaOhosNodeContentMountFn, FormaOhosNodeContentSyncFn,
-    FormaOhosNodeContentUnmountFn, FormaOhosTouchPoint,
+    FormaOhosImeCursorRect, FormaOhosNodeContentHooks, FormaOhosNodeContentMountFn,
+    FormaOhosNodeContentSyncFn, FormaOhosNodeContentUnmountFn, FormaOhosTouchPoint,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -692,6 +694,105 @@ impl OhosNapiHost {
     /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
     pub fn is_dark_mode(&self, session_id: u32) -> Result<bool, FormaError> {
         Ok(self.session_ref(session_id)?.dark_mode)
+    }
+
+    /// Validate and apply a BCP-47 system locale tag on `session_id` (`SPEC-V6-03-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for malformed locale tags or unknown sessions.
+    pub fn set_system_locale(
+        &mut self,
+        session_id: u32,
+        raw_locale: &str,
+    ) -> Result<(), FormaError> {
+        let normalized = validate_bcp47_locale(raw_locale)?;
+        let session = self.session_mut(session_id)?;
+        session.engine.set_locale(normalized);
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Return the active BCP-47 locale tag for `session_id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn system_locale(&self, session_id: u32) -> Result<String, FormaError> {
+        Ok(self.session_ref(session_id)?.engine.locale())
+    }
+
+    /// Query the focused text input's caret rectangle for IME candidate window placement.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or rect is invalid.
+    pub fn ime_cursor_rect(
+        &mut self,
+        session_id: u32,
+    ) -> Result<Option<ImeCursorRect>, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let Some(geom) = session.engine.focused_text_geometry() else {
+            return Ok(None);
+        };
+        let Some(rect) = geom.caret_rect else {
+            return Ok(None);
+        };
+        Ok(Some(ImeCursorRect::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        )?))
+    }
+
+    /// Dispatch an `OH_ArkUI_AccessibilityProvider` semantic action into `FrameEngine`.
+    ///
+    /// Returns `Ok(true)` if applied, `Ok(false)` if the node is absent/stale or unsupported.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for invalid action arguments or unknown session.
+    pub fn dispatch_ax_action(
+        &mut self,
+        session_id: u32,
+        element_id: u64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<bool, FormaError> {
+        let input = map_ohos_a11y_action(element_id, action_code, text_arg)?;
+        let session = self.session_mut(session_id)?;
+        let node = NodeId {
+            index: (input.node_id >> 32) as u32,
+            generation: (input.node_id & 0xFFFF_FFFF) as u32,
+        };
+        if !session.engine.ax().is_registered(node) {
+            return Ok(false);
+        }
+        let handled = match input.action {
+            OhosSemanticAction::ClearFocus => {
+                if session.engine.focus() == Some(node) {
+                    session.engine.set_focus(None)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            other => {
+                let Some(ax_action) = ohos_semantic_to_ax_action(other) else {
+                    return Ok(false);
+                };
+                let Some(root_cmd) = session.executor.root_command_id() else {
+                    return Ok(false);
+                };
+                let Some(root) = session.executor.node_id(root_cmd) else {
+                    return Ok(false);
+                };
+                session
+                    .engine
+                    .apply_semantic_action(root, node, ax_action)?
+            }
+        };
+        if handled {
+            session.needs_tick = true;
+        }
+        Ok(handled)
     }
 
     /// Return the number of live accessibility nodes currently registered in the session.
@@ -1633,6 +1734,59 @@ pub fn is_dark_mode(session_id: u32) -> Result<bool, FormaError> {
         host.try_borrow()
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .is_dark_mode(session_id)
+    })
+}
+
+/// Validate and apply a BCP-47 system locale tag through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, malformed locale tag, or unknown session.
+pub fn set_system_locale(session_id: u32, raw_locale: &str) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .set_system_locale(session_id, raw_locale)
+    })
+}
+
+/// Query the active BCP-47 locale tag through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn system_locale(session_id: u32) -> Result<String, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .system_locale(session_id)
+    })
+}
+
+/// Query the focused text input's IME cursor rectangle through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid rect.
+pub fn ime_cursor_rect(session_id: u32) -> Result<Option<ImeCursorRect>, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .ime_cursor_rect(session_id)
+    })
+}
+
+/// Dispatch an OHOS accessibility action through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, invalid action arguments, or unknown session.
+pub fn dispatch_ax_action(
+    session_id: u32,
+    element_id: u64,
+    action_code: u32,
+    text_arg: Option<String>,
+) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_ax_action(session_id, element_id, action_code, text_arg)
     })
 }
 

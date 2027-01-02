@@ -5,6 +5,41 @@
 use forma_kernel::{AxRelation, AxStates, FormaError, LiveRegion, RiskTier, Role};
 use forma_runtime::ImeEvent;
 
+/// Maximum accepted byte length for a BCP-47 locale tag passed across HarmonyOS C-ABI boundaries.
+pub const MAX_LOCALE_TAG_LEN: usize = 64;
+
+/// Strictly validates and canonicalizes an ASCII BCP-47 locale tag (`SPEC-V6-03-R2`).
+///
+/// Rejects empty strings, lengths above [`MAX_LOCALE_TAG_LEN`], NUL bytes, ASCII whitespace,
+/// underscores, non-ASCII characters, and malformed or `C`/`POSIX` tags.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `raw` fails validation.
+pub fn validate_bcp47_locale(raw: &str) -> Result<String, FormaError> {
+    if raw.is_empty() || raw.len() > MAX_LOCALE_TAG_LEN {
+        return Err(invalid_ime_a11y(format!(
+            "BCP-47 locale length {} out of range 1..={MAX_LOCALE_TAG_LEN}",
+            raw.len()
+        )));
+    }
+    if !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_whitespace() || (!b.is_ascii_alphanumeric() && b != b'-'))
+    {
+        return Err(invalid_ime_a11y(
+            "BCP-47 locale contains NUL, whitespace, or non-ASCII/invalid characters",
+        ));
+    }
+    if !crate::common::locale::is_valid_bcp47(raw) {
+        return Err(invalid_ime_a11y(format!(
+            "invalid BCP-47 locale tag: {raw}"
+        )));
+    }
+    crate::common::locale::normalize_bcp47_tag(raw)
+        .ok_or_else(|| invalid_ime_a11y(format!("unsupported locale tag: {raw}")))
+}
+
 /// IME 光标矩形(逻辑 dp,用于候选窗定位)。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImeCursorRect {
@@ -536,6 +571,27 @@ impl OhosAccessibilityBridge {
     pub const fn focus(&self) -> Option<u64> {
         self.focus
     }
+
+    /// Validate `element_id` against the live mirror table and map an OHOS action code.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `element_id` is not present, `action_code` is
+    /// unknown, or `SET_TEXT` omits text.
+    pub fn dispatch_provider_action(
+        &self,
+        element_id: u64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<(OhosA11yInput, Option<forma_runtime::AxAction>), FormaError> {
+        if !self.elements.iter().any(|el| el.element_id == element_id) {
+            return Err(invalid_ime_a11y(format!(
+                "OHOS AccessibilityProvider unknown element_id={element_id:#x}"
+            )));
+        }
+        let input = map_ohos_a11y_action(element_id, action_code, text_arg)?;
+        let runtime_action = ohos_semantic_to_ax_action(input.action.clone());
+        Ok((input, runtime_action))
+    }
 }
 
 fn element_from_wire(node: &crate::common::accesskit_decode::DecodedNode) -> OhosA11yElement {
@@ -568,10 +624,8 @@ fn element_from_wire(node: &crate::common::accesskit_decode::DecodedNode) -> Oho
 }
 
 /// Maps an [`OhosSemanticAction`] to the runtime [`forma_runtime::AxAction`] contract.
-#[cfg_attr(not(all(target_os = "linux", target_env = "ohos")), allow(dead_code))]
-pub(crate) fn ohos_semantic_to_ax_action(
-    action: OhosSemanticAction,
-) -> Option<forma_runtime::AxAction> {
+#[must_use]
+pub fn ohos_semantic_to_ax_action(action: OhosSemanticAction) -> Option<forma_runtime::AxAction> {
     match action {
         OhosSemanticAction::Press => Some(forma_runtime::AxAction::Press),
         OhosSemanticAction::Focus => Some(forma_runtime::AxAction::Focus),
@@ -913,5 +967,105 @@ mod tests {
         assert!(validate_ime_commit_v3("你好", 0, -2, 0).is_err());
         assert!(validate_ime_commit_v3("你好", 0, 0, -2).is_err());
         assert!(validate_ime_commit_v3("你好", 0, 0, 7).is_err());
+    }
+
+    #[test]
+    fn ohos_locale_ime_and_a11y_provider_dispatch_roundtrip() {
+        // BCP-47 locale validation & normalization.
+        assert_eq!(validate_bcp47_locale("en-US").unwrap(), "en-US");
+        assert_eq!(validate_bcp47_locale("zh-hans-cn").unwrap(), "zh-Hans-CN");
+        assert_eq!(validate_bcp47_locale("ar-SA").unwrap(), "ar-SA");
+        assert_eq!(validate_bcp47_locale("en-001").unwrap(), "en-001");
+        let over_limit = "a".repeat(MAX_LOCALE_TAG_LEN + 1);
+        for bad in [
+            "",
+            " ",
+            " en-US",
+            "en-US ",
+            "en US",
+            "en-US\0",
+            "zh_CN",
+            "中文",
+            "a",
+            "en-",
+            "en--US",
+            "C",
+            "POSIX",
+            over_limit.as_str(),
+        ] {
+            assert!(
+                validate_bcp47_locale(bad).is_err(),
+                "expected invalid locale for {bad:?}"
+            );
+        }
+
+        // IME composing -> cursor rect update -> commit round-trip.
+        let mut ime = OhosImeBridge::new();
+        ime.apply_event(OhosImeEvent::Begin).unwrap();
+        assert!(ime.is_composing());
+        ime.apply_event(OhosImeEvent::Preedit {
+            text: "ni".to_owned(),
+            cursor_offset: 2,
+        })
+        .unwrap();
+        let rect = ImeCursorRect::new(24.0, 64.0, 2.0, 18.0).unwrap();
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::CursorRect(rect)).unwrap(),
+            OhosImeAction::UpdateCursorRect(rect)
+        );
+        assert_eq!(ime.cursor_rect(), Some(rect));
+        ime.apply_event(OhosImeEvent::Commit {
+            text: "你".to_owned(),
+        })
+        .unwrap();
+        assert!(!ime.is_composing());
+        assert_eq!(ime.preedit(), "");
+
+        // AccessibilityProvider live-element validation & action dispatch.
+        let mut tree = AccessibilityTree::default();
+        let btn = NodeId {
+            index: 11,
+            generation: 3,
+        };
+        tree.register(btn, Role::Button, "提交").unwrap();
+        let bytes = encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let mut provider = OhosAccessibilityBridge::new();
+        assert_eq!(provider.apply_accesskit_update(&bytes).unwrap(), 1);
+        let packed_btn = (u64::from(btn.index) << 32) | u64::from(btn.generation);
+
+        let (click_in, click_ax) = provider
+            .dispatch_provider_action(packed_btn, a11y_action_code::CLICK, None)
+            .unwrap();
+        assert_eq!(click_in.node_id, packed_btn);
+        assert_eq!(click_in.action, OhosSemanticAction::Press);
+        assert_eq!(click_ax, Some(forma_runtime::AxAction::Press));
+
+        let (_, set_text_ax) = provider
+            .dispatch_provider_action(
+                packed_btn,
+                a11y_action_code::SET_TEXT,
+                Some("ok".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            set_text_ax,
+            Some(forma_runtime::AxAction::SetValue("ok".to_owned()))
+        );
+
+        assert!(
+            provider
+                .dispatch_provider_action((99u64 << 32) | 1, a11y_action_code::CLICK, None)
+                .is_err()
+        );
+        assert!(
+            provider
+                .dispatch_provider_action(packed_btn, a11y_action_code::SET_TEXT, None)
+                .is_err()
+        );
+        assert!(
+            provider
+                .dispatch_provider_action(packed_btn, 0xFFFF, None)
+                .is_err()
+        );
     }
 }

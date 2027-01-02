@@ -2,6 +2,8 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
+import { inputMethod } from '@kit.IMEKit';
+import i18n from '@ohos.i18n';
 import formaHost from 'libforma_ohos_host.so';
 
 const LOG_DOMAIN: number = 0xF026;
@@ -87,6 +89,9 @@ export default class EntryAbility extends UIAbility {
   private foldListenerRegistered: boolean = false;
   private displayListenerRegistered: boolean = false;
   private lastDensityPixels: number | undefined = undefined;
+  private lastSystemLocale: string | undefined = undefined;
+  private imeController: inputMethod.InputMethodController | undefined = undefined;
+  private imeAttached: boolean = false;
   private childWindows: Map<string, window.Window> = new Map();
   private pendingChildWindows: Set<string> = new Set();
   private windowStageEpoch: number = 0;
@@ -95,6 +100,7 @@ export default class EntryAbility extends UIAbility {
     this.isPcFormFactor = isPcDeviceType(deviceInfo.deviceType);
     const isDark = this.context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.syncAppearance(isDark, this.context?.config);
+    this.syncSystemLocale();
     hilog.warn(
       LOG_DOMAIN,
       LOG_TAG,
@@ -188,9 +194,108 @@ export default class EntryAbility extends UIAbility {
     formaHost.setAppearance(this.isPcFormFactor, dark, probe.contrastMode, probe.reducedMotion);
   }
 
+  private syncSystemLocale(): void {
+    try {
+      const locale = i18n.System.getSystemLocale();
+      if (typeof locale !== 'string' || locale.length === 0) {
+        return;
+      }
+      if (this.lastSystemLocale === locale) {
+        return;
+      }
+      const ok = formaHost.setLocale(locale);
+      if (ok) {
+        this.lastSystemLocale = locale;
+      }
+      hilog.warn(
+        LOG_DOMAIN,
+        LOG_TAG,
+        'FORMA_OHOS_LOCALE locale=%{public}s ok=%{public}s',
+        locale,
+        String(ok)
+      );
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'i18n.System.getSystemLocale failed: %{public}s', String(err));
+    }
+  }
+
+  private setupImeController(epoch: number): void {
+    if (this.imeController) {
+      return;
+    }
+    try {
+      const controller = inputMethod.getController();
+      controller.on('insertText', (text: string) => {
+        if (this.windowStageEpoch !== epoch || typeof text !== 'string' || text.length === 0) {
+          return;
+        }
+        const rc = formaHost.onImeCommitV3(text, -1, -1, -1);
+        if (rc < 0) {
+          hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit onImeCommitV3 failed rc=%{public}d', rc);
+          return;
+        }
+        this.syncImeCursorAnchor();
+      });
+      controller.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus) => {
+        if (this.windowStageEpoch !== epoch) {
+          return;
+        }
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_STATUS status=%{public}d', Number(status));
+      });
+      this.imeController = controller;
+      this.imeAttached = true;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_READY bridge=IMEKit');
+    } catch (err) {
+      this.imeController = undefined;
+      this.imeAttached = false;
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'IMEKit getController setup failed: %{public}s', String(err));
+    }
+  }
+
+  private syncImeCursorAnchor(): void {
+    if (!this.imeController || !this.imeAttached) {
+      return;
+    }
+    try {
+      const rect = formaHost.getImeCursorRect();
+      if (!rect) {
+        return;
+      }
+      this.imeController.updateCursor({
+        left: rect.x,
+        top: rect.y,
+        width: rect.width,
+        height: rect.height
+      }).catch((err: Object) => {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit updateCursor failed: %{public}s', String(err));
+      });
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'syncImeCursorAnchor failed: %{public}s', String(err));
+    }
+  }
+
+  private teardownImeController(): void {
+    const controller = this.imeController;
+    this.imeController = undefined;
+    this.imeAttached = false;
+    if (!controller) {
+      return;
+    }
+    try {
+      controller.off('insertText');
+      controller.off('sendKeyboardStatus');
+      controller.detach().catch((err: Object) => {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit detach failed: %{public}s', String(err));
+      });
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit teardown failed: %{public}s', String(err));
+    }
+  }
+
   onConfigurationUpdate(newConfig: Configuration): void {
     const isDark = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.syncAppearance(isDark, newConfig);
+    this.syncSystemLocale();
     this.syncDisplayDensity();
     hilog.warn(LOG_DOMAIN, LOG_TAG, 'ConfigurationUpdate dark=%{public}s', String(isDark));
   }
@@ -208,6 +313,8 @@ export default class EntryAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     const isDark = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.syncAppearance(isDark, this.context.config);
+    this.syncSystemLocale();
+    const epoch = this.windowStageEpoch;
 
     windowStage.getMainWindow((err, win) => {
       if (err.code !== 0 || !win) {
@@ -239,6 +346,9 @@ export default class EntryAbility extends UIAbility {
       }
       this.contentLoaded = true;
       this.applyPcWindowChrome();
+      if (this.windowStageEpoch === epoch) {
+        this.setupImeController(epoch);
+      }
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
     });
   }
@@ -274,6 +384,7 @@ export default class EntryAbility extends UIAbility {
       this.displayListenerRegistered = false;
     }
     this.lastDensityPixels = undefined;
+    this.teardownImeController();
     if (this.mainWindow) {
       this.mainWindow.off('avoidAreaChange');
       this.mainWindow.off('windowSizeChange');

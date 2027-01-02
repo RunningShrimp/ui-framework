@@ -42,10 +42,11 @@ pub use framebuffer::{
     copy_rgba_rows_by_stride, sanitize_damage_region,
 };
 pub use ime_a11y::{
-    ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
-    OhosImeBridge, OhosImeCommitV3, OhosImeEvent, OhosSemanticAction, element_id_to_i32,
-    map_ohos_a11y_action, map_ohos_ime_event, packed_element_id_to_i32,
-    project_accesskit_to_ohos_elements, scale_a11y_rect_to_px, validate_ime_commit_v3,
+    ImeCursorRect, MAX_LOCALE_TAG_LEN, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge,
+    OhosImeAction, OhosImeBridge, OhosImeCommitV3, OhosImeEvent, OhosSemanticAction,
+    a11y_action_code, element_id_to_i32, map_ohos_a11y_action, map_ohos_ime_event,
+    ohos_semantic_to_ax_action, packed_element_id_to_i32, project_accesskit_to_ohos_elements,
+    scale_a11y_rect_to_px, validate_bcp47_locale, validate_ime_commit_v3,
 };
 pub use stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonyFoldPosture, HarmonySafeInsets,

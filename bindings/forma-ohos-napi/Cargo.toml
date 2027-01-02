@@ -24,9 +24,27 @@ default = []
 # ArkTS proc-macro NAPI exports are intentionally absent until `napi-ohos` and
 # `napi-derive-ohos` are registered in `docs/design/DEPENDENCY-REGISTRY.md`.
 # HarmonyOS hosts load the C-ABI surface in `src/capi.rs` via `dlopen`/`dlsym`.
+# Optional font/CJK feature matrix (`SPEC-V6-03-R2`).
+# Stripped `aarch64-unknown-linux-ohos` `libforma_ohos_napi.so` byte budgets
+# (`panic = "abort"`, `opt-level = "z"`, `lto = "fat"`, `discard-eh.lds`; hard gate: <= 2,500,000 B):
+#   - `default = []`: baseline CPU-only runtime with zero bundled fonts or ICU4X dict
+#     (measured 2,376,664 B in Wave 43; enforced by `scripts/build-ohos-host.sh`).
+#   - `system-fonts`: forwards `forma-runtime/system-fonts` (fontique discovery); disabled in
+#     `default` because HarmonyOS hosts register font packs via `register_font_data`.
+#   - `embedded-latin-font` / `latin-only`: adds `NotoSans-Regular.ttf` (~607 KiB asset payload);
+#     verify against the 2,500,000 B gate before shipping inside the default `.so`.
+#   - `cjk-segmentation` / `cjk-lite`: adds ICU4X complex-script segmentation (~3 MiB raw impact)
+#     plus Latin fallback; OPT-IN / external-font-pack mode (> 2,500,000 B ceiling on default).
+#   - `embedded-cjk-font` / `full-cjk`: adds `NotoSansSC-Regular.otf` (~1.74 MiB asset payload) on
+#     top of `latin-only` + `cjk-segmentation`; OPT-IN / external-font-pack mode (> 2,500,000 B
+#     ceiling — NEVER enable in `default`).
+system-fonts = ["forma-runtime/system-fonts"]
 embedded-latin-font = ["forma-runtime/embedded-latin-font"]
 embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
+latin-only = ["embedded-latin-font"]
+cjk-lite = ["embedded-latin-font", "cjk-segmentation"]
+full-cjk = ["embedded-latin-font", "embedded-cjk-font", "cjk-segmentation"]
 
 [lints.rust]
 unsafe_code = "deny"

@@ -29,6 +29,7 @@ constexpr uint64_t kMaxSurfaceDim = 8192;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
 constexpr size_t kMaxFoldCreasesJsonLen = 2048;
 constexpr size_t kMaxTextInputLen = 4096;
+constexpr size_t kMaxLocaleTagLen = 64;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
 constexpr size_t kMaxAxSnapshotBytes = 1024 * 1024;
 constexpr int kFenceTimeoutMs = 1000;
@@ -36,6 +37,7 @@ constexpr int32_t kErrAbiMismatch = -10;
 // Disjoint from Rust C-ABI error codes (-1..-10) so callers can distinguish JS glue failures.
 constexpr int32_t kErrJsInvalidArg = -101;
 constexpr int32_t kErrJsUnavailable = -102;
+constexpr int32_t kA11yResultFailed = -1;
 
 #define FORMA_LOGW(...) ((void)OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, __VA_ARGS__))
 #define FORMA_LOGE(...) ((void)OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, __VA_ARGS__))
@@ -83,6 +85,42 @@ struct FormaOhosTouchPoint {
 static_assert(sizeof(FormaOhosTouchPoint) == 20, "FormaOhosTouchPoint size mismatch");
 static_assert(alignof(FormaOhosTouchPoint) == 4, "FormaOhosTouchPoint align mismatch");
 
+struct FormaOhosImeCursorRect {
+    float x;
+    float y;
+    float width;
+    float height;
+};
+static_assert(sizeof(FormaOhosImeCursorRect) == 16, "FormaOhosImeCursorRect size mismatch");
+static_assert(alignof(FormaOhosImeCursorRect) == 4, "FormaOhosImeCursorRect align mismatch");
+
+// Dynamically resolved OpenHarmony IMEKit (`libohinputmethod.so`) and ArkUI AccessibilityProvider
+// (`libace_ndk.z.so`, API 13+) symbols; avoids hard DT_NEEDED entries so API 12 loads cleanly.
+struct OhosImeNativeApi {
+    void* handle = nullptr;
+    int32_t (*controller_attach)(void* text_editor_proxy, void* attach_options, void** input_method_proxy) = nullptr;
+    int32_t (*controller_detach)(void* input_method_proxy) = nullptr;
+    void* (*cursor_info_create)(double left, double top, double width, double height) = nullptr;
+    void (*cursor_info_destroy)(void* cursor_info) = nullptr;
+    int32_t (*proxy_notify_cursor_update)(void* input_method_proxy, void* cursor_info) = nullptr;
+};
+
+struct OhosA11yProviderCallbacks {
+    int32_t (*find_node_infos_by_id)(int64_t element_id, uint32_t mode, int32_t request_id, void* element_list);
+    int32_t (*find_node_infos_by_text)(int64_t element_id, const char* text, int32_t request_id, void* element_list);
+    int32_t (*find_focused_node)(int64_t element_id, uint32_t focus_type, int32_t request_id, void* element_info);
+    int32_t (*find_next_focus_node)(int64_t element_id, uint32_t direction, int32_t request_id, void* element_info);
+    int32_t (*execute_action)(int64_t element_id, uint32_t action, void* action_arguments, int32_t request_id);
+    int32_t (*clear_focused_node)(void);
+    int32_t (*get_node_cursor_position)(int64_t element_id, int32_t request_id, int32_t* index);
+};
+
+struct OhosA11yNativeApi {
+    void* handle = nullptr;
+    int32_t (*get_native_provider)(OH_NativeXComponent* component, void** provider) = nullptr;
+    int32_t (*register_callback)(void* provider, OhosA11yProviderCallbacks* callbacks) = nullptr;
+};
+
 struct RustOhosApi {
     uint32_t (*abi_version)(void) = nullptr;
     int32_t (*abi_handshake)(uint32_t expected_version) = nullptr;
@@ -108,6 +146,9 @@ struct RustOhosApi {
     int32_t (*on_composition)(uint32_t session_id, uint8_t phase, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*ime_commit_v3)(uint32_t session_id, const uint8_t* utf8_ptr, size_t utf8_len, int32_t cursor, int32_t composing_start, int32_t composing_end) = nullptr;
+    int32_t (*set_locale)(uint32_t session_id, const uint8_t* locale_ptr, size_t locale_len) = nullptr;
+    int32_t (*get_ime_cursor_rect)(uint32_t session_id, FormaOhosImeCursorRect* out_rect) = nullptr;
+    int32_t (*ax_perform_action)(uint32_t session_id, uint64_t element_id, uint32_t action_code, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*mount_demo)(uint32_t session_id, uint8_t dark) = nullptr;
     int64_t (*render_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
     int64_t (*export_fhmc)(uint32_t session_id, uint8_t* out_buf, size_t out_cap) = nullptr;
@@ -220,10 +261,23 @@ struct HostState {
     bool has_pending_scale_factor = false;
     float pending_scale_factor = 1.0f;
     uint64_t pending_scale_seq = 0;
+    bool has_pending_locale = false;
+    char pending_locale[kMaxLocaleTagLen + 1] = {};
+    size_t pending_locale_len = 0;
+    uint64_t pending_locale_seq = 0;
+    void* ime_proxy = nullptr;
+    bool ime_bound = false;
+    int32_t ime_attach_rc = kErrJsUnavailable;
+    void* a11y_provider = nullptr;
+    bool a11y_bound = false;
+    int32_t a11y_provider_rc = kErrJsUnavailable;
 };
 
 pthread_once_t g_rust_init_once = PTHREAD_ONCE_INIT;
+pthread_once_t g_ime_a11y_init_once = PTHREAD_ONCE_INIT;
 RustOhosApi g_rust_api;
+OhosImeNativeApi g_ime_api;
+OhosA11yNativeApi g_a11y_api;
 bool g_rust_api_ready = false;
 
 // Lock order: always acquire g_draw_mutex before g_mutex (never reverse).
@@ -321,6 +375,9 @@ static void InitRustApiOnce() {
         OptionalSym(handle, "forma_ohos_session_clipboard_set_image_rgba", &api.clipboard_set_image_rgba);
         OptionalSym(handle, "forma_ohos_session_clipboard_get_image_rgba", &api.clipboard_get_image_rgba);
         OptionalSym(handle, "forma_ohos_udmf_validate_payload", &api.udmf_validate_payload);
+        OptionalSym(handle, "forma_ohos_session_set_locale", &api.set_locale);
+        OptionalSym(handle, "forma_ohos_session_get_ime_cursor_rect", &api.get_ime_cursor_rect);
+        OptionalSym(handle, "forma_ohos_session_ax_perform_action", &api.ax_perform_action);
         const int32_t hs = api.abi_handshake(kExpectedRustAbiVersion);
         if (hs == 0) {
             ok = true;
@@ -338,6 +395,179 @@ static void InitRustApiOnce() {
         (void)dlclose(handle);
     }
     FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=%{public}d", ok ? 1 : 0);
+}
+
+static void InitImeA11yApisOnce() {
+    dlerror();
+    void* ime_handle = dlopen("libohinputmethod.so", RTLD_LAZY);
+    if (ime_handle != nullptr) {
+        g_ime_api.handle = ime_handle;
+        OptionalSym(ime_handle, "OH_InputMethodController_Attach", &g_ime_api.controller_attach);
+        OptionalSym(ime_handle, "OH_InputMethodController_Detach", &g_ime_api.controller_detach);
+        OptionalSym(ime_handle, "OH_CursorInfo_Create", &g_ime_api.cursor_info_create);
+        OptionalSym(ime_handle, "OH_CursorInfo_Destroy", &g_ime_api.cursor_info_destroy);
+        OptionalSym(ime_handle, "OH_InputMethodProxy_NotifyCursorUpdate", &g_ime_api.proxy_notify_cursor_update);
+    } else {
+        FORMA_LOGW("libohinputmethod.so unavailable; IMEKit ArkTS bridge remains fallback");
+    }
+
+    dlerror();
+    void* ace_handle = dlopen("libace_ndk.z.so", RTLD_LAZY);
+    if (ace_handle != nullptr) {
+        g_a11y_api.handle = ace_handle;
+        OptionalSym(ace_handle, "OH_NativeXComponent_GetNativeAccessibilityProvider", &g_a11y_api.get_native_provider);
+        OptionalSym(ace_handle, "OH_ArkUI_AccessibilityProviderRegisterCallback", &g_a11y_api.register_callback);
+    }
+}
+
+void EnsureImeA11yApisLoaded() {
+    (void)pthread_once(&g_ime_a11y_init_once, InitImeA11yApisOnce);
+}
+
+int32_t NotifyImeCursorRectNative(const FormaOhosImeCursorRect& rect) {
+    EnsureImeA11yApisLoaded();
+    void* proxy = nullptr;
+    {
+        MutexGuard lock(g_mutex);
+        proxy = g_state.ime_proxy;
+    }
+    if (proxy == nullptr ||
+        g_ime_api.cursor_info_create == nullptr ||
+        g_ime_api.cursor_info_destroy == nullptr ||
+        g_ime_api.proxy_notify_cursor_update == nullptr) {
+        return kErrJsUnavailable;
+    }
+    void* info = g_ime_api.cursor_info_create(
+        static_cast<double>(rect.x),
+        static_cast<double>(rect.y),
+        static_cast<double>(rect.width),
+        static_cast<double>(rect.height));
+    if (info == nullptr) {
+        return kErrJsUnavailable;
+    }
+    const int32_t rc = g_ime_api.proxy_notify_cursor_update(proxy, info);
+    g_ime_api.cursor_info_destroy(info);
+    return rc;
+}
+
+int32_t A11yFindNodeInfosByIdCB(int64_t element_id, uint32_t mode, int32_t request_id, void* element_list) {
+    (void)element_id;
+    (void)mode;
+    (void)request_id;
+    (void)element_list;
+    // Node-list builder setters require API 13+ SDK device verification (PENDING-HARDWARE-OHOS).
+    return kA11yResultFailed;
+}
+
+int32_t A11yFindNodeInfosByTextCB(int64_t element_id, const char* text, int32_t request_id, void* element_list) {
+    (void)element_id;
+    (void)text;
+    (void)request_id;
+    (void)element_list;
+    return kA11yResultFailed;
+}
+
+int32_t A11yFindFocusedNodeCB(int64_t element_id, uint32_t focus_type, int32_t request_id, void* element_info) {
+    (void)element_id;
+    (void)focus_type;
+    (void)request_id;
+    (void)element_info;
+    return kA11yResultFailed;
+}
+
+int32_t A11yFindNextFocusNodeCB(int64_t element_id, uint32_t direction, int32_t request_id, void* element_info) {
+    (void)element_id;
+    (void)direction;
+    (void)request_id;
+    (void)element_info;
+    return kA11yResultFailed;
+}
+
+int32_t A11yExecuteActionCB(int64_t element_id, uint32_t action, void* action_arguments, int32_t request_id) {
+    (void)action_arguments;
+    (void)request_id;
+    if (element_id < 0) {
+        return kA11yResultFailed;
+    }
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || api->ax_perform_action == nullptr || sid == 0) {
+        return kA11yResultFailed;
+    }
+    const int32_t rc = api->ax_perform_action(
+        sid, static_cast<uint64_t>(element_id), action, nullptr, 0);
+    return rc == 1 ? 0 : kA11yResultFailed;
+}
+
+int32_t A11yClearFocusedNodeCB(void) {
+    return kA11yResultFailed;
+}
+
+int32_t A11yGetNodeCursorPositionCB(int64_t element_id, int32_t request_id, int32_t* index) {
+    (void)element_id;
+    (void)request_id;
+    (void)index;
+    return kA11yResultFailed;
+}
+
+OhosA11yProviderCallbacks g_a11y_callbacks = {
+    .find_node_infos_by_id = A11yFindNodeInfosByIdCB,
+    .find_node_infos_by_text = A11yFindNodeInfosByTextCB,
+    .find_focused_node = A11yFindFocusedNodeCB,
+    .find_next_focus_node = A11yFindNextFocusNodeCB,
+    .execute_action = A11yExecuteActionCB,
+    .clear_focused_node = A11yClearFocusedNodeCB,
+    .get_node_cursor_position = A11yGetNodeCursorPositionCB,
+};
+
+void BindAccessibilityProviderForXComponent(OH_NativeXComponent* native_xc) {
+    EnsureImeA11yApisLoaded();
+    if (native_xc == nullptr ||
+        g_a11y_api.get_native_provider == nullptr ||
+        g_a11y_api.register_callback == nullptr) {
+        MutexGuard lock(g_mutex);
+        g_state.a11y_bound = false;
+        g_state.a11y_provider = nullptr;
+        g_state.a11y_provider_rc = kErrJsUnavailable;
+        FORMA_LOGW("AccessibilityProvider symbols unavailable; rc=%{public}d", kErrJsUnavailable);
+        return;
+    }
+    void* provider = nullptr;
+    const int32_t get_rc = g_a11y_api.get_native_provider(native_xc, &provider);
+    if (get_rc != 0 || provider == nullptr) {
+        MutexGuard lock(g_mutex);
+        g_state.a11y_bound = false;
+        g_state.a11y_provider = nullptr;
+        g_state.a11y_provider_rc = (get_rc != 0) ? get_rc : kErrJsUnavailable;
+        FORMA_LOGW("GetNativeAccessibilityProvider failed rc=%{public}d", g_state.a11y_provider_rc);
+        return;
+    }
+    const int32_t reg_rc = g_a11y_api.register_callback(provider, &g_a11y_callbacks);
+    MutexGuard lock(g_mutex);
+    g_state.a11y_provider = provider;
+    g_state.a11y_bound = (reg_rc == 0);
+    g_state.a11y_provider_rc = reg_rc;
+    FORMA_LOGW("FORMA_OHOS_A11Y_PROVIDER bound=%{public}d rc=%{public}d",
+               g_state.a11y_bound ? 1 : 0,
+               reg_rc);
+}
+
+void ProbeImeNativeControllerStatus() {
+    EnsureImeA11yApisLoaded();
+    MutexGuard lock(g_mutex);
+    if (g_ime_api.controller_attach == nullptr || g_ime_api.cursor_info_create == nullptr) {
+        g_state.ime_bound = false;
+        g_state.ime_attach_rc = kErrJsUnavailable;
+    } else if (g_state.ime_proxy == nullptr) {
+        // Native attach requires a live InputMethod_TextEditorProxy bound to an active text editor.
+        g_state.ime_bound = false;
+        g_state.ime_attach_rc = kErrJsUnavailable;
+    }
 }
 
 bool AppearanceEqual(const FormaOhosAppearance& a, const FormaOhosAppearance& b) {
@@ -730,6 +960,10 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     bool has_pending_scale = false;
     float pending_scale = 1.0f;
     uint64_t copied_scale_seq = 0;
+    bool has_pending_locale = false;
+    char pending_locale[kMaxLocaleTagLen + 1] = {};
+    size_t pending_locale_len = 0;
+    uint64_t copied_locale_seq = 0;
     {
         MutexGuard lock(g_mutex);
         old_sid = g_state.session_id;
@@ -781,6 +1015,16 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             has_pending_scale = true;
             pending_scale = g_state.pending_scale_factor;
             copied_scale_seq = g_state.pending_scale_seq;
+        }
+        if (g_state.has_pending_locale && g_state.pending_locale_len > 0) {
+            has_pending_locale = true;
+            const size_t copy_len = g_state.pending_locale_len <= kMaxLocaleTagLen
+                ? g_state.pending_locale_len
+                : kMaxLocaleTagLen;
+            memcpy(pending_locale, g_state.pending_locale, copy_len);
+            pending_locale[copy_len] = '\0';
+            pending_locale_len = copy_len;
+            copied_locale_seq = g_state.pending_locale_seq;
         }
     }
     if (!pending_buf_ok) {
@@ -897,6 +1141,13 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             FORMA_LOGW("replaying pending scale_factor returned %{public}d", scale_rc);
         }
     }
+    if (has_pending_locale && api->set_locale != nullptr && pending_locale_len > 0) {
+        const int32_t loc_rc = api->set_locale(
+            sid, reinterpret_cast<const uint8_t*>(pending_locale), pending_locale_len);
+        if (loc_rc != 0) {
+            FORMA_LOGW("replaying pending locale returned %{public}d", loc_rc);
+        }
+    }
 
     {
         MutexGuard lock(g_mutex);
@@ -927,6 +1178,11 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         }
         if (has_pending_scale && g_state.pending_scale_seq == copied_scale_seq) {
             g_state.has_pending_scale_factor = false;
+        }
+        if (has_pending_locale && g_state.pending_locale_seq == copied_locale_seq) {
+            g_state.has_pending_locale = false;
+            g_state.pending_locale[0] = '\0';
+            g_state.pending_locale_len = 0;
         }
     }
     *out_rw = rw;
@@ -1656,6 +1912,214 @@ napi_value JsOnDisplayScale(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsSetLocale(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeBool(env, false);
+    }
+    napi_valuetype value_type = napi_undefined;
+    if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_string) {
+        return MakeBool(env, false);
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
+        len == 0 || len > kMaxLocaleTagLen) {
+        return MakeBool(env, false);
+    }
+    char buf[kMaxLocaleTagLen + 1] = {};
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, args[0], buf, sizeof(buf), &written) != napi_ok ||
+        written == 0 || written > kMaxLocaleTagLen) {
+        return MakeBool(env, false);
+    }
+    buf[written] = '\0';
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+        if (sid == 0) {
+            memcpy(g_state.pending_locale, buf, written);
+            g_state.pending_locale[written] = '\0';
+            g_state.pending_locale_len = written;
+            g_state.has_pending_locale = true;
+            g_state.pending_locale_seq += 1;
+            return MakeBool(env, true);
+        }
+    }
+    if (api == nullptr || api->set_locale == nullptr) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->set_locale(sid, reinterpret_cast<const uint8_t*>(buf), written);
+    return MakeBool(env, rc == 0);
+}
+
+napi_value JsGetImeCursorRect(napi_env env, napi_callback_info info) {
+    (void)info;
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    FormaOhosImeCursorRect rect = {};
+    int32_t rc = kErrJsUnavailable;
+    {
+        MutexGuard draw_lock(g_draw_mutex);
+        uint32_t sid = 0;
+        {
+            MutexGuard lock(g_mutex);
+            sid = g_state.session_id;
+        }
+        if (api != nullptr && api->get_ime_cursor_rect != nullptr && sid != 0) {
+            rc = api->get_ime_cursor_rect(sid, &rect);
+        }
+    }
+    if (rc != 1) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    (void)NotifyImeCursorRectNative(rect);
+    napi_value obj = nullptr;
+    if (napi_create_object(env, &obj) != napi_ok) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    napi_value vx = nullptr;
+    napi_value vy = nullptr;
+    napi_value vw = nullptr;
+    napi_value vh = nullptr;
+    if (napi_create_double(env, static_cast<double>(rect.x), &vx) != napi_ok ||
+        napi_create_double(env, static_cast<double>(rect.y), &vy) != napi_ok ||
+        napi_create_double(env, static_cast<double>(rect.width), &vw) != napi_ok ||
+        napi_create_double(env, static_cast<double>(rect.height), &vh) != napi_ok ||
+        napi_set_named_property(env, obj, "x", vx) != napi_ok ||
+        napi_set_named_property(env, obj, "y", vy) != napi_ok ||
+        napi_set_named_property(env, obj, "width", vw) != napi_ok ||
+        napi_set_named_property(env, obj, "height", vh) != napi_ok) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    return obj;
+}
+
+bool ParseStrictU64Decimal(const char* text, size_t len, uint64_t* out) {
+    if (text == nullptr || len == 0 || out == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long val = strtoull(text, &end, 10);
+    if (errno != 0 || end != text + len) {
+        return false;
+    }
+    *out = static_cast<uint64_t>(val);
+    return true;
+}
+
+napi_value JsPerformAxAction(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 2) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    napi_valuetype id_type = napi_undefined;
+    if (napi_typeof(env, args[0], &id_type) != napi_ok || id_type != napi_string) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    char id_buf[32] = {};
+    size_t id_len = 0;
+    if (napi_get_value_string_utf8(env, args[0], id_buf, sizeof(id_buf), &id_len) != napi_ok ||
+        id_len == 0 || id_len >= sizeof(id_buf)) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    uint64_t element_id = 0;
+    if (!ParseStrictU64Decimal(id_buf, id_len, &element_id)) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    double raw_action = -1.0;
+    if (napi_get_value_double(env, args[1], &raw_action) != napi_ok ||
+        !isfinite(raw_action) || raw_action < 0.0 ||
+        raw_action > static_cast<double>(UINT32_MAX) ||
+        static_cast<double>(static_cast<uint32_t>(raw_action)) != raw_action) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    const uint32_t action_code = static_cast<uint32_t>(raw_action);
+
+    OwnedArray<char> text_buf;
+    const uint8_t* text_ptr = nullptr;
+    size_t text_len = 0;
+    if (argc >= 3) {
+        napi_valuetype text_type = napi_undefined;
+        if (napi_typeof(env, args[2], &text_type) != napi_ok) {
+            return MakeInt32(env, kErrJsInvalidArg);
+        }
+        if (text_type == napi_string) {
+            size_t len = 0;
+            if (napi_get_value_string_utf8(env, args[2], nullptr, 0, &len) != napi_ok ||
+                len > kMaxTextInputLen) {
+                return MakeInt32(env, kErrJsInvalidArg);
+            }
+            if (!text_buf.alloc(len + 1)) {
+                return MakeInt32(env, kErrJsUnavailable);
+            }
+            size_t written = 0;
+            if (napi_get_value_string_utf8(env, args[2], text_buf.data(), text_buf.size(), &written) != napi_ok ||
+                written > kMaxTextInputLen) {
+                return MakeInt32(env, kErrJsInvalidArg);
+            }
+            text_buf.data()[written] = '\0';
+            text_ptr = reinterpret_cast<const uint8_t*>(text_buf.data());
+            text_len = written;
+        } else if (text_type != napi_undefined && text_type != napi_null) {
+            return MakeInt32(env, kErrJsInvalidArg);
+        }
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || api->ax_perform_action == nullptr || sid == 0) {
+        return MakeInt32(env, kErrJsUnavailable);
+    }
+    return MakeInt32(env, api->ax_perform_action(sid, element_id, action_code, text_ptr, text_len));
+}
+
+napi_value JsGetImeA11yBridgeStatus(napi_env env, napi_callback_info info) {
+    (void)info;
+    ProbeImeNativeControllerStatus();
+    bool ime_bound = false;
+    int32_t ime_rc = kErrJsUnavailable;
+    bool a11y_bound = false;
+    int32_t a11y_rc = kErrJsUnavailable;
+    {
+        MutexGuard lock(g_mutex);
+        ime_bound = g_state.ime_bound;
+        ime_rc = g_state.ime_attach_rc;
+        a11y_bound = g_state.a11y_bound;
+        a11y_rc = g_state.a11y_provider_rc;
+    }
+    napi_value obj = nullptr;
+    if (napi_create_object(env, &obj) != napi_ok) {
+        return nullptr;
+    }
+    (void)napi_set_named_property(env, obj, "imeBound", MakeBool(env, ime_bound));
+    (void)napi_set_named_property(env, obj, "imeAttachRc", MakeInt32(env, ime_rc));
+    (void)napi_set_named_property(env, obj, "a11yBound", MakeBool(env, a11y_bound));
+    (void)napi_set_named_property(env, obj, "a11yProviderRc", MakeInt32(env, a11y_rc));
+    return obj;
+}
+
 napi_value JsOnBackPress(napi_env env, napi_callback_info info) {
     (void)info;
     const RustOhosApi* api = EnsureRustApiLoaded();
@@ -2218,9 +2682,13 @@ napi_value Init(napi_env env, napi_value exports) {
         {"setAppearance", nullptr, JsSetAppearance, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDarkMode", nullptr, JsSetDarkMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setFormFactor", nullptr, JsSetFormFactor, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setLocale", nullptr, JsSetLocale, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getImeCursorRect", nullptr, JsGetImeCursorRect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportContinuity", nullptr, JsExportContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"restoreContinuity", nullptr, JsRestoreContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getAxSnapshotV3", nullptr, JsGetAxSnapshotV3, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"performAxAction", nullptr, JsPerformAxAction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getImeA11yBridgeStatus", nullptr, JsGetImeA11yBridgeStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStatus", nullptr, JsGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     const napi_status def_rc =
@@ -2258,6 +2726,8 @@ napi_value Init(napi_env env, napi_value exports) {
             if (axis_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
                 FORMA_LOGE("OH_NativeXComponent_RegisterUIInputEventCallback(AXIS) failed rc=%{public}d", axis_rc);
             }
+            BindAccessibilityProviderForXComponent(native_xc);
+            ProbeImeNativeControllerStatus();
         } else {
             ClearPendingException(env);
         }
