@@ -65,6 +65,11 @@ final class FormaInputConnection extends BaseInputConnection {
         publishCursorAnchorInfo();
     }
 
+    /** Clear cached caret metrics on blur so subsequent cursor updates omit insertion marker. */
+    void clearCaretRect() {
+        this.hasCaretRect = false;
+    }
+
     /** Record real caret metrics and publish selection, composing span, and screen-offset matrix. */
     void updateCursorAnchorInfo(float x, float y, float lineTop, float lineBottom) {
         if (!Float.isFinite(x)
@@ -96,7 +101,12 @@ final class FormaInputConnection extends BaseInputConnection {
         Matrix screenMatrix = new Matrix(hostView.getMatrix());
         int[] screenLoc = new int[2];
         hostView.getLocationOnScreen(screenLoc);
-        screenMatrix.postTranslate(screenLoc[0], screenLoc[1]);
+        // Replace translation with screen coordinates so view translationX/Y is not double-counted.
+        float[] vals = new float[9];
+        screenMatrix.getValues(vals);
+        vals[Matrix.MTRANS_X] = screenLoc[0];
+        vals[Matrix.MTRANS_Y] = screenLoc[1];
+        screenMatrix.setValues(vals);
         builder.setMatrix(screenMatrix);
         if (hasCaretRect) {
             builder.setInsertionMarkerLocation(

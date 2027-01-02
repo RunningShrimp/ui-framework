@@ -588,7 +588,7 @@ pub(crate) use runtime::PortalAppearanceListener;
     feature = "linux-portal"
 ))]
 #[cfg_attr(not(feature = "linux-wayland"), allow(unused_imports))]
-pub(crate) use runtime::read_reduced_motion_setting_until;
+pub(crate) use runtime::read_appearance_with_reduced_motion_until;
 #[cfg(all(
     target_os = "linux",
     not(target_env = "ohos"),
@@ -904,6 +904,55 @@ mod runtime {
         let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
         read_appearance_settings_at_until(&addr, deadline)
+    }
+
+    pub(in crate::linux::portal) fn read_appearance_with_reduced_motion_at_until(
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>, Option<bool>), FormaError> {
+        let (mut stream, mut reader, _unique_name) = connect_session_bus_at(addr, deadline)?;
+        let (raw_scheme, service_unknown) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            2,
+            APPEARANCE_NAMESPACE,
+            KEY_COLOR_SCHEME,
+            deadline,
+        )?;
+        if service_unknown {
+            return Ok((None, None, None));
+        }
+        let (raw_contrast, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            3,
+            APPEARANCE_NAMESPACE,
+            KEY_CONTRAST,
+            deadline,
+        )?;
+        // Absent key / missing schema arrives as a D-Bus error and yields `None`.
+        let (raw_reduced, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            4,
+            APPEARANCE_NAMESPACE,
+            KEY_REDUCED_MOTION,
+            deadline,
+        )?;
+        Ok((
+            raw_scheme.as_ref().and_then(decode_color_scheme_setting),
+            raw_contrast.as_ref().and_then(decode_contrast_setting),
+            raw_reduced.as_ref().and_then(decode_reduced_motion_setting),
+        ))
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn read_appearance_with_reduced_motion_until(
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>, Option<bool>), FormaError> {
+        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
+        read_appearance_with_reduced_motion_at_until(&addr, deadline)
     }
 
     pub(in crate::linux::portal) fn read_reduced_motion_setting_at_until(
@@ -1802,6 +1851,7 @@ pub(crate) mod mock_bus {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum MockBusMode {
         SettingsOk,
+        SettingsNoReducedMotion,
         ServiceUnknown,
         AddMatchError,
         Blackhole,
@@ -2009,6 +2059,29 @@ pub(crate) mod mock_bus {
                                                     "key absent".to_owned(),
                                                 )],
                                             },
+                                        }
+                                    } else if mode == MockBusMode::SettingsNoReducedMotion
+                                        && matches!(
+                                            msg.body.as_slice(),
+                                            [DbusValue::String(ns), DbusValue::String(k)]
+                                                if ns == APPEARANCE_NAMESPACE && k == KEY_REDUCED_MOTION
+                                        )
+                                    {
+                                        DbusMessage {
+                                            msg_type: DbusMessageType::Error,
+                                            flags: 0,
+                                            serial: 3,
+                                            path: None,
+                                            interface: None,
+                                            member: None,
+                                            error_name: Some(
+                                                "org.freedesktop.portal.Error.NotFound".to_owned(),
+                                            ),
+                                            reply_serial: Some(msg.serial),
+                                            destination: None,
+                                            sender: Some(":1.9".to_owned()),
+                                            signature: "s".to_owned(),
+                                            body: vec![DbusValue::String("key absent".to_owned())],
                                         }
                                     } else {
                                         let val = match msg.body.as_slice() {
@@ -2822,7 +2895,10 @@ mod tests {
         ))]
         {
             use super::mock_bus::{MockBusMode, MockPortalBus};
-            use super::runtime::{appearance_deadline, read_reduced_motion_setting_at_until};
+            use super::runtime::{
+                appearance_deadline, read_appearance_with_reduced_motion_at_until,
+                read_reduced_motion_setting_at_until,
+            };
 
             let srv_on = MockPortalBus::start(MockBusMode::ReducedMotion(Some(1)));
             assert_eq!(
@@ -2840,6 +2916,50 @@ mod tests {
                     .unwrap(),
                 None
             );
+
+            // Single-connection 3-key appearance + reduced-motion read.
+            let srv_all = MockPortalBus::start(MockBusMode::SettingsOk);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(&srv_all.addr, appearance_deadline())
+                    .unwrap(),
+                (
+                    Some(forma_kernel::ColorScheme::Dark),
+                    Some(forma_kernel::ContrastMode::High),
+                    Some(true),
+                )
+            );
+            assert_eq!(srv_all.accept_count(), 1);
+            assert_eq!(srv_all.read_count(), 3);
+
+            // Absent reduced-motion key yields None while retaining scheme + contrast on one connection.
+            let srv_no_rm = MockPortalBus::start(MockBusMode::SettingsNoReducedMotion);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(
+                    &srv_no_rm.addr,
+                    appearance_deadline()
+                )
+                .unwrap(),
+                (
+                    Some(forma_kernel::ColorScheme::Dark),
+                    Some(forma_kernel::ContrastMode::High),
+                    None,
+                )
+            );
+            assert_eq!(srv_no_rm.accept_count(), 1);
+            assert_eq!(srv_no_rm.read_count(), 3);
+
+            // ServiceUnknown short-circuits after color-scheme on one connection.
+            let srv_unknown = MockPortalBus::start(MockBusMode::ServiceUnknown);
+            assert_eq!(
+                read_appearance_with_reduced_motion_at_until(
+                    &srv_unknown.addr,
+                    appearance_deadline()
+                )
+                .unwrap(),
+                (None, None, None)
+            );
+            assert_eq!(srv_unknown.accept_count(), 1);
+            assert_eq!(srv_unknown.read_count(), 1);
         }
     }
 }

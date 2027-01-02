@@ -555,14 +555,13 @@ impl WaylandWindowSurface {
                 return;
             }
             let deadline = crate::linux::portal::appearance_deadline();
-            let Ok(snapshot) = crate::linux::portal::read_appearance_settings_until(deadline)
+            let Ok((scheme, contrast, reduced)) =
+                crate::linux::portal::read_appearance_with_reduced_motion_until(deadline)
             else {
                 return;
             };
-            self.appearance.record_snapshot(snapshot);
-            if let Ok(Some(reduced)) =
-                crate::linux::portal::read_reduced_motion_setting_until(deadline)
-            {
+            self.appearance.record_snapshot((scheme, contrast));
+            if let Some(reduced) = reduced {
                 self.appearance.record_reduced_motion(reduced);
             }
             if let Ok(listener) =
@@ -610,9 +609,15 @@ impl WaylandWindowSurface {
         ))]
         {
             if crate::linux::portal::is_session_bus_reachable()
-                && let Ok(snapshot) = crate::linux::portal::read_appearance_settings()
+                && let Ok((scheme, contrast, reduced)) =
+                    crate::linux::portal::read_appearance_with_reduced_motion_until(
+                        crate::linux::portal::appearance_deadline(),
+                    )
             {
-                self.appearance.record_snapshot(snapshot);
+                self.appearance.record_snapshot((scheme, contrast));
+                if let Some(reduced) = reduced {
+                    self.appearance.record_reduced_motion(reduced);
+                }
             }
         }
         self.appearance.current()
@@ -1860,27 +1865,7 @@ impl crate::shell::OsShell for WaylandWindowSurface {
         &self,
         kind: crate::shell::PermissionKind,
     ) -> Result<crate::shell::PermissionStatus, FormaError> {
-        #[cfg(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        ))]
-        {
-            return crate::linux::portal::query_permission_status(kind);
-        }
-        #[cfg(not(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        )))]
-        {
-            Err(forma_runtime::capability_denied(
-                "permissions",
-                format!(
-                    "Wayland permission query requires linux-portal feature and session bus for {kind:?}"
-                ),
-            ))
-        }
+        crate::linux::query_linux_permission("Wayland", kind)
     }
 
     fn request_permission(
@@ -1943,22 +1928,11 @@ impl WaylandWindowSurface {
     fn pump_tray_and_hotkey_events(&mut self) {
         for (&tray_id, client) in &self.tray_items {
             for ev in client.take_events() {
-                let shell_ev = match &ev {
-                    crate::linux::tray::LinuxTrayEvent::Activate { .. } => {
-                        Some(crate::shell::ShellEvent::TrayActivated { tray_id })
-                    }
-                    crate::linux::tray::LinuxTrayEvent::MenuActivated { id } => {
-                        u64::try_from(*id).ok().filter(|v| *v > 0).map(|item_id| {
-                            crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(shell_ev) = shell_ev {
-                    if self.pending_shell_events.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
-                        let _ = self.pending_shell_events.pop_front();
-                    }
-                    self.pending_shell_events.push_back(shell_ev);
+                if let Some(shell_ev) = crate::linux::tray_event_to_shell_event(tray_id, &ev) {
+                    crate::shell::push_shell_event_bounded(
+                        &mut self.pending_shell_events,
+                        shell_ev,
+                    );
                 }
                 if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
                     let _ = self.pending_tray_events.pop_front();
@@ -1969,11 +1943,10 @@ impl WaylandWindowSurface {
         for (&id, hk) in &mut self.hotkey_items {
             let hits = hk.poll_activated();
             for _ in 0..hits {
-                if self.pending_shell_events.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
-                    let _ = self.pending_shell_events.pop_front();
-                }
-                self.pending_shell_events
-                    .push_back(crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id: id });
+                crate::shell::push_shell_event_bounded(
+                    &mut self.pending_shell_events,
+                    crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id: id },
+                );
                 if self.pending_hotkey_triggers.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
                     let _ = self.pending_hotkey_triggers.pop_front();
                 }

@@ -215,6 +215,61 @@ impl LinuxAppearanceState {
     }
 }
 
+/// Shared honest Linux permission query delegating to XDG Desktop Portal when enabled.
+pub(crate) fn query_linux_permission(
+    backend_name: &str,
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, forma_kernel::FormaError> {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        let _ = backend_name;
+        crate::linux::portal::query_permission_status(kind)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(forma_runtime::capability_denied(
+            "permissions",
+            format!(
+                "{backend_name} permission query requires linux-portal feature and session bus for {kind:?}"
+            ),
+        ))
+    }
+}
+
+/// Map a `StatusNotifierItem` / `dbusmenu` event into a unified [`crate::shell::ShellEvent`].
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+#[cfg_attr(
+    not(any(feature = "linux-wayland", feature = "linux-x11")),
+    allow(dead_code)
+)]
+pub(crate) fn tray_event_to_shell_event(
+    tray_id: u64,
+    ev: &tray::LinuxTrayEvent,
+) -> Option<crate::shell::ShellEvent> {
+    match ev {
+        tray::LinuxTrayEvent::Activate { .. } => {
+            Some(crate::shell::ShellEvent::TrayActivated { tray_id })
+        }
+        tray::LinuxTrayEvent::MenuActivated { id } => u64::try_from(*id)
+            .ok()
+            .filter(|v| *v > 0)
+            .map(|item_id| crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }),
+        _ => None,
+    }
+}
+
 /// Returns `FILE_DIALOG | NOTIFICATIONS` only when compiled with `linux-portal` on non-OHOS Linux
 /// **and** `DBUS_SESSION_BUS_ADDRESS` resolves to an existing Unix socket.
 #[cfg_attr(

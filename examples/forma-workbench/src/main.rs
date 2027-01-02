@@ -616,24 +616,25 @@ mod host {
         }
     }
 
-    fn apply_deep_link(app: &mut WorkbenchApp, uri: &str) -> Result<bool, FormaError> {
+    /// Returns `(dirty, set_explicit_theme)`.
+    fn apply_deep_link(app: &mut WorkbenchApp, uri: &str) -> Result<(bool, bool), FormaError> {
         let normalized = match forma_platform::parse_deep_link_uri(uri) {
             Ok(parsed) => parsed,
             Err(err) => {
                 eprintln!("forma-workbench: rejecting invalid deep link `{uri}`: {err}");
-                return Ok(false);
+                return Ok((false, false));
             }
         };
         let Some((_, fragment)) = normalized.split_once('#') else {
             eprintln!("forma-workbench: ignoring deep link without router fragment: {normalized}");
-            return Ok(false);
+            return Ok((false, false));
         };
         let hash = format!("#{fragment}");
         let state = match forma_workbench::RouterState::parse_hash(&hash) {
             Ok(state) => state,
             Err(err) => {
-                eprintln!("forma-workbench: ignoring invalid deep link `{uri}`: {err}");
-                return Ok(false);
+                eprintln!("forma-workbench: ignoring invalid deep link `{normalized}`: {err}");
+                return Ok((false, false));
             }
         };
         let has_key = |key: &str| {
@@ -641,11 +642,12 @@ mod host {
                 .split('&')
                 .any(|seg| seg.split_once('=').is_some_and(|(k, _)| k == key))
         };
+        let set_explicit_theme = has_key("theme");
         app.select_case(&state.case_id)?;
         if has_key("platform") {
             app.set_platform(state.addons.platform)?;
         }
-        if has_key("theme") {
+        if set_explicit_theme {
             app.set_theme(state.addons.theme)?;
         }
         if has_key("brand") {
@@ -654,7 +656,7 @@ mod host {
         if has_key("locale") {
             app.set_locale(state.addons.locale)?;
         }
-        Ok(true)
+        Ok((true, set_explicit_theme))
     }
 
     /// Native desktop `OsShell` registrations (tray + global hotkey) drained on each tick and
@@ -724,6 +726,7 @@ mod host {
             &self,
             shell: &mut S,
             app: &mut WorkbenchApp,
+            explicit_theme: &mut bool,
         ) -> Result<(bool, bool), FormaError> {
             use forma_platform::shell::ShellEvent as OsShellEvent;
 
@@ -759,7 +762,11 @@ mod host {
                         dirty = true;
                     }
                     OsShellEvent::DeepLinkOpened { uri } => {
-                        dirty |= apply_deep_link(app, &uri)?;
+                        let (applied, set_theme) = apply_deep_link(app, &uri)?;
+                        dirty |= applied;
+                        if set_theme {
+                            *explicit_theme = true;
+                        }
                     }
                     _ => {}
                 }
@@ -784,31 +791,20 @@ mod host {
                 }
             }
         }
-    }
 
-    /// RAII wrapper binding [`ShellHandles`] to a borrowed [`forma_platform::shell::OsShell`]
-    /// so registrations are always cleaned up on scope exit (`SPEC-V6-04-R4`, `IC-08`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    struct WorkbenchOsShellSession<'a, S: forma_platform::shell::OsShell> {
-        shell: &'a mut S,
-        handles: ShellHandles,
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    impl<'a, S: forma_platform::shell::OsShell> WorkbenchOsShellSession<'a, S> {
-        fn register(shell: &'a mut S) -> Self {
-            let handles = ShellHandles::register(shell);
-            Self { shell, handles }
-        }
-
-        fn poll_and_route(&mut self, app: &mut WorkbenchApp) -> Result<(bool, bool), FormaError> {
-            self.handles.poll_and_route(self.shell, app)
-        }
-    }
-
-    impl<S: forma_platform::shell::OsShell> Drop for WorkbenchOsShellSession<'_, S> {
-        fn drop(&mut self) {
-            self.handles.cleanup(self.shell);
+        /// Register tray/hotkey handles, run `f`, and always execute cleanup even on unwind.
+        fn run_with_cleanup<C, S, R, F>(ctx: &mut C, shell_of: impl Fn(&mut C) -> &mut S, f: F) -> R
+        where
+            S: forma_platform::shell::OsShell,
+            F: FnOnce(&mut C, &Self) -> R,
+        {
+            let mut handles = Self::register(shell_of(ctx));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx, &handles)));
+            handles.cleanup(shell_of(ctx));
+            match res {
+                Ok(val) => val,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         }
     }
 
@@ -927,7 +923,7 @@ mod host {
         mut app: WorkbenchApp,
         width: u32,
         height: u32,
-        explicit_theme: bool,
+        mut explicit_theme: bool,
     ) -> Result<(), FormaError> {
         use forma_kernel::{OsShellBridge, VirtualClock};
         use forma_platform::macos::{MacShellBridge, MacSurface, MainThreadMarker, POLL_INTERVAL};
@@ -944,14 +940,13 @@ mod host {
         let mut os_dark = bridge.is_dark_mode();
         let mut os_high_contrast = false;
         let mut os_reduced_motion = None;
-        let mut init_changed = false;
         for signal in bridge.take_environment_signals() {
             let _ = apply_environment_signal(
                 &mut app,
                 signal,
                 &mut os_high_contrast,
                 &mut os_reduced_motion,
-                &mut init_changed,
+                &mut false,
             )?;
         }
         let _ = apply_os_appearance_if_implicit(
@@ -973,66 +968,66 @@ mod host {
             },
             VirtualClock::new(0),
         )?;
-        let mut shell_handles = ShellHandles::register(host.surface_mut());
-
-        let loop_res: Result<(), FormaError> = (|| {
-            loop {
-                bridge.drain_into(host.surface_mut());
-                let report = host.step_with_host_frame(|surface, polled| {
-                    let dark_now = bridge.is_dark_mode();
-                    let mut appearance_changed = dark_now != os_dark;
-                    os_dark = dark_now;
-                    for signal in bridge.take_environment_signals() {
-                        if apply_environment_signal(
-                            &mut app,
-                            signal,
-                            &mut os_high_contrast,
-                            &mut os_reduced_motion,
-                            &mut appearance_changed,
-                        )? {
+        ShellHandles::run_with_cleanup(
+            &mut host,
+            UnifiedHostLoop::surface_mut,
+            |host, shell_handles| {
+                loop {
+                    bridge.drain_into(host.surface_mut());
+                    let report = host.step_with_host_frame(|surface, polled| {
+                        let dark_now = bridge.is_dark_mode();
+                        let mut appearance_changed = dark_now != os_dark;
+                        os_dark = dark_now;
+                        for signal in bridge.take_environment_signals() {
+                            if apply_environment_signal(
+                                &mut app,
+                                signal,
+                                &mut os_high_contrast,
+                                &mut os_reduced_motion,
+                                &mut appearance_changed,
+                            )? {
+                                loop_state.dirty = true;
+                            }
+                        }
+                        if appearance_changed
+                            && apply_os_appearance_if_implicit(
+                                &mut app,
+                                explicit_theme,
+                                os_dark,
+                                os_high_contrast,
+                                os_reduced_motion,
+                            )?
+                        {
                             loop_state.dirty = true;
                         }
+                        let (shell_dirty, should_quit) =
+                            shell_handles.poll_and_route(surface, &mut app, &mut explicit_theme)?;
+                        if shell_dirty {
+                            loop_state.dirty = true;
+                        }
+                        if should_quit {
+                            return Ok((0, true));
+                        }
+                        if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                            return Ok((0, true));
+                        }
+                        let native = surface.take_native();
+                        loop_state.process_native_inputs(&mut app, &native)?;
+                        let mut rendered = false;
+                        if loop_state.dirty {
+                            loop_state.present_workbench_frame(surface, win, &mut app)?;
+                            loop_state.dirty = false;
+                            rendered = true;
+                        }
+                        Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+                    })?;
+                    if report.exited {
+                        break;
                     }
-                    if appearance_changed
-                        && apply_os_appearance_if_implicit(
-                            &mut app,
-                            explicit_theme,
-                            os_dark,
-                            os_high_contrast,
-                            os_reduced_motion,
-                        )?
-                    {
-                        loop_state.dirty = true;
-                    }
-                    let (shell_dirty, should_quit) =
-                        shell_handles.poll_and_route(surface, &mut app)?;
-                    if shell_dirty {
-                        loop_state.dirty = true;
-                    }
-                    if should_quit {
-                        return Ok((0, true));
-                    }
-                    if loop_state.process_shell_events(&mut app, polled.to_vec())? {
-                        return Ok((0, true));
-                    }
-                    let native = surface.take_native();
-                    loop_state.process_native_inputs(&mut app, &native)?;
-                    let mut rendered = false;
-                    if loop_state.dirty {
-                        loop_state.present_workbench_frame(surface, win, &mut app)?;
-                        loop_state.dirty = false;
-                        rendered = true;
-                    }
-                    Ok((usize::from(rendered), loop_state.is_smoke_expired()))
-                })?;
-                if report.exited {
-                    break;
                 }
-            }
-            Ok(())
-        })();
-        shell_handles.cleanup(host.surface_mut());
-        loop_res
+                Ok(())
+            },
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -1040,7 +1035,7 @@ mod host {
         mut app: WorkbenchApp,
         width: u32,
         height: u32,
-        explicit_theme: bool,
+        mut explicit_theme: bool,
     ) -> Result<(), FormaError> {
         use forma_kernel::{ColorScheme, VirtualClock};
         use forma_platform::win32::{EnvironmentEvent, POLL_INTERVAL, Win32Surface};
@@ -1074,83 +1069,83 @@ mod host {
             },
             VirtualClock::new(0),
         )?;
-        let mut shell_handles = ShellHandles::register(host.surface_mut());
-
-        let loop_res: Result<(), FormaError> = (|| {
-            loop {
-                let report = host.step_with_host_frame(|surface, polled| {
-                    let (shell_dirty, should_quit) =
-                        shell_handles.poll_and_route(surface, &mut app)?;
-                    if shell_dirty {
-                        loop_state.dirty = true;
-                    }
-                    if should_quit {
-                        return Ok((0, true));
-                    }
-                    if loop_state.process_shell_events(&mut app, polled.to_vec())? {
-                        return Ok((0, true));
-                    }
-                    let mut appearance_changed = false;
-                    let mut theme_signal_changed = false;
-                    for ev in surface.take_environment_events() {
-                        match ev {
-                            EnvironmentEvent::ColorSchemeChanged(scheme) => {
-                                let d = matches!(scheme, ColorScheme::Dark);
-                                if d != os_dark {
-                                    os_dark = d;
-                                    appearance_changed = true;
-                                    theme_signal_changed = true;
+        ShellHandles::run_with_cleanup(
+            &mut host,
+            UnifiedHostLoop::surface_mut,
+            |host, shell_handles| {
+                loop {
+                    let report = host.step_with_host_frame(|surface, polled| {
+                        let (shell_dirty, should_quit) =
+                            shell_handles.poll_and_route(surface, &mut app, &mut explicit_theme)?;
+                        if shell_dirty {
+                            loop_state.dirty = true;
+                        }
+                        if should_quit {
+                            return Ok((0, true));
+                        }
+                        if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                            return Ok((0, true));
+                        }
+                        let mut appearance_changed = false;
+                        let mut theme_signal_changed = false;
+                        for ev in surface.take_environment_events() {
+                            match ev {
+                                EnvironmentEvent::ColorSchemeChanged(scheme) => {
+                                    let d = matches!(scheme, ColorScheme::Dark);
+                                    if d != os_dark {
+                                        os_dark = d;
+                                        appearance_changed = true;
+                                        theme_signal_changed = true;
+                                    }
                                 }
-                            }
-                            EnvironmentEvent::Signal(signal) => {
-                                let hc_before = os_high_contrast;
-                                if apply_environment_signal(
-                                    &mut app,
-                                    signal,
-                                    &mut os_high_contrast,
-                                    &mut os_reduced_motion,
-                                    &mut appearance_changed,
-                                )? {
-                                    loop_state.dirty = true;
-                                }
-                                if os_high_contrast != hc_before {
-                                    theme_signal_changed = true;
+                                EnvironmentEvent::Signal(signal) => {
+                                    let hc_before = os_high_contrast;
+                                    if apply_environment_signal(
+                                        &mut app,
+                                        signal,
+                                        &mut os_high_contrast,
+                                        &mut os_reduced_motion,
+                                        &mut appearance_changed,
+                                    )? {
+                                        loop_state.dirty = true;
+                                    }
+                                    if os_high_contrast != hc_before {
+                                        theme_signal_changed = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if appearance_changed
-                        && apply_os_appearance_if_implicit(
-                            &mut app,
-                            explicit_theme,
-                            os_dark,
-                            os_high_contrast,
-                            os_reduced_motion,
-                        )?
-                    {
-                        if !explicit_theme && theme_signal_changed {
-                            let _ = surface.set_dark_titlebar(win, os_dark);
+                        if appearance_changed
+                            && apply_os_appearance_if_implicit(
+                                &mut app,
+                                explicit_theme,
+                                os_dark,
+                                os_high_contrast,
+                                os_reduced_motion,
+                            )?
+                        {
+                            if !explicit_theme && theme_signal_changed {
+                                let _ = surface.set_dark_titlebar(win, os_dark);
+                            }
+                            loop_state.dirty = true;
                         }
-                        loop_state.dirty = true;
+                        let native = surface.take_native();
+                        loop_state.process_native_inputs(&mut app, &native)?;
+                        let mut rendered = false;
+                        if loop_state.dirty {
+                            loop_state.present_workbench_frame(surface, win, &mut app)?;
+                            loop_state.dirty = false;
+                            rendered = true;
+                        }
+                        Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+                    })?;
+                    if report.exited {
+                        break;
                     }
-                    let native = surface.take_native();
-                    loop_state.process_native_inputs(&mut app, &native)?;
-                    let mut rendered = false;
-                    if loop_state.dirty {
-                        loop_state.present_workbench_frame(surface, win, &mut app)?;
-                        loop_state.dirty = false;
-                        rendered = true;
-                    }
-                    Ok((usize::from(rendered), loop_state.is_smoke_expired()))
-                })?;
-                if report.exited {
-                    break;
                 }
-            }
-            Ok(())
-        })();
-        shell_handles.cleanup(host.surface_mut());
-        loop_res
+                Ok(())
+            },
+        )
     }
 
     #[cfg(all(
@@ -1162,7 +1157,7 @@ mod host {
         mut app: WorkbenchApp,
         width: u32,
         height: u32,
-        explicit_theme: bool,
+        mut explicit_theme: bool,
     ) -> Result<(), FormaError> {
         use std::time::Duration;
 
@@ -1205,85 +1200,86 @@ mod host {
             },
             VirtualClock::new(0),
         )?;
-        let mut shell_handles = ShellHandles::register(host.surface_mut());
-
-        let loop_res: Result<(), FormaError> = (|| {
-            loop {
-                let report = host.step_with_host_frame(|surface, polled| {
-                    let mut appearance_changed = false;
-                    for ev in surface.take_appearance_events() {
-                        match ev {
-                            LinuxAppearanceEvent::ColorSchemeChanged(scheme) => {
-                                let d = matches!(scheme, ColorScheme::Dark);
-                                if d != os_dark {
-                                    os_dark = d;
-                                    appearance_changed = true;
+        ShellHandles::run_with_cleanup(
+            &mut host,
+            UnifiedHostLoop::surface_mut,
+            |host, shell_handles| {
+                loop {
+                    let report = host.step_with_host_frame(|surface, polled| {
+                        let mut appearance_changed = false;
+                        for ev in surface.take_appearance_events() {
+                            match ev {
+                                LinuxAppearanceEvent::ColorSchemeChanged(scheme) => {
+                                    let d = matches!(scheme, ColorScheme::Dark);
+                                    if d != os_dark {
+                                        os_dark = d;
+                                        appearance_changed = true;
+                                    }
                                 }
-                            }
-                            LinuxAppearanceEvent::ContrastModeChanged(mode) => {
-                                let hc = !matches!(mode, ContrastMode::Standard);
-                                if hc != os_high_contrast {
-                                    os_high_contrast = hc;
-                                    appearance_changed = true;
+                                LinuxAppearanceEvent::ContrastModeChanged(mode) => {
+                                    let hc = !matches!(mode, ContrastMode::Standard);
+                                    if hc != os_high_contrast {
+                                        os_high_contrast = hc;
+                                        appearance_changed = true;
+                                    }
                                 }
-                            }
-                            LinuxAppearanceEvent::ReducedMotionChanged(reduced) => {
-                                if os_reduced_motion != Some(reduced) {
-                                    os_reduced_motion = Some(reduced);
-                                    appearance_changed = true;
+                                LinuxAppearanceEvent::ReducedMotionChanged(reduced) => {
+                                    if os_reduced_motion != Some(reduced) {
+                                        os_reduced_motion = Some(reduced);
+                                        appearance_changed = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if appearance_changed
-                        && apply_os_appearance_if_implicit(
-                            &mut app,
-                            explicit_theme,
-                            os_dark,
-                            os_high_contrast,
-                            os_reduced_motion,
-                        )?
-                    {
-                        loop_state.dirty = true;
-                    }
-                    let (shell_dirty, should_quit) =
-                        shell_handles.poll_and_route(surface, &mut app)?;
-                    if shell_dirty {
-                        loop_state.dirty = true;
-                    }
-                    if should_quit {
-                        return Ok((0, true));
-                    }
-                    if loop_state.process_shell_events(&mut app, polled.to_vec())? {
-                        return Ok((0, true));
-                    }
-                    let native = surface.take_native_events();
-                    loop_state.process_native_inputs(&mut app, &native)?;
-                    let mut rendered = false;
-                    if loop_state.dirty && surface.is_frame_pacing_ready() {
-                        loop_state.log_wayland_scene_direct_fallback_once(
-                            surface.supports_scene_direct(),
-                        );
-                        if let Err(err) = loop_state.present_workbench_frame(surface, win, &mut app)
+                        if appearance_changed
+                            && apply_os_appearance_if_implicit(
+                                &mut app,
+                                explicit_theme,
+                                os_dark,
+                                os_high_contrast,
+                                os_reduced_motion,
+                            )?
                         {
-                            if !surface.is_compositor_connected() {
-                                return Ok((0, true));
-                            }
-                            return Err(err);
+                            loop_state.dirty = true;
                         }
-                        loop_state.dirty = false;
-                        rendered = true;
+                        let (shell_dirty, should_quit) =
+                            shell_handles.poll_and_route(surface, &mut app, &mut explicit_theme)?;
+                        if shell_dirty {
+                            loop_state.dirty = true;
+                        }
+                        if should_quit {
+                            return Ok((0, true));
+                        }
+                        if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                            return Ok((0, true));
+                        }
+                        let native = surface.take_native_events();
+                        loop_state.process_native_inputs(&mut app, &native)?;
+                        let mut rendered = false;
+                        if loop_state.dirty && surface.is_frame_pacing_ready() {
+                            loop_state.log_wayland_scene_direct_fallback_once(
+                                surface.supports_scene_direct(),
+                            );
+                            if let Err(err) =
+                                loop_state.present_workbench_frame(surface, win, &mut app)
+                            {
+                                if !surface.is_compositor_connected() {
+                                    return Ok((0, true));
+                                }
+                                return Err(err);
+                            }
+                            loop_state.dirty = false;
+                            rendered = true;
+                        }
+                        Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+                    })?;
+                    if report.exited {
+                        break;
                     }
-                    Ok((usize::from(rendered), loop_state.is_smoke_expired()))
-                })?;
-                if report.exited {
-                    break;
                 }
-            }
-            Ok(())
-        })();
-        shell_handles.cleanup(host.surface_mut());
-        loop_res
+                Ok(())
+            },
+        )
     }
 
     #[cfg(all(
@@ -1296,7 +1292,7 @@ mod host {
         mut app: WorkbenchApp,
         width: u32,
         height: u32,
-        explicit_theme: bool,
+        mut explicit_theme: bool,
     ) -> Result<(), FormaError> {
         use forma_kernel::VirtualClock;
         use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
@@ -1328,49 +1324,49 @@ mod host {
             },
             VirtualClock::new(0),
         )?;
-        let mut shell_handles = ShellHandles::register(host.surface_mut());
-
-        let loop_res: Result<(), FormaError> = (|| {
-            loop {
-                let report = host.step_with_host_frame(|surface, polled| {
-                    let (shell_dirty, should_quit) =
-                        shell_handles.poll_and_route(surface, &mut app)?;
-                    if shell_dirty {
-                        loop_state.dirty = true;
+        ShellHandles::run_with_cleanup(
+            &mut host,
+            UnifiedHostLoop::surface_mut,
+            |host, shell_handles| {
+                loop {
+                    let report = host.step_with_host_frame(|surface, polled| {
+                        let (shell_dirty, should_quit) =
+                            shell_handles.poll_and_route(surface, &mut app, &mut explicit_theme)?;
+                        if shell_dirty {
+                            loop_state.dirty = true;
+                        }
+                        if should_quit {
+                            return Ok((0, true));
+                        }
+                        if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                            return Ok((0, true));
+                        }
+                        let native = surface.take_native_events();
+                        loop_state.process_native_inputs(&mut app, &native)?;
+                        let mut rendered = false;
+                        if loop_state.dirty {
+                            let frame = app.render_frame()?;
+                            loop_state.maybe_save_snapshot(&frame)?;
+                            loop_state.check_gpu_opt_in();
+                            let _ = surface.present_frame(
+                                win,
+                                PresentFrame::CpuPixels {
+                                    pixels: std::sync::Arc::new(frame),
+                                    damage: Vec::new(),
+                                },
+                            );
+                            loop_state.dirty = false;
+                            rendered = true;
+                        }
+                        Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+                    })?;
+                    if report.exited {
+                        break;
                     }
-                    if should_quit {
-                        return Ok((0, true));
-                    }
-                    if loop_state.process_shell_events(&mut app, polled.to_vec())? {
-                        return Ok((0, true));
-                    }
-                    let native = surface.take_native_events();
-                    loop_state.process_native_inputs(&mut app, &native)?;
-                    let mut rendered = false;
-                    if loop_state.dirty {
-                        let frame = app.render_frame()?;
-                        loop_state.maybe_save_snapshot(&frame)?;
-                        loop_state.check_gpu_opt_in();
-                        let _ = surface.present_frame(
-                            win,
-                            PresentFrame::CpuPixels {
-                                pixels: std::sync::Arc::new(frame),
-                                damage: Vec::new(),
-                            },
-                        );
-                        loop_state.dirty = false;
-                        rendered = true;
-                    }
-                    Ok((usize::from(rendered), loop_state.is_smoke_expired()))
-                })?;
-                if report.exited {
-                    break;
                 }
-            }
-            Ok(())
-        })();
-        shell_handles.cleanup(host.surface_mut());
-        loop_res
+                Ok(())
+            },
+        )
     }
 
     #[cfg(not(any(
@@ -1896,90 +1892,142 @@ mod host {
         fn os_shell_lifecycle_registers_and_cleans_up() {
             let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
             let mut shell = RecordingOsShell::new();
-            let tray_id;
-            let hotkey_id;
+            let mut explicit_theme = false;
+            let mut tray_id = 0;
+            let mut hotkey_id = 0;
 
-            {
-                let mut session = WorkbenchOsShellSession::register(&mut shell);
-                assert_eq!(session.shell.created_trays.len(), 1);
-                assert_eq!(session.shell.registered_hotkeys.len(), 1);
-                tray_id = session.shell.created_trays[0].0;
-                hotkey_id = session.shell.registered_hotkeys[0].0;
+            ShellHandles::run_with_cleanup(
+                &mut shell,
+                |s| s,
+                |shell, handles| {
+                    assert_eq!(shell.created_trays.len(), 1);
+                    assert_eq!(shell.registered_hotkeys.len(), 1);
+                    tray_id = shell.created_trays[0].0;
+                    hotkey_id = shell.registered_hotkeys[0].0;
 
-                // Tray activation toggles command palette open.
-                session
-                    .shell
-                    .queued_events
-                    .push_back(OsShellEvent::TrayActivated { tray_id });
-                let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
-                assert!(dirty);
-                assert!(!quit);
-                assert!(app.command_palette_open());
+                    // Tray activation toggles command palette open.
+                    shell
+                        .queued_events
+                        .push_back(OsShellEvent::TrayActivated { tray_id });
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(dirty);
+                    assert!(!quit);
+                    assert!(app.command_palette_open());
 
-                // Global hotkey toggles command palette closed.
-                session
-                    .shell
-                    .queued_events
-                    .push_back(OsShellEvent::GlobalHotkeyTriggered { hotkey_id });
-                let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
-                assert!(dirty);
-                assert!(!quit);
-                assert!(!app.command_palette_open());
+                    // Global hotkey toggles command palette closed.
+                    shell
+                        .queued_events
+                        .push_back(OsShellEvent::GlobalHotkeyTriggered { hotkey_id });
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(dirty);
+                    assert!(!quit);
+                    assert!(!app.command_palette_open());
 
-                // Deep link routes case selection safely.
-                session
-                    .shell
-                    .queued_events
-                    .push_back(OsShellEvent::DeepLinkOpened {
+                    // Tray command-palette menu item toggles command palette open and back closed.
+                    shell
+                        .queued_events
+                        .push_back(OsShellEvent::MenuItemTriggered {
+                            tray_id,
+                            item_id: TRAY_MENU_COMMAND_PALETTE,
+                        });
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(dirty);
+                    assert!(!quit);
+                    assert!(app.command_palette_open());
+                    shell
+                        .queued_events
+                        .push_back(OsShellEvent::MenuItemTriggered {
+                            tray_id,
+                            item_id: TRAY_MENU_COMMAND_PALETTE,
+                        });
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(dirty);
+                    assert!(!quit);
+                    assert!(!app.command_palette_open());
+
+                    // Deep link routes case selection safely and locks explicit_theme when theme= is set.
+                    assert!(!explicit_theme);
+                    shell.queued_events.push_back(OsShellEvent::DeepLinkOpened {
                         uri: "formaui://workbench/#case=ts-counter&theme=dark".to_owned(),
                     });
-                let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
-                assert!(dirty);
-                assert!(!quit);
-                assert!(app.router_hash().contains("ts-counter"));
-                assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(dirty);
+                    assert!(!quit);
+                    assert!(explicit_theme);
+                    assert!(app.router_hash().contains("ts-counter"));
+                    assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+                    // Subsequent OS appearance change must not overwrite deep-link-selected theme.
+                    assert!(
+                        !apply_os_appearance_if_implicit(
+                            &mut app,
+                            explicit_theme,
+                            false,
+                            false,
+                            None
+                        )
+                        .unwrap()
+                    );
+                    assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
 
-                // Invalid or disallowed deep links are rejected without mutating router state.
-                let hash_before = app.router_hash().to_owned();
-                for bad_uri in [
-                    "javascript:alert(1)#case=button",
-                    "no-scheme#case=button&theme=light",
-                ] {
-                    session
-                        .shell
-                        .queued_events
-                        .push_back(OsShellEvent::DeepLinkOpened {
+                    // Invalid or disallowed deep links are rejected without mutating router state.
+                    let hash_before = app.router_hash().to_owned();
+                    for bad_uri in [
+                        "javascript:alert(1)#case=button",
+                        "no-scheme#case=button&theme=light",
+                    ] {
+                        shell.queued_events.push_back(OsShellEvent::DeepLinkOpened {
                             uri: bad_uri.to_owned(),
                         });
-                    let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
-                    assert!(!dirty);
-                    assert!(!quit);
-                    assert_eq!(app.router_hash(), hash_before);
-                    assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
-                }
+                        let (dirty, quit) = handles
+                            .poll_and_route(shell, &mut app, &mut explicit_theme)
+                            .unwrap();
+                        assert!(!dirty);
+                        assert!(!quit);
+                        assert_eq!(app.router_hash(), hash_before);
+                        assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+                    }
 
-                // Quit menu item requests clean shutdown.
-                session
-                    .shell
-                    .queued_events
-                    .push_back(OsShellEvent::MenuItemTriggered {
-                        tray_id,
-                        item_id: TRAY_MENU_QUIT,
-                    });
-                let (_, quit) = session.poll_and_route(&mut app).unwrap();
-                assert!(quit);
-            }
+                    // Quit menu item requests clean shutdown.
+                    shell
+                        .queued_events
+                        .push_back(OsShellEvent::MenuItemTriggered {
+                            tray_id,
+                            item_id: TRAY_MENU_QUIT,
+                        });
+                    let (_, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(quit);
+                },
+            );
 
-            // Drop MUST explicitly remove tray and unregister hotkey.
+            // Cleanup MUST explicitly remove tray and unregister hotkey.
             assert_eq!(shell.removed_trays, vec![tray_id]);
             assert_eq!(shell.unregistered_hotkeys, vec![hotkey_id]);
 
             // Unsupported shells returning CapabilityDenied degrade cleanly.
             let mut denied = DeniedOsShell;
-            let mut session = WorkbenchOsShellSession::register(&mut denied);
-            let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
-            assert!(!dirty);
-            assert!(!quit);
+            ShellHandles::run_with_cleanup(
+                &mut denied,
+                |s| s,
+                |shell, handles| {
+                    let (dirty, quit) = handles
+                        .poll_and_route(shell, &mut app, &mut explicit_theme)
+                        .unwrap();
+                    assert!(!dirty);
+                    assert!(!quit);
+                },
+            );
         }
     }
 }

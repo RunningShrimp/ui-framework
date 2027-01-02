@@ -61,6 +61,49 @@ mod session {
         }
     }
 
+    /// Contiguous run of legacy or extended inputs preserving arrival order across event kinds.
+    #[derive(Clone, Debug)]
+    pub(crate) enum NativeInputBatch {
+        Legacy(Vec<forma_runtime::EngineInput>),
+        Extended(Vec<forma_runtime::ExtendedEngineInput>),
+    }
+
+    /// Split native events into maximal contiguous legacy/extended batches in strict arrival order.
+    #[must_use]
+    pub(crate) fn split_native_events_chronological(
+        events: &[forma_runtime::native::NativeEvent],
+    ) -> Vec<NativeInputBatch> {
+        use forma_runtime::native::{NativeEvent, extended_input_event, input_event};
+
+        let mut batches: Vec<NativeInputBatch> = Vec::new();
+        for ev in events {
+            match ev {
+                NativeEvent::Pointer { .. }
+                | NativeEvent::PointerCancel { .. }
+                | NativeEvent::Scroll { .. }
+                | NativeEvent::Key { .. } => {
+                    if let Some(ext) = extended_input_event(ev) {
+                        if let Some(NativeInputBatch::Extended(batch)) = batches.last_mut() {
+                            batch.push(ext);
+                        } else {
+                            batches.push(NativeInputBatch::Extended(vec![ext]));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(inp) = input_event(ev) {
+                        if let Some(NativeInputBatch::Legacy(batch)) = batches.last_mut() {
+                            batch.push(inp);
+                        } else {
+                            batches.push(NativeInputBatch::Legacy(vec![inp]));
+                        }
+                    }
+                }
+            }
+        }
+        batches
+    }
+
     /// Convert world-logical `ImeCursorRect` into screen-pixel `[x, baseline, lineTop, lineBottom]`.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     #[must_use]
@@ -551,8 +594,8 @@ mod session {
         }
         let mut next_accent = *last_dynamic_accent;
         for ev in events {
-            if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {
-                next_accent = Some(rgba);
+            if let AndroidEnvironmentEvent::DynamicAccentChanged([r, g, b, _]) = *ev {
+                next_accent = Some([r, g, b, 255]);
             }
         }
         let accent_changed = next_accent != *last_dynamic_accent;
@@ -1760,6 +1803,19 @@ mod tests {
             !apply_android_env_to_app(&mut provider, &mut last_dynamic_accent, &mut app, &events)
                 .unwrap()
         );
+        // Alpha-only change normalizes to opaque 255 and must not trigger a rebuild.
+        assert!(
+            !apply_android_env_to_app(
+                &mut provider,
+                &mut last_dynamic_accent,
+                &mut app,
+                &[AndroidEnvironmentEvent::DynamicAccentChanged([
+                    0x12, 0x88, 0x44, 0x40
+                ])],
+            )
+            .unwrap()
+        );
+        assert_eq!(last_dynamic_accent, Some([0x12, 0x88, 0x44, 0xFF]));
 
         // A second dynamic accent recolors the active theme and survives route rebuilds.
         let accent2 = [0xEE, 0xCC, 0x11, 0xFF];
@@ -2065,5 +2121,45 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn split_native_events_chronological_preserves_mixed_run_order() {
+        use forma_kernel::{EventType, Modifiers, PointerKind, PointerSample};
+        use forma_runtime::WindowId;
+        use forma_runtime::native::NativeEvent;
+
+        let id = WindowId(1);
+        let pointer = |pointer_id: u32, ev_type: EventType| NativeEvent::Pointer {
+            id,
+            event_type: ev_type,
+            sample: PointerSample {
+                pointer_id,
+                kind: PointerKind::Touch,
+                button: None,
+                buttons_mask: 0x01,
+                x: 10.0,
+                y: 20.0,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::default(),
+        };
+        let events = [
+            pointer(1, EventType::PointerDown),
+            NativeEvent::PointerPressed {
+                id,
+                x: 15.0,
+                y: 25.0,
+            },
+            pointer(1, EventType::PointerUp),
+        ];
+        let batches = split_native_events_chronological(&events);
+        assert_eq!(batches.len(), 3);
+        assert!(matches!(&batches[0], NativeInputBatch::Extended(v) if v.len() == 1));
+        assert!(matches!(&batches[1], NativeInputBatch::Legacy(v) if v.len() == 1));
+        assert!(matches!(&batches[2], NativeInputBatch::Extended(v) if v.len() == 1));
     }
 }

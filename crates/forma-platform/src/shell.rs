@@ -95,10 +95,10 @@ pub enum ShellEvent {
 ///
 /// Enforces:
 /// - non-empty input within [`MAX_DEEP_LINK_URI_BYTES`];
-/// - no ASCII whitespace, control characters, or NUL bytes;
+/// - no Unicode whitespace, control characters, or bidi override/isolate controls;
 /// - RFC 3986 scheme syntax (`[A-Za-z][A-Za-z0-9+.-]*:`) with non-empty scheme-specific part
-///   (bare `scheme://` is rejected while `https://...` Universal Links, `file:///...` desktop URIs,
-///   opaque `scheme:value`, and custom app schemes are accepted);
+///   (bare `scheme://`, `scheme://?q`, and `scheme://#f` are rejected while `https://...` Universal
+///   Links, `file:///...` desktop URIs, opaque `scheme:value`, and custom app schemes are accepted);
 /// - rejection of `javascript:`, `vbscript:`, and `data:` schemes.
 ///
 /// The scheme prefix is lowercased per RFC 3986 §3.1; path, query, and fragment preserve case.
@@ -114,12 +114,13 @@ pub fn parse_deep_link_uri(uri: &str) -> Result<String, FormaError> {
             "deep-link URI exceeds {MAX_DEEP_LINK_URI_BYTES} bytes"
         )));
     }
-    if uri
-        .chars()
-        .any(|c| c.is_control() || c == '\0' || c.is_ascii_whitespace())
-    {
+    if uri.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }) {
         return Err(invalid(
-            "deep-link URI must not contain control, NUL, or whitespace characters",
+            "deep-link URI must not contain control, bidi, or whitespace characters",
         ));
     }
     let Some((scheme, rest)) = uri.split_once(':') else {
@@ -140,7 +141,11 @@ pub fn parse_deep_link_uri(uri: &str) -> Result<String, FormaError> {
             "deep-link URI scheme `{lower_scheme}` is disallowed"
         )));
     }
-    if rest.is_empty() || rest == "//" {
+    if rest.is_empty()
+        || rest
+            .strip_prefix("//")
+            .is_some_and(|after| after.is_empty() || after.starts_with(['?', '#']))
+    {
         return Err(invalid(
             "deep-link URI must include a non-empty scheme-specific part",
         ));
@@ -1182,9 +1187,25 @@ mod tests {
             parse_deep_link_uri("file:///tmp/demo.txt").unwrap(),
             "file:///tmp/demo.txt"
         );
+        assert_eq!(
+            parse_deep_link_uri("forma://host:8080/path").unwrap(),
+            "forma://host:8080/path"
+        );
+        assert_eq!(
+            parse_deep_link_uri("FORMA://open/路径/文件?k=值").unwrap(),
+            "forma://open/路径/文件?k=值"
+        );
+        let prefix = "forma://a/";
+        let exact_limit = format!(
+            "{prefix}{}",
+            "x".repeat(MAX_DEEP_LINK_URI_BYTES - prefix.len())
+        );
+        assert_eq!(exact_limit.len(), MAX_DEEP_LINK_URI_BYTES);
+        assert_eq!(parse_deep_link_uri(&exact_limit).unwrap(), exact_limit);
 
-        // Invalid URIs (empty, missing scheme, bad RFC 3986 scheme, script schemes, control/NUL/space, overlong).
-        let overlong = format!("forma://a/{}", "x".repeat(MAX_DEEP_LINK_URI_BYTES));
+        // Invalid URIs (empty, missing scheme, bad RFC 3986 scheme, script schemes, control/bidi/whitespace, empty authority, overlong).
+        let overlong = format!("{exact_limit}x");
+        assert_eq!(overlong.len(), MAX_DEEP_LINK_URI_BYTES + 1);
         for bad in [
             "",
             "   ",
@@ -1193,6 +1214,8 @@ mod tests {
             "1abc://leading-digit",
             "bad_scheme://underscore",
             "forma://",
+            "forma://?q=1",
+            "forma://#f",
             "forma:",
             "javascript:alert(1)",
             "JavaScript:alert(1)",
@@ -1203,6 +1226,9 @@ mod tests {
             "forma://bad\0nul",
             "forma://bad space",
             "forma://bad\ttab",
+            "forma://bad\u{00A0}nbsp",
+            "forma://bad\u{202E}rlo",
+            "forma://bad\u{2066}lri",
             overlong.as_str(),
         ] {
             assert!(

@@ -249,27 +249,7 @@ impl crate::shell::OsShell for LinuxSurface {
         &self,
         kind: crate::shell::PermissionKind,
     ) -> Result<crate::shell::PermissionStatus, FormaError> {
-        #[cfg(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        ))]
-        {
-            return crate::linux::portal::query_permission_status(kind);
-        }
-        #[cfg(not(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        )))]
-        {
-            Err(forma_runtime::capability_denied(
-                "permissions",
-                format!(
-                    "Linux permission query requires linux-portal feature and session bus for {kind:?}"
-                ),
-            ))
-        }
+        crate::linux::query_linux_permission("Linux", kind)
     }
 
     fn request_permission(

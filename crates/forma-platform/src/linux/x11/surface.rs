@@ -1182,6 +1182,10 @@ impl X11Surface {
                         .iter()
                         .find(|(_, (kc, mods))| *kc == keycode && *mods == clean_state)
                     {
+                        crate::shell::push_shell_event_bounded(
+                            &mut self.pending_shell_events,
+                            crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id: hk_id },
+                        );
                         if self.pending_hotkey_triggers.len()
                             >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE
                         {
@@ -2143,27 +2147,7 @@ impl crate::shell::OsShell for X11Surface {
         &self,
         kind: crate::shell::PermissionKind,
     ) -> Result<crate::shell::PermissionStatus, FormaError> {
-        #[cfg(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        ))]
-        {
-            return crate::linux::portal::query_permission_status(kind);
-        }
-        #[cfg(not(all(
-            target_os = "linux",
-            not(target_env = "ohos"),
-            feature = "linux-portal"
-        )))]
-        {
-            Err(capability_denied(
-                "permissions",
-                format!(
-                    "X11 permission query requires linux-portal feature and session bus for {kind:?}"
-                ),
-            ))
-        }
+        crate::linux::query_linux_permission("X11", kind)
     }
 
     fn request_permission(
@@ -2237,8 +2221,14 @@ impl X11Surface {
         feature = "linux-portal"
     ))]
     fn pump_tray_events(&mut self) {
-        for client in self.tray_items.values() {
+        for (&tray_id, client) in &self.tray_items {
             for ev in client.take_events() {
+                if let Some(shell_ev) = crate::linux::tray_event_to_shell_event(tray_id, &ev) {
+                    crate::shell::push_shell_event_bounded(
+                        &mut self.pending_shell_events,
+                        shell_ev,
+                    );
+                }
                 if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
                     let _ = self.pending_tray_events.pop_front();
                 }

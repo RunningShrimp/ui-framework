@@ -42,6 +42,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private final AccessibilityNodeProvider axProvider;
     private FormaInputConnection activeInputConnection;
     private boolean imeActive;
+    private final float[] caretScratch = new float[4];
     private float[] lastCaretRect;
 
     public FormaSurfaceView(Activity hostActivity) {
@@ -122,10 +123,13 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     }
 
     private void syncImeCursorAndVisibility() {
-        float[] caret = nativeGetImeCursorRect();
-        if (caret == null || caret.length != 4) {
+        boolean hasCaret = nativeReadImeCursorRect(caretScratch);
+        if (!hasCaret) {
             imeActive = false;
             lastCaretRect = null;
+            if (activeInputConnection != null) {
+                activeInputConnection.clearCaretRect();
+            }
             return;
         }
         if (activeInputConnection == null) {
@@ -135,13 +139,18 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
             imeActive = true;
             activeInputConnection.showSoftInput();
         }
-        if (lastCaretRect == null
-                || lastCaretRect[0] != caret[0]
-                || lastCaretRect[1] != caret[1]
-                || lastCaretRect[2] != caret[2]
-                || lastCaretRect[3] != caret[3]) {
-            lastCaretRect = caret.clone();
-            activeInputConnection.updateCursorAnchorInfo(caret[0], caret[1], caret[2], caret[3]);
+        boolean changed = lastCaretRect == null
+                || lastCaretRect[0] != caretScratch[0]
+                || lastCaretRect[1] != caretScratch[1]
+                || lastCaretRect[2] != caretScratch[2]
+                || lastCaretRect[3] != caretScratch[3];
+        if (changed) {
+            if (lastCaretRect == null) {
+                lastCaretRect = new float[4];
+            }
+            System.arraycopy(caretScratch, 0, lastCaretRect, 0, 4);
+            activeInputConnection.updateCursorAnchorInfo(
+                    caretScratch[0], caretScratch[1], caretScratch[2], caretScratch[3]);
         }
     }
 
@@ -268,7 +277,9 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         if (action == MotionEvent.ACTION_SCROLL) {
             float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
             float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-            if (!Float.isFinite(hScroll) || !Float.isFinite(vScroll)) {
+            if (!Float.isFinite(hScroll)
+                    || !Float.isFinite(vScroll)
+                    || (hScroll == 0.0f && vScroll == 0.0f)) {
                 return false;
             }
             nativeOnScroll(event.getX(), event.getY(), hScroll, vScroll, event.getMetaState());
@@ -276,6 +287,8 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         }
         if (action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE
+                // ACTION_HOVER_EXIT maps to MOTION_ACTION_HOVER (PointerMove) because
+                // forma_kernel::EventType does not include PointerLeave in Wave 51 (frozen per SPEC-V6-04 §5).
                 || action == MotionEvent.ACTION_HOVER_EXIT) {
             int total = event.getPointerCount();
             if (total <= 0) {
@@ -365,6 +378,8 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
         FormaInputConnection conn = new FormaInputConnection(this, outAttrs);
         this.activeInputConnection = conn;
+        this.imeActive = false;
+        this.lastCaretRect = null;
         return conn;
     }
 
@@ -583,7 +598,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     static native void nativeOnDeleteSurrounding(int beforeUtf16, int afterUtf16);
     static native void nativeOnSetSelection(int startUtf16, int endUtf16);
     static native void nativeOnEditorAction(int actionId);
-    private static native float[] nativeGetImeCursorRect();
+    private static native boolean nativeReadImeCursorRect(float[] out4);
     static native void nativeOnClipboardSnapshot(String plainText, String html, String[] uris);
     static native String[] nativeDrainClipboardOps();
     private static native void nativeOnDragDrop(
