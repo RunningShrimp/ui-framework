@@ -1270,6 +1270,28 @@ pub unsafe extern "C" fn forma_ohos_node_content_unmount(
     unsafe { unmount_fn(content_handle, window_id, view_id) }
 }
 
+/// Statelessly validate a BCP-47 locale tag without requiring a session or thread-local host.
+///
+/// Returns `0` when valid, `-1` for null pointer, `-2` for empty/oversized/malformed tag, or
+/// `-7` for invalid UTF-8.
+///
+/// # Safety
+/// `utf8_ptr` must point to at least `utf8_len` readable bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_validate_locale(utf8_ptr: *const u8, utf8_len: usize) -> i32 {
+    let bytes = match validate_read_slice(utf8_ptr, utf8_len, MAX_LOCALE_TAG_LEN) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return ERR_INVALID_UTF8;
+    };
+    if validate_bcp47_locale(raw).is_err() {
+        return ERR_INVALID_ARG;
+    }
+    0
+}
+
 /// Set the session's active BCP-47 system locale (`0` on success, `< 0` on error).
 ///
 /// Error codes: `-1` null pointer, `-2` empty/oversized/malformed BCP-47 tag,
@@ -2937,6 +2959,50 @@ mod tests {
             ];
             assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
             assert_eq!(forma_ohos_session_close(sid), 0);
+        }
+    }
+
+    #[test]
+    fn capi_validate_locale_is_stateless_and_rejects_bad_tags() {
+        let valid_zh = b"zh-Hans-CN";
+        let valid_en = b"en-US";
+        let bad_utf8 = [0xFFu8, 0xFEu8];
+        let underscore = b"zh_CN";
+        let with_nul = b"en-US\0";
+        let with_ws = b" en-US";
+        let oversized = vec![b'a'; forma_platform::harmonyos::MAX_LOCALE_TAG_LEN + 1];
+
+        // SAFETY: Valid stack/heap buffers or explicit null guards; requires no live session.
+        unsafe {
+            assert_eq!(forma_ohos_validate_locale(ptr::null(), 5), ERR_NULL_PTR);
+            assert_eq!(
+                forma_ohos_validate_locale(valid_en.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_validate_locale(bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(ERR_INVALID_UTF8, -7);
+            for bad in [
+                underscore.as_slice(),
+                with_nul.as_slice(),
+                with_ws.as_slice(),
+                oversized.as_slice(),
+            ] {
+                assert_eq!(
+                    forma_ohos_validate_locale(bad.as_ptr(), bad.len()),
+                    ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                forma_ohos_validate_locale(valid_zh.as_ptr(), valid_zh.len()),
+                0
+            );
+            assert_eq!(
+                forma_ohos_validate_locale(valid_en.as_ptr(), valid_en.len()),
+                0
+            );
         }
     }
 }

@@ -12,7 +12,7 @@ export const onImeCommitV3: (text: string, cursor: number, composingStart: numbe
 export const getImeCursorRect: () => { x: number; y: number; width: number; height: number } | undefined;
 export const getAxSnapshotV3: () => string | undefined;
 export const performAxAction: (elementId: string, actionCode: number, text?: string) => number;
-export const getImeA11yBridgeStatus: () => { imeBound: boolean; imeAttachRc: number; a11yBound: boolean; a11yProviderRc: number };
+export const getImeA11yBridgeStatus: () => { imeBound: boolean; imeAttachRc: number; a11yBound: boolean; a11yCallbacksRegistered: boolean; a11yProviderRc: number };
 export const exportContinuity: () => ArrayBuffer | undefined;
 export const restoreContinuity: (bytes: ArrayBuffer) => boolean;
 export const getStatus: () => string;

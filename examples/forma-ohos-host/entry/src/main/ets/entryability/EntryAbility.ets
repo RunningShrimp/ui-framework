@@ -92,6 +92,8 @@ export default class EntryAbility extends UIAbility {
   private lastSystemLocale: string | undefined = undefined;
   private imeController: inputMethod.InputMethodController | undefined = undefined;
   private imeAttached: boolean = false;
+  private imeAttaching: boolean = false;
+  private imeListenersRegistered: boolean = false;
   private childWindows: Map<string, window.Window> = new Map();
   private pendingChildWindows: Set<string> = new Set();
   private windowStageEpoch: number = 0;
@@ -220,53 +222,134 @@ export default class EntryAbility extends UIAbility {
   }
 
   private setupImeController(epoch: number): void {
-    if (this.imeController) {
+    if (this.imeController || this.windowStageEpoch !== epoch) {
       return;
     }
     try {
-      const controller = inputMethod.getController();
-      controller.on('insertText', (text: string) => {
-        if (this.windowStageEpoch !== epoch || typeof text !== 'string' || text.length === 0) {
-          return;
-        }
-        const rc = formaHost.onImeCommitV3(text, -1, -1, -1);
-        if (rc < 0) {
-          hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit onImeCommitV3 failed rc=%{public}d', rc);
-          return;
-        }
-        this.syncImeCursorAnchor();
-      });
-      controller.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus) => {
-        if (this.windowStageEpoch !== epoch) {
-          return;
-        }
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_STATUS status=%{public}d', Number(status));
-      });
-      this.imeController = controller;
-      this.imeAttached = true;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_READY bridge=IMEKit');
+      this.imeController = inputMethod.getController();
+      this.imeAttached = false;
+      this.imeAttaching = false;
+      this.imeListenersRegistered = false;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_CONTROLLER_READY bridge=IMEKit attached=0');
     } catch (err) {
       this.imeController = undefined;
       this.imeAttached = false;
+      this.imeAttaching = false;
+      this.imeListenersRegistered = false;
       hilog.error(LOG_DOMAIN, LOG_TAG, 'IMEKit getController setup failed: %{public}s', String(err));
     }
   }
 
-  private syncImeCursorAnchor(): void {
-    if (!this.imeController || !this.imeAttached) {
+  private registerImeListeners(controller: inputMethod.InputMethodController, epoch: number): void {
+    if (this.imeListenersRegistered) {
+      return;
+    }
+    controller.on('insertText', (text: string) => {
+      if (this.windowStageEpoch !== epoch || typeof text !== 'string' || text.length === 0) {
+        return;
+      }
+      const rc = formaHost.onImeCommitV3(text, -1, -1, -1);
+      if (rc < 0) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit onImeCommitV3 failed rc=%{public}d', rc);
+        return;
+      }
+      this.syncImeCursorAnchor(epoch);
+    });
+    controller.on('sendKeyboardStatus', (status: inputMethod.KeyboardStatus) => {
+      if (this.windowStageEpoch !== epoch) {
+        return;
+      }
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_IME_STATUS status=%{public}d', Number(status));
+    });
+    this.imeListenersRegistered = true;
+  }
+
+  private toPhysicalCursorInfo(rect: { x: number; y: number; width: number; height: number }): inputMethod.CursorInfo {
+    const scale = (this.lastDensityPixels !== undefined &&
+      Number.isFinite(this.lastDensityPixels) &&
+      this.lastDensityPixels > 0)
+      ? this.lastDensityPixels
+      : 1.0;
+    let winLeft = 0;
+    let winTop = 0;
+    if (this.mainWindow) {
+      try {
+        const winRect = this.mainWindow.getWindowProperties().windowRect;
+        if (winRect) {
+          if (Number.isFinite(winRect.left)) {
+            winLeft = winRect.left;
+          }
+          if (Number.isFinite(winRect.top)) {
+            winTop = winRect.top;
+          }
+        }
+      } catch (err) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties windowRect failed: %{public}s', String(err));
+      }
+    }
+    return {
+      left: winLeft + rect.x * scale,
+      top: winTop + rect.y * scale,
+      width: rect.width * scale,
+      height: rect.height * scale
+    };
+  }
+
+  private syncImeCursorAnchor(epoch?: number): void {
+    const controller = this.imeController;
+    if (!controller) {
+      return;
+    }
+    const activeEpoch = epoch ?? this.windowStageEpoch;
+    if (this.windowStageEpoch !== activeEpoch) {
       return;
     }
     try {
       const rect = formaHost.getImeCursorRect();
-      if (!rect) {
+      if (rect === undefined) {
+        if (this.imeAttached) {
+          this.imeAttached = false;
+          controller.detach().catch((err: Object) => {
+            hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit detach failed: %{public}s', String(err));
+          });
+        }
         return;
       }
-      this.imeController.updateCursor({
-        left: rect.x,
-        top: rect.y,
-        width: rect.width,
-        height: rect.height
-      }).catch((err: Object) => {
+      if (!this.imeAttached) {
+        if (this.imeAttaching) {
+          return;
+        }
+        this.imeAttaching = true;
+        const textConfig: inputMethod.TextConfig = {
+          inputAttribute: {
+            textInputType: inputMethod.TextInputType.TEXT,
+            enterKeyType: inputMethod.EnterKeyType.DONE
+          }
+        };
+        controller.attach(true, textConfig).then(() => {
+          if (this.windowStageEpoch !== activeEpoch || this.imeController !== controller) {
+            controller.detach().catch((err: Object) => {
+              hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit late detach failed: %{public}s', String(err));
+            });
+            return;
+          }
+          this.imeAttaching = false;
+          this.registerImeListeners(controller, activeEpoch);
+          this.imeAttached = true;
+          const latestRect = formaHost.getImeCursorRect() ?? rect;
+          controller.updateCursor(this.toPhysicalCursorInfo(latestRect)).catch((err: Object) => {
+            hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit updateCursor failed: %{public}s', String(err));
+          });
+        }).catch((err: Object) => {
+          if (this.windowStageEpoch === activeEpoch && this.imeController === controller) {
+            this.imeAttaching = false;
+            this.imeAttached = false;
+          }
+          hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit attach failed: %{public}s', String(err));
+        });
+        return;
+      }
+      controller.updateCursor(this.toPhysicalCursorInfo(rect)).catch((err: Object) => {
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit updateCursor failed: %{public}s', String(err));
       });
     } catch (err) {
@@ -276,17 +359,25 @@ export default class EntryAbility extends UIAbility {
 
   private teardownImeController(): void {
     const controller = this.imeController;
+    const hadListeners = this.imeListenersRegistered;
+    const wasAttached = this.imeAttached;
     this.imeController = undefined;
+    this.imeListenersRegistered = false;
     this.imeAttached = false;
+    this.imeAttaching = false;
     if (!controller) {
       return;
     }
     try {
-      controller.off('insertText');
-      controller.off('sendKeyboardStatus');
-      controller.detach().catch((err: Object) => {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit detach failed: %{public}s', String(err));
-      });
+      if (hadListeners) {
+        controller.off('insertText');
+        controller.off('sendKeyboardStatus');
+      }
+      if (wasAttached) {
+        controller.detach().catch((err: Object) => {
+          hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit detach failed: %{public}s', String(err));
+        });
+      }
     } catch (err) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'IMEKit teardown failed: %{public}s', String(err));
     }
@@ -302,6 +393,7 @@ export default class EntryAbility extends UIAbility {
 
   onBackPress(): boolean {
     const handled = formaHost.onBackPress();
+    this.syncImeCursorAnchor();
     hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_BACK_PRESS handled=%{public}s', String(handled));
     return handled;
   }
@@ -332,6 +424,7 @@ export default class EntryAbility extends UIAbility {
       });
       win.on('windowSizeChange', (size) => {
         formaHost.onWindowResize(size.width, size.height);
+        this.syncImeCursorAnchor(epoch);
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'windowSizeChange %{public}dx%{public}d', size.width, size.height);
       });
       this.setupDisplayDensityListener();
@@ -348,6 +441,7 @@ export default class EntryAbility extends UIAbility {
       this.applyPcWindowChrome();
       if (this.windowStageEpoch === epoch) {
         this.setupImeController(epoch);
+        this.syncImeCursorAnchor(epoch);
       }
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
     });
@@ -636,6 +730,7 @@ export default class EntryAbility extends UIAbility {
       const ok = formaHost.onDisplayScale(densityPixels);
       if (ok) {
         this.lastDensityPixels = densityPixels;
+        this.syncImeCursorAnchor(epoch);
       }
       hilog.warn(
         LOG_DOMAIN,
