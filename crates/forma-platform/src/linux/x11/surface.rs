@@ -22,16 +22,18 @@ use crate::common::surface_core::SurfaceCore;
 use super::clipboard::{CLIPBOARD_REPLY_TIMEOUT, ClipboardAtoms, X11ClipboardState};
 use super::dnd::{XdndAtoms, XdndSourceState, XdndState};
 use super::input::{
-    DecodedXi2Event, Xi2Tracker, XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers,
+    DecodedXi2Event, Xi2Tracker, XimPreeditUpdate, XimState, decode_x11_button, decode_x11_key,
+    decode_x11_modifiers,
 };
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::wire::IO_TIMEOUT;
 use super::wire::{
-    ATOM_ATOM, ATOM_CARDINAL, EV_BUTTON_PRESS, EV_BUTTON_RELEASE, EV_CLIENT_MESSAGE,
-    EV_CONFIGURE_NOTIFY, EV_EXPOSE, EV_FOCUS_IN, EV_FOCUS_OUT, EV_KEY_PRESS, EV_KEY_RELEASE,
-    EV_MOTION_NOTIFY, EV_SELECTION_CLEAR, EV_SELECTION_NOTIFY, EV_SELECTION_REQUEST, EXT,
-    QueuedX11Event, RR_NOTIFY_SUB_OUTPUT_CHANGE, RR_OUTPUT_CHANGE_NOTIFY_MASK,
-    RR_SCREEN_CHANGE_NOTIFY_MASK, X11Connection, invalid_op, parse_display_target,
+    ATOM_ATOM, ATOM_CARDINAL, ATOM_WINDOW, ATOM_WM_TRANSIENT_FOR, EV_BUTTON_PRESS,
+    EV_BUTTON_RELEASE, EV_CLIENT_MESSAGE, EV_CONFIGURE_NOTIFY, EV_EXPOSE, EV_FOCUS_IN,
+    EV_FOCUS_OUT, EV_KEY_PRESS, EV_KEY_RELEASE, EV_MOTION_NOTIFY, EV_PROPERTY_NOTIFY,
+    EV_SELECTION_CLEAR, EV_SELECTION_NOTIFY, EV_SELECTION_REQUEST, EXT, QueuedX11Event,
+    RR_NOTIFY_SUB_OUTPUT_CHANGE, RR_OUTPUT_CHANGE_NOTIFY_MASK, RR_SCREEN_CHANGE_NOTIFY_MASK,
+    RandrMonitor, X11Connection, invalid_op, parse_display_target, select_randr_monitor_for_center,
 };
 use super::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11VsyncDriver, X11WmState};
 
@@ -276,11 +278,16 @@ struct ShmState {
 struct X11WindowEntry {
     window_id: u32,
     gc_id: u32,
+    root_origin: (i32, i32),
     phys_width: u32,
     phys_height: u32,
     scale_factor: f32,
     last_pointer: (f32, f32),
     last_root_pointer: (i16, i16),
+    is_popup: bool,
+    popup_parent: Option<WindowId>,
+    has_pointer_grab: bool,
+    has_focus: bool,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     shm: Option<ShmState>,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -295,9 +302,11 @@ struct X11WindowEntry {
 pub struct X11Surface {
     core: SurfaceCore<u32>,
     windows: BTreeMap<WindowId, X11WindowEntry>,
+    popup_children: BTreeMap<WindowId, Vec<WindowId>>,
     conn: X11Connection,
     display_str: String,
     scale_factor: f32,
+    monitors: Vec<RandrMonitor>,
     pending_dpi_refresh: bool,
     client_side_decorations: bool,
     wm_atoms: WmAtoms,
@@ -419,9 +428,11 @@ impl X11Surface {
         let surface = Self {
             core: SurfaceCore::new(),
             windows: BTreeMap::new(),
+            popup_children: BTreeMap::new(),
             conn,
             display_str,
             scale_factor,
+            monitors: randr_state.monitors,
             pending_dpi_refresh: false,
             client_side_decorations: config.client_side_decorations,
             wm_atoms,
@@ -814,6 +825,29 @@ impl X11Surface {
     /// Returns [`FormaError::InvalidOperation`] if `id` is closed, pointer is outside a drag
     /// region, or socket write fails.
     pub fn begin_interactive_move(&mut self, id: WindowId) -> Result<(), FormaError> {
+        self.begin_wm_moveresize(id, 8, None) // _NET_WM_MOVERESIZE_MOVE
+    }
+
+    /// Triggers EWMH `_NET_WM_MOVERESIZE` interactive resize on `edge`, guarded by
+    /// `resolve_chrome_hit_zone` when custom chrome specs are registered for `id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is closed, pointer is outside the
+    /// requested resize edge when chrome specs are active, or socket write fails.
+    pub fn begin_interactive_resize(
+        &mut self,
+        id: WindowId,
+        edge: forma_kernel::ResizeEdge,
+    ) -> Result<(), FormaError> {
+        self.begin_wm_moveresize(id, resize_edge_to_ewmh(edge), Some(edge))
+    }
+
+    fn begin_wm_moveresize(
+        &mut self,
+        id: WindowId,
+        direction: u32,
+        expected_edge: Option<forma_kernel::ResizeEdge>,
+    ) -> Result<(), FormaError> {
         let wid = self.live_window_xid(id)?;
         let Some(entry) = self.windows.get(&id) else {
             return Err(invalid_op("X11 window not found"));
@@ -827,9 +861,13 @@ impl X11Surface {
         };
         if let Some((spec, interactive)) = self.chrome_specs.get(&id) {
             let zone = forma_kernel::resolve_chrome_hit_zone(spec, size, pointer, interactive);
-            if zone != forma_kernel::ChromeHitZone::Drag {
+            let allowed = match expected_edge {
+                None => zone == forma_kernel::ChromeHitZone::Drag,
+                Some(edge) => zone == forma_kernel::ChromeHitZone::Resize(edge),
+            };
+            if !allowed {
                 return Err(invalid_op(
-                    "X11 interactive move denied outside drag region",
+                    "X11 interactive move/resize denied outside matching chrome hit zone",
                 ));
             }
         }
@@ -840,7 +878,7 @@ impl X11Surface {
         ev[8..12].copy_from_slice(&self.wm_atoms.net_wm_moveresize.to_le_bytes());
         ev[12..16].copy_from_slice(&i32::from(root_x).to_le_bytes());
         ev[16..20].copy_from_slice(&i32::from(root_y).to_le_bytes());
-        ev[20..24].copy_from_slice(&8u32.to_le_bytes()); // _NET_WM_MOVERESIZE_MOVE
+        ev[20..24].copy_from_slice(&direction.to_le_bytes());
         ev[24..28].copy_from_slice(&1u32.to_le_bytes()); // button 1
         ev[28..32].copy_from_slice(&1u32.to_le_bytes()); // source indication: app
         let root = self.conn.setup.root_window;
@@ -893,11 +931,13 @@ impl X11Surface {
             .set_owner_text(&mut self.conn, self.clip_atoms, owner_wid, authorized, text)
     }
 
-    /// Requests current `CLIPBOARD` contents via `ConvertSelection` and bounded `SelectionNotify` wait.
+    /// Requests current `CLIPBOARD` contents via `ConvertSelection` and bounded `SelectionNotify` /
+    /// inbound `INCR` assembly.
     ///
     /// # Errors
-    /// Returns [`FormaError::CapabilityDenied`] when disconnected or `INCR` exceeds supported protocol;
-    /// [`FormaError::InvalidOperation`] if no window is open, UTF-8 is invalid, or payload exceeds `MAX_CLIPBOARD_BYTES`.
+    /// Returns [`FormaError::CapabilityDenied`] when disconnected;
+    /// [`FormaError::InvalidOperation`] if no window is open, UTF-8 is invalid, transfer times out,
+    /// or payload exceeds `MAX_CLIPBOARD_BYTES`.
     pub fn request_clipboard_text(&mut self) -> Result<Option<String>, FormaError> {
         let wid = self
             .first_window_xid()
@@ -933,10 +973,12 @@ impl X11Surface {
         )
     }
 
-    /// Requests current rich `CLIPBOARD` contents via `TARGETS` + per-target bounded `ConvertSelection`.
+    /// Requests current rich `CLIPBOARD` contents via `TARGETS` + per-target bounded `ConvertSelection`
+    /// (including bounded inbound `INCR` transfers).
     ///
     /// # Errors
-    /// Returns [`FormaError::CapabilityDenied`] on `INCR`; [`FormaError::InvalidOperation`] on invalid UTF-8/image/bounds.
+    /// Returns [`FormaError::CapabilityDenied`] when disconnected;
+    /// [`FormaError::InvalidOperation`] on invalid UTF-8/image/bounds or `INCR` timeout.
     pub fn request_clipboard_payload(&mut self) -> Result<Option<ClipboardPayload>, FormaError> {
         let wid = self
             .first_window_xid()
@@ -1044,6 +1086,74 @@ impl X11Surface {
             height: logical_h,
             scale_factor: scale,
         });
+    }
+
+    fn emit_preedit_updates(&mut self, updates: Vec<(u32, XimPreeditUpdate)>) {
+        for (wid, update) in updates {
+            let Some(id) = self.find_window_by_xid(wid) else {
+                continue;
+            };
+            match update {
+                XimPreeditUpdate::Started => {
+                    self.core.push_event(ShellEvent::CompositionBegan { id });
+                }
+                XimPreeditUpdate::Updated(text) => {
+                    self.core
+                        .push_event(ShellEvent::CompositionUpdated { id, text });
+                }
+                XimPreeditUpdate::Done => {
+                    self.core
+                        .push_event(ShellEvent::CompositionCancelled { id });
+                }
+            }
+        }
+    }
+
+    fn refresh_window_monitor_dpi(&mut self, id: WindowId) {
+        if self.monitors.is_empty() {
+            return;
+        }
+        let Some((cx, cy, current_scale)) = self.windows.get(&id).map(|e| {
+            let half_w = i32::try_from(e.phys_width / 2).unwrap_or(0);
+            let half_h = i32::try_from(e.phys_height / 2).unwrap_or(0);
+            (
+                e.root_origin.0.saturating_add(half_w),
+                e.root_origin.1.saturating_add(half_h),
+                e.scale_factor,
+            )
+        }) else {
+            return;
+        };
+        let Some(mon) = select_randr_monitor_for_center(&self.monitors, cx, cy).copied() else {
+            return;
+        };
+        if let Some(hz) = mon.refresh_hz {
+            self.vsync.set_refresh_hz(hz);
+        }
+        let new_scale = mon.scale_factor.clamp(0.5, 4.0);
+        if (new_scale - current_scale).abs() <= 0.01 {
+            return;
+        }
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.scale_factor = new_scale;
+            let logical_w = (entry.phys_width as f32 / new_scale).round().max(1.0) as u32;
+            let logical_h = (entry.phys_height as f32 / new_scale).round().max(1.0) as u32;
+            if let Some(win) = self.core.get_mut(id) {
+                win.scale_factor = new_scale;
+                win.width = logical_w;
+                win.height = logical_h;
+            }
+            self.core.push_event(ShellEvent::ScaleChanged {
+                id,
+                scale_factor: new_scale,
+            });
+            self.core.push_event(ShellEvent::Resized {
+                id,
+                width: logical_w,
+                height: logical_h,
+                scale_factor: new_scale,
+            });
+        }
     }
 
     fn process_generic_event(&mut self, pkt: &[u8]) {
@@ -1199,7 +1309,13 @@ impl X11Surface {
                     return;
                 };
                 let root_wid = self.conn.setup.root_window;
-                if self.xim.has_ic(wid) && self.xim.filter_key_event(wid, root_wid, &pkt) {
+                let filtered =
+                    self.xim.has_ic(wid) && self.xim.filter_key_event(wid, root_wid, &pkt);
+                // Drain callbacks synchronously after XFilterEvent so `Done` clears preedit
+                // before any committed `TextInput` from `Xutf8LookupString`.
+                let preedit_updates = self.xim.drain_preedit_events(wid);
+                self.emit_preedit_updates(preedit_updates);
+                if filtered {
                     return;
                 }
                 let xim_lookup = if code == EV_KEY_PRESS && self.xim.has_ic(wid) {
@@ -1333,6 +1449,9 @@ impl X11Surface {
                 let focused = code == EV_FOCUS_IN;
                 self.xim.set_focus(wid, focused);
                 if let Some(id) = self.find_window_by_xid(wid) {
+                    if let Some(entry) = self.windows.get_mut(&id) {
+                        entry.has_focus = focused;
+                    }
                     self.core.set_focus(id, focused);
                     if !focused {
                         self.cancel_window_touches(id, wid);
@@ -1350,11 +1469,28 @@ impl X11Surface {
             }
             EV_CONFIGURE_NOTIFY => {
                 self.xdnd.on_configure_notify(&pkt);
+                let synthetic = (pkt[0] & 0x80) != 0;
                 let wid = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                let ev_x = i16::from_le_bytes([pkt[16], pkt[17]]);
+                let ev_y = i16::from_le_bytes([pkt[18], pkt[19]]);
                 let w = u32::from(u16::from_le_bytes([pkt[20], pkt[21]])).max(1);
                 let h = u32::from(u16::from_le_bytes([pkt[22], pkt[23]])).max(1);
                 if let Some(id) = self.find_window_by_xid(wid) {
+                    let origin = if !synthetic && self.monitors.len() > 1 {
+                        let root = self.conn.setup.root_window;
+                        self.conn
+                            .translate_coordinates(wid, root, 0, 0)
+                            .map_or((i32::from(ev_x), i32::from(ev_y)), |(_, rx, ry)| {
+                                (i32::from(rx), i32::from(ry))
+                            })
+                    } else {
+                        (i32::from(ev_x), i32::from(ev_y))
+                    };
+                    if let Some(entry) = self.windows.get_mut(&id) {
+                        entry.root_origin = origin;
+                    }
                     self.apply_window_resize(id, w, h);
+                    self.refresh_window_monitor_dpi(id);
                 }
             }
             EV_SELECTION_CLEAR => {
@@ -1362,8 +1498,8 @@ impl X11Surface {
                 self.clipboard.on_selection_clear(sel, self.clip_atoms);
                 let _ = self.xdnd_source.on_selection_clear(sel, self.xdnd_atoms);
             }
-            28 => {
-                // PropertyNotify (EV_PROPERTY_NOTIFY) drives outbound INCR chunks.
+            EV_PROPERTY_NOTIFY => {
+                // Drives outbound Xdnd INCR chunks when requestor deletes the target property.
                 let _ = self.xdnd_source.on_property_delete(&mut self.conn, &pkt);
             }
             EV_SELECTION_REQUEST => {
@@ -1707,17 +1843,26 @@ impl Surface for X11Surface {
         logical_spec.width = logical_w;
         logical_spec.height = logical_h;
         logical_spec.scale_factor = scale;
+        let root_origin = self
+            .conn
+            .translate_coordinates(wid, self.conn.setup.root_window, 0, 0)
+            .map_or((0, 0), |(_, rx, ry)| (i32::from(rx), i32::from(ry)));
         let id = self.core.insert_window(wid, &logical_spec, true);
         self.windows.insert(
             id,
             X11WindowEntry {
                 window_id: wid,
                 gc_id,
+                root_origin,
                 phys_width: phys_w,
                 phys_height: phys_h,
                 scale_factor: scale,
                 last_pointer: (0.0, 0.0),
                 last_root_pointer: (0, 0),
+                is_popup: false,
+                popup_parent: None,
+                has_pointer_grab: false,
+                has_focus: false,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 shm: None,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -1739,39 +1884,21 @@ impl Surface for X11Surface {
                 QueuedX11Event::Generic(gpkt) => self.process_generic_event(&gpkt),
             }
         }
+        let preedit_updates = self.xim.drain_all_preedit_events();
+        self.emit_preedit_updates(preedit_updates);
         if self.pending_dpi_refresh {
             self.pending_dpi_refresh = false;
             let state = self.conn.query_randr_state();
+            self.monitors = state.monitors;
             if let Some(hz) = state.refresh_hz {
                 self.vsync.set_refresh_hz(hz);
             }
             if let Some(raw_scale) = state.scale_factor {
-                let new_scale = raw_scale.clamp(0.5, 4.0);
-                if (new_scale - self.scale_factor).abs() > 0.01 {
-                    self.scale_factor = new_scale;
-                    for (&id, entry) in &mut self.windows {
-                        entry.scale_factor = new_scale;
-                        let logical_w =
-                            (entry.phys_width as f32 / new_scale).round().max(1.0) as u32;
-                        let logical_h =
-                            (entry.phys_height as f32 / new_scale).round().max(1.0) as u32;
-                        if let Some(win) = self.core.get_mut(id) {
-                            win.scale_factor = new_scale;
-                            win.width = logical_w;
-                            win.height = logical_h;
-                        }
-                        self.core.push_event(ShellEvent::ScaleChanged {
-                            id,
-                            scale_factor: new_scale,
-                        });
-                        self.core.push_event(ShellEvent::Resized {
-                            id,
-                            width: logical_w,
-                            height: logical_h,
-                            scale_factor: new_scale,
-                        });
-                    }
-                }
+                self.scale_factor = raw_scale.clamp(0.5, 4.0);
+            }
+            let open_ids: Vec<WindowId> = self.windows.keys().copied().collect();
+            for id in open_ids {
+                self.refresh_window_monitor_dpi(id);
             }
         }
         let lookup_map: Vec<(u32, WindowId)> = self
@@ -1812,12 +1939,31 @@ impl Surface for X11Surface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        // Cascade-close child popups in LIFO order before destroying their parent.
+        if let Some(children) = self.popup_children.remove(&id) {
+            for child in children.into_iter().rev() {
+                let _ = self.close(child);
+            }
+        }
         let Some(_) = self.core.close_window_checked(id, "X11")? else {
             return Ok(());
         };
         if let Some(entry) = self.windows.remove(&id) {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let mut entry = entry;
+            if let Some(parent_id) = entry.popup_parent {
+                if let Some(siblings) = self.popup_children.get_mut(&parent_id) {
+                    siblings.retain(|&c| c != id);
+                }
+                if entry.has_focus
+                    && let Some(parent_wid) = self.windows.get(&parent_id).map(|e| e.window_id)
+                {
+                    let _ = self.conn.set_input_focus(parent_wid, self.last_server_time);
+                }
+            }
+            if entry.has_pointer_grab {
+                let _ = self.conn.ungrab_pointer(0);
+            }
             self.cancel_window_touches(id, entry.window_id);
             // 1. Destroy XIC strictly before DestroyWindow.
             self.xim.destroy_ic(entry.window_id);
@@ -1872,6 +2018,7 @@ impl Surface for X11Surface {
             .union(PlatformCapabilities::MULTI_WINDOW)
             .union(PlatformCapabilities::CLIPBOARD)
             .union(PlatformCapabilities::WINDOW_CHROME)
+            .union(PlatformCapabilities::NATIVE_POPUP)
             .union(PlatformCapabilities::GLOBAL_HOTKEY)
             .union(crate::linux::portal_shell_caps());
         #[cfg(all(
@@ -1941,6 +2088,101 @@ impl crate::shell::OsShell for X11Surface {
             .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
         entry.1 = rects.to_vec();
         Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        if spec.width == 0 || spec.height == 0 {
+            return Err(invalid_op("popup dimensions must be non-zero"));
+        }
+        if !spec.anchor.x.is_finite()
+            || !spec.anchor.y.is_finite()
+            || !spec.anchor.width.is_finite()
+            || !spec.anchor.height.is_finite()
+        {
+            return Err(invalid_op("popup anchor coordinates must be finite"));
+        }
+        let (parent_wid, parent_scale, parent_origin) = self
+            .windows
+            .get(&parent)
+            .map(|e| (e.window_id, e.scale_factor.max(0.5), e.root_origin))
+            .ok_or_else(|| invalid_op(format!("popup parent {parent:?} is not open")))?;
+        let base_origin = self
+            .conn
+            .translate_coordinates(parent_wid, self.conn.setup.root_window, 0, 0)
+            .map_or(parent_origin, |(_, rx, ry)| (i32::from(rx), i32::from(ry)));
+        let anchor_x_px = base_origin.0 as f32 + spec.anchor.x * parent_scale;
+        let anchor_y_px =
+            base_origin.1 as f32 + (spec.anchor.y + spec.anchor.height) * parent_scale;
+        let root_x = clamp_root_coord(anchor_x_px);
+        let root_y = clamp_root_coord(anchor_y_px);
+        let phys_w = (spec.width as f32 * parent_scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+        let phys_h = (spec.height as f32 * parent_scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+
+        let popup_wid = self.conn.alloc_xid()?;
+        let gc_id = self.conn.alloc_xid()?;
+        self.conn
+            .create_popup_window(popup_wid, root_x, root_y, phys_w, phys_h)?;
+        if let Err(err) = (|| -> Result<(), FormaError> {
+            self.conn.create_gc(gc_id, popup_wid)?;
+            self.conn.change_property(
+                popup_wid,
+                ATOM_WM_TRANSIENT_FOR,
+                ATOM_WINDOW,
+                32,
+                &parent_wid.to_le_bytes(),
+            )?;
+            self.conn.map_window(popup_wid)?;
+            self.conn.sync_input_focus()?;
+            if spec.grab {
+                // ButtonPress | ButtonRelease | PointerMotion mask (u16 in GrabPointer).
+                let grab_mask = (1u16 << 2) | (1u16 << 3) | (1u16 << 6);
+                self.conn.grab_pointer(popup_wid, grab_mask, 0)?;
+            }
+            Ok(())
+        })() {
+            let _ = self.conn.free_gc(gc_id);
+            let _ = self.conn.destroy_window(popup_wid);
+            return Err(err);
+        }
+
+        let mut win_spec = WindowSpec::new("", spec.width, spec.height);
+        win_spec.scale_factor = parent_scale;
+        let id = self.core.insert_window(popup_wid, &win_spec, true);
+        self.windows.insert(
+            id,
+            X11WindowEntry {
+                window_id: popup_wid,
+                gc_id,
+                root_origin: (i32::from(root_x), i32::from(root_y)),
+                phys_width: phys_w,
+                phys_height: phys_h,
+                scale_factor: parent_scale,
+                last_pointer: (0.0, 0.0),
+                last_root_pointer: (root_x, root_y),
+                is_popup: true,
+                popup_parent: Some(parent),
+                has_pointer_grab: spec.grab,
+                has_focus: false,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                shm: None,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                shm_failed: false,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+                gpu_bridge: None,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+                gpu_dims: (0, 0),
+            },
+        );
+        self.popup_children.entry(parent).or_default().push(id);
+        Ok(crate::shell::NativePopupHandle { window: id, parent })
     }
 
     fn save_file_dialog(
@@ -2596,8 +2838,15 @@ impl Drop for X11Surface {
         }
         let entries: Vec<X11WindowEntry> =
             std::mem::take(&mut self.windows).into_values().collect();
+        self.popup_children.clear();
         self.drag_trackers.clear();
-        for entry in entries {
+        let any_grab = entries.iter().any(|e| e.has_pointer_grab);
+        if any_grab {
+            let _ = self.conn.ungrab_pointer(0);
+        }
+        // Destroy popup windows before non-popup parents so transient hierarchy unwinds cleanly.
+        let (popups, parents): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.is_popup);
+        for entry in popups.into_iter().chain(parents) {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let mut entry = entry;
             self.xim.destroy_ic(entry.window_id);
@@ -2617,6 +2866,19 @@ impl Drop for X11Surface {
         if let Some(fid) = self.cursor_font.take() {
             let _ = self.conn.close_font(fid);
         }
+    }
+}
+
+const fn resize_edge_to_ewmh(edge: forma_kernel::ResizeEdge) -> u32 {
+    match edge {
+        forma_kernel::ResizeEdge::TopLeft => 0,
+        forma_kernel::ResizeEdge::Top => 1,
+        forma_kernel::ResizeEdge::TopRight => 2,
+        forma_kernel::ResizeEdge::Right => 3,
+        forma_kernel::ResizeEdge::BottomRight => 4,
+        forma_kernel::ResizeEdge::Bottom => 5,
+        forma_kernel::ResizeEdge::BottomLeft => 6,
+        forma_kernel::ResizeEdge::Left => 7,
     }
 }
 

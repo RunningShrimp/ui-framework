@@ -139,10 +139,119 @@ pub(crate) fn decode_x11_button(detail: u8) -> DecodedX11Button {
 /// Decoded keysym + UTF-8 text tuple returned by `Xutf8LookupString`.
 pub(crate) type XimLookupResult = Option<(Option<u32>, Option<String>)>;
 
+const MAX_PREEDIT_BYTES: usize = 4096;
+
+/// Raw preedit callback event queued by `XIMPreeditCallbacks`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(all(target_os = "linux", not(target_env = "ohos")), test)),
+    allow(dead_code)
+)]
+pub(crate) enum XimPreeditEvent {
+    Started,
+    Draw {
+        chg_first: i32,
+        chg_length: i32,
+        text: Option<String>,
+        caret: i32,
+    },
+    Caret {
+        position: i32,
+    },
+    Done,
+}
+
+/// Normalized preedit lifecycle event emitted to `X11Surface`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum XimPreeditUpdate {
+    Started,
+    Updated(String),
+    Done,
+}
+
+/// Pure-Rust bounded XIM preedit text/caret state accumulator.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XimPreeditBuffer {
+    text: String,
+    caret: usize,
+    active: bool,
+}
+
+impl XimPreeditBuffer {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn caret(&self) -> usize {
+        self.caret
+    }
+
+    pub(crate) fn apply(&mut self, event: XimPreeditEvent) -> Option<String> {
+        match event {
+            XimPreeditEvent::Started => {
+                self.active = true;
+                self.text.clear();
+                self.caret = 0;
+                Some(String::new())
+            }
+            XimPreeditEvent::Draw {
+                chg_first,
+                chg_length,
+                text,
+                caret,
+            } => {
+                let char_count = self.text.chars().count();
+                let start_ch = usize::try_from(chg_first).unwrap_or(0).min(char_count);
+                let len_ch = usize::try_from(chg_length)
+                    .unwrap_or(0)
+                    .min(char_count.saturating_sub(start_ch));
+                let start_byte = char_to_byte_idx(&self.text, start_ch);
+                let end_byte = char_to_byte_idx(&self.text, start_ch + len_ch);
+                let replacement = text.as_deref().unwrap_or("");
+                let removed = end_byte.saturating_sub(start_byte);
+                let projected = self
+                    .text
+                    .len()
+                    .saturating_sub(removed)
+                    .saturating_add(replacement.len());
+                if projected <= MAX_PREEDIT_BYTES {
+                    self.text.replace_range(start_byte..end_byte, replacement);
+                }
+                let new_char_count = self.text.chars().count();
+                self.caret = usize::try_from(caret).unwrap_or(0).min(new_char_count);
+                self.active = true;
+                Some(self.text.clone())
+            }
+            XimPreeditEvent::Caret { position } => {
+                let new_char_count = self.text.chars().count();
+                self.caret = usize::try_from(position).unwrap_or(0).min(new_char_count);
+                Some(self.text.clone())
+            }
+            XimPreeditEvent::Done => {
+                self.active = false;
+                self.text.clear();
+                self.caret = 0;
+                None
+            }
+        }
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
 /// Injectable Xlib XIM backend table (opaque `u64` registry tokens; zero raw pointers).
-/// Maps to `XOpenDisplay` / `XOpenIM` / `XCreateIC` / `XDestroyIC` / `XSetICFocus` /
-/// `XUnsetICFocus` / `XSetICValues` / `XFilterEvent` / `Xutf8LookupString` /
-/// `XCloseIM` / `XCloseDisplay` inside `x11/ffi.rs`.
+/// Maps to `setlocale(LC_CTYPE, "")` / `XOpenDisplay` / `XOpenIM` / `XCreateIC` / `XDestroyIC` /
+/// `XSetICFocus` / `XUnsetICFocus` / `XSetICValues` / `XFilterEvent` / `Xutf8LookupString` /
+/// `XIMPreeditCallbacks` / `XCloseIM` / `XCloseDisplay` inside `x11/ffi.rs`.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(any(all(target_os = "linux", not(target_env = "ohos")), test)),
@@ -160,6 +269,7 @@ pub(crate) struct XimFfi {
         fn(handle: u64, window_xid: u32, root_xid: u32, pkt: &[u8; 32]) -> bool,
     pub(crate) lookup_utf8:
         fn(handle: u64, window_xid: u32, root_xid: u32, pkt: &[u8; 32]) -> XimLookupResult,
+    pub(crate) drain_preedit: fn(handle: u64, window_xid: u32) -> Vec<XimPreeditEvent>,
 }
 
 /// Returns whether `display` should attempt native `XOpenIM` (skips mock Unix socket paths).
@@ -181,6 +291,7 @@ pub(crate) struct XimState {
     ffi: Option<XimFfi>,
     handle: u64,
     active_ics: BTreeSet<u32>,
+    preedit_buffers: BTreeMap<u32, XimPreeditBuffer>,
     focused_xid: Option<u32>,
 }
 
@@ -192,6 +303,7 @@ impl XimState {
             ffi: None,
             handle: 0,
             active_ics: BTreeSet::new(),
+            preedit_buffers: BTreeMap::new(),
             focused_xid: None,
         }
     }
@@ -221,6 +333,7 @@ impl XimState {
             ffi: (handle != 0).then_some(ffi),
             handle,
             active_ics: BTreeSet::new(),
+            preedit_buffers: BTreeMap::new(),
             focused_xid: None,
         }
     }
@@ -253,6 +366,7 @@ impl XimState {
         if self.focused_xid == Some(wid) {
             self.set_focus(wid, false);
         }
+        self.preedit_buffers.remove(&wid);
         if self.active_ics.remove(&wid)
             && self.handle != 0
             && let Some(ffi) = self.ffi
@@ -330,11 +444,57 @@ impl XimState {
         let ffi = self.ffi?;
         (ffi.lookup_utf8)(self.handle, wid, root_xid, pkt)
     }
+
+    pub(crate) fn drain_preedit_events(&mut self, wid: u32) -> Vec<(u32, XimPreeditUpdate)> {
+        if !self.has_ic(wid) {
+            return Vec::new();
+        }
+        let Some(ffi) = self.ffi else {
+            return Vec::new();
+        };
+        let raw = (ffi.drain_preedit)(self.handle, wid);
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let buf = self.preedit_buffers.entry(wid).or_default();
+        let mut out = Vec::with_capacity(raw.len());
+        for ev in raw {
+            match ev {
+                XimPreeditEvent::Started => {
+                    let _ = buf.apply(XimPreeditEvent::Started);
+                    out.push((wid, XimPreeditUpdate::Started));
+                }
+                XimPreeditEvent::Done => {
+                    let _ = buf.apply(XimPreeditEvent::Done);
+                    out.push((wid, XimPreeditUpdate::Done));
+                }
+                other => {
+                    if let Some(text) = buf.apply(other) {
+                        out.push((wid, XimPreeditUpdate::Updated(text)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn drain_all_preedit_events(&mut self) -> Vec<(u32, XimPreeditUpdate)> {
+        if self.handle == 0 || self.ffi.is_none() || self.active_ics.is_empty() {
+            return Vec::new();
+        }
+        let wids: Vec<u32> = self.active_ics.iter().copied().collect();
+        let mut out = Vec::new();
+        for wid in wids {
+            out.extend(self.drain_preedit_events(wid));
+        }
+        out
+    }
 }
 
 impl Drop for XimState {
     fn drop(&mut self) {
         let ics: Vec<u32> = std::mem::take(&mut self.active_ics).into_iter().collect();
+        self.preedit_buffers.clear();
         self.focused_xid = None;
         if let Some(ffi) = self.ffi.take() {
             let handle = self.handle;

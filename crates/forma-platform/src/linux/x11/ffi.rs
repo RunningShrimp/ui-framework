@@ -126,6 +126,8 @@ impl Drop for ShmSegment {
 }
 
 pub(super) use xim_x11::xim_ffi;
+#[cfg(test)]
+pub(super) use xim_x11::{ensure_ctype_locale_for_test, exercise_preedit_callbacks_for_test};
 
 #[cfg(feature = "gpu")]
 pub(super) use vk_xcb::{GpuAttachError, X11GpuBridge, probe_vulkan_xcb_available};
@@ -687,18 +689,37 @@ mod vk_xcb {
 
 mod xim_x11 {
     use std::collections::BTreeMap;
-    use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_ushort, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    use super::super::input::XimFfi;
+    use super::super::input::{XimFfi, XimPreeditEvent};
     use super::super::wire::EV_KEY_PRESS;
     use super::{RTLD_LAZY, dlopen, load_sym};
 
+    const LC_CTYPE: c_int = 0; // Linux glibc/musl `__LC_CTYPE`.
+    const XIM_PREEDIT_CALLBACKS: c_ulong = 0x0002;
     const XIM_PREEDIT_POSITION: c_ulong = 0x0004;
     const XIM_PREEDIT_NOTHING: c_ulong = 0x0008;
     const XIM_STATUS_NOTHING: c_ulong = 0x0400;
+
+    // SAFETY: Standard POSIX/libc `setlocale(int, const char *)` declaration.
+    unsafe extern "C" {
+        fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+    }
+
+    static LOCALE_INIT: OnceLock<bool> = OnceLock::new();
+
+    /// Initializes `LC_CTYPE` from the process environment exactly once before XIM setup.
+    fn ensure_ctype_locale() -> bool {
+        *LOCALE_INIT.get_or_init(|| {
+            // SAFETY: `LC_CTYPE` (0) and static NUL-terminated empty string `""` instruct libc
+            // to load the locale from environment variables; the returned pointer is never freed.
+            let res = unsafe { setlocale(LC_CTYPE, c"".as_ptr()) };
+            !res.is_null()
+        })
+    }
 
     const X_BUFFER_OVERFLOW: c_int = -1;
     const X_LOOKUP_CHARS: c_int = 2;
@@ -739,6 +760,217 @@ mod xim_x11 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct XimCallback {
+        client_data: *mut c_char,
+        callback: *mut c_void,
+    }
+
+    #[repr(C)]
+    union XimTextString {
+        multi_byte: *mut c_char,
+        wide_char: *mut u32,
+    }
+
+    #[repr(C)]
+    struct XimText {
+        length: c_ushort,
+        feedback: *mut c_ulong,
+        encoding_is_wchar: c_int,
+        string: XimTextString,
+    }
+
+    #[repr(C)]
+    struct XimPreeditDrawCallbackStruct {
+        caret: c_int,
+        chg_first: c_int,
+        chg_length: c_int,
+        text: *mut XimText,
+    }
+
+    #[repr(C)]
+    struct XimPreeditCaretCallbackStruct {
+        position: c_int,
+        direction: c_int,
+        style: c_int,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum IcPreeditMode {
+        Callbacks,
+        Position,
+        Nothing,
+    }
+
+    struct XimCallbackCtx {
+        handle: u64,
+        window_xid: u32,
+    }
+
+    struct XimIcEntry {
+        xic: *mut c_void,
+        mode: IcPreeditMode,
+        _callback_ctx: Option<Box<XimCallbackCtx>>,
+    }
+
+    // Separate mutex from `XIM_REGISTRY` so synchronous XIM callbacks triggered inside
+    // `XFilterEvent` never deadlock (lock order is strictly `registry -> preedit_events`).
+    static PREEDIT_EVENTS: OnceLock<Mutex<BTreeMap<(u64, u32), Vec<XimPreeditEvent>>>> =
+        OnceLock::new();
+
+    fn preedit_events() -> &'static Mutex<BTreeMap<(u64, u32), Vec<XimPreeditEvent>>> {
+        PREEDIT_EVENTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn push_preedit_event(handle: u64, window_xid: u32, event: XimPreeditEvent) {
+        if let Ok(mut map) = preedit_events().lock() {
+            let queue = map.entry((handle, window_xid)).or_default();
+            if queue.len() >= 128 {
+                let _ = queue.remove(0);
+            }
+            queue.push(event);
+        }
+    }
+
+    // SAFETY: Caller guarantees `client_data` points to a live `XimCallbackCtx` owned by `XimIcEntry`
+    // that outlives the `XIC` calling this callback.
+    unsafe fn read_callback_ctx(client_data: *mut c_char) -> Option<(u64, u32)> {
+        if client_data.is_null() {
+            return None;
+        }
+        // SAFETY: `client_data` was created from `Box<XimCallbackCtx>` and stays pinned until after
+        // `XDestroyIC` returns.
+        let ctx = unsafe { &*client_data.cast::<XimCallbackCtx>() };
+        Some((ctx.handle, ctx.window_xid))
+    }
+
+    // SAFETY: Caller guarantees `text` is a valid non-null `XIMText` pointer for the callback duration.
+    unsafe fn decode_xim_text(text: *const XimText) -> Option<String> {
+        // SAFETY: Pointer checked non-null by caller.
+        let xtext = unsafe { &*text };
+        let len = usize::from(xtext.length);
+        if len == 0 {
+            return Some(String::new());
+        }
+        if xtext.encoding_is_wchar != 0 {
+            // SAFETY: `encoding_is_wchar != 0` selects the `wide_char` union variant.
+            let wc_ptr = unsafe { xtext.string.wide_char };
+            if wc_ptr.is_null() {
+                return None;
+            }
+            let count = len.min(MAX_XIM_LOOKUP_BYTES);
+            let mut out = String::new();
+            for i in 0..count {
+                // SAFETY: `wc_ptr` holds at least `len` `wchar_t` (32-bit on Linux) scalars.
+                let code = unsafe { ptr::read(wc_ptr.add(i)) };
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                }
+            }
+            return Some(out);
+        }
+        // SAFETY: `encoding_is_wchar == 0` selects the `multi_byte` union variant.
+        let mb_ptr = unsafe { xtext.string.multi_byte };
+        if mb_ptr.is_null() {
+            return None;
+        }
+        // XIM `multi_byte` strings in UTF-8 locales are NUL-terminated while `length` may count
+        // characters rather than bytes; scan with a hard bound to avoid over-reading.
+        let mut bytes = Vec::new();
+        for i in 0..MAX_XIM_LOOKUP_BYTES {
+            // SAFETY: Scanning NUL-terminated C string bounded by `MAX_XIM_LOOKUP_BYTES`.
+            let b = unsafe { ptr::read(mb_ptr.add(i).cast::<u8>()) };
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    // SAFETY: Invoked by Xlib with the pinned `client_data` pointer owned by `XimIcEntry`.
+    unsafe extern "C" fn preedit_start_cb(
+        _xic: *mut c_void,
+        client_data: *mut c_char,
+        _call_data: *mut c_void,
+    ) -> c_int {
+        // SAFETY: Xlib forwards the `client_data` registered in `XIMCallback`.
+        if let Some((handle, wid)) = unsafe { read_callback_ctx(client_data) } {
+            push_preedit_event(handle, wid, XimPreeditEvent::Started);
+        }
+        -1 // Unlimited preedit length.
+    }
+
+    // SAFETY: Invoked by Xlib with the pinned `client_data` pointer owned by `XimIcEntry`.
+    unsafe extern "C" fn preedit_done_cb(
+        _xic: *mut c_void,
+        client_data: *mut c_char,
+        _call_data: *mut c_void,
+    ) {
+        // SAFETY: Xlib forwards the `client_data` registered in `XIMCallback`.
+        if let Some((handle, wid)) = unsafe { read_callback_ctx(client_data) } {
+            push_preedit_event(handle, wid, XimPreeditEvent::Done);
+        }
+    }
+
+    // SAFETY: Invoked by Xlib with pinned `client_data` and a `XIMPreeditDrawCallbackStruct*` (or null).
+    unsafe extern "C" fn preedit_draw_cb(
+        _xic: *mut c_void,
+        client_data: *mut c_char,
+        call_data: *mut c_void,
+    ) {
+        // SAFETY: Xlib passes a valid `XIMPreeditDrawCallbackStruct*` in `call_data`.
+        let Some((handle, wid)) = (unsafe { read_callback_ctx(client_data) }) else {
+            return;
+        };
+        if call_data.is_null() {
+            return;
+        }
+        // SAFETY: `call_data` checked non-null and matches Xlib's `XIMPreeditDrawCallbackStruct`.
+        let draw = unsafe { &*call_data.cast::<XimPreeditDrawCallbackStruct>() };
+        let text = if draw.text.is_null() {
+            None
+        } else {
+            // SAFETY: `draw.text` checked non-null above.
+            unsafe { decode_xim_text(draw.text) }
+        };
+        push_preedit_event(
+            handle,
+            wid,
+            XimPreeditEvent::Draw {
+                chg_first: draw.chg_first,
+                chg_length: draw.chg_length,
+                text,
+                caret: draw.caret,
+            },
+        );
+    }
+
+    // SAFETY: Invoked by Xlib with pinned `client_data` and a `XIMPreeditCaretCallbackStruct*` (or null).
+    unsafe extern "C" fn preedit_caret_cb(
+        _xic: *mut c_void,
+        client_data: *mut c_char,
+        call_data: *mut c_void,
+    ) {
+        // SAFETY: Xlib forwards `client_data` and a valid `XIMPreeditCaretCallbackStruct*`.
+        let Some((handle, wid)) = (unsafe { read_callback_ctx(client_data) }) else {
+            return;
+        };
+        if call_data.is_null() {
+            return;
+        }
+        // SAFETY: `call_data` checked non-null above.
+        let caret = unsafe { &*call_data.cast::<XimPreeditCaretCallbackStruct>() };
+        push_preedit_event(
+            handle,
+            wid,
+            XimPreeditEvent::Caret {
+                position: caret.position,
+            },
+        );
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct XKeyEvent {
         type_: c_int,
         serial: c_ulong,
@@ -766,6 +998,7 @@ mod xim_x11 {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<XKeyEvent>() == 96);
     const _: () = assert!(std::mem::size_of::<XEventBuffer>() >= 192);
+    const _: () = assert!(std::mem::size_of::<u32>() == 4);
 
     struct XlibXimTable {
         open_display: PfnXOpenDisplay,
@@ -826,10 +1059,10 @@ mod xim_x11 {
     }
 
     struct XimNativeHandle {
-        // Maps window XID -> (XIC pointer, preedit_position_supported).
-        ics: BTreeMap<u32, (*mut c_void, bool)>,
+        ics: BTreeMap<u32, XimIcEntry>,
         xim: *mut c_void,
         display: *mut c_void,
+        token: u64,
     }
 
     // SAFETY: `XimNativeHandle` exclusively owns its dedicated `Display*`, `XIM`, and child `XIC`s;
@@ -841,11 +1074,15 @@ mod xim_x11 {
             let Some(tbl) = xim_table() else {
                 return;
             };
-            // Strict teardown order: XDestroyIC -> XCloseIM -> XCloseDisplay.
-            for (_, (xic, _)) in std::mem::take(&mut self.ics) {
-                if !xic.is_null() {
-                    // SAFETY: `xic` is live on `self.xim` and destroyed before `XCloseIM`.
-                    unsafe { (tbl.destroy_ic)(xic) };
+            // Strict teardown order: XDestroyIC -> free callback ctx -> XCloseIM -> XCloseDisplay.
+            for (wid, ic) in std::mem::take(&mut self.ics) {
+                if !ic.xic.is_null() {
+                    // SAFETY: `ic.xic` is live on `self.xim` and destroyed before `ic._callback_ctx`
+                    // drops and before `XCloseIM`.
+                    unsafe { (tbl.destroy_ic)(ic.xic) };
+                }
+                if let Ok(mut ev_map) = preedit_events().lock() {
+                    ev_map.remove(&(self.token, wid));
                 }
             }
             if !self.xim.is_null() {
@@ -896,6 +1133,7 @@ mod xim_x11 {
     }
 
     fn xim_open_im(display: Option<&str>) -> u64 {
+        let _ = ensure_ctype_locale();
         let Some(tbl) = xim_table() else {
             return 0;
         };
@@ -940,6 +1178,7 @@ mod xim_x11 {
                     ics: BTreeMap::new(),
                     xim,
                     display: display_raw,
+                    token,
                 },
             );
             token
@@ -973,22 +1212,48 @@ mod xim_x11 {
             return false;
         };
         let wid_ul = c_ulong::from(window_xid);
-        let style_pos: c_ulong = XIM_PREEDIT_POSITION | XIM_STATUS_NOTHING;
-        let spot = XPoint { x: 0, y: 0 };
-        // SAFETY: All attribute names are static NUL-terminated strings; `spot` lives across call;
-        // variadic sentinel is `ptr::null::<c_void>()` and `nested` is freed via `XFree`.
-        let (xic_pos, nested) = unsafe {
+
+        // 1. Prefer `XIMPreeditCallbacks` so preedit updates drive FormaUI inline IME directly.
+        let mut cb_ctx = Box::new(XimCallbackCtx { handle, window_xid });
+        let client_data = (&mut *cb_ctx as *mut XimCallbackCtx).cast::<c_char>();
+        let cb_start = XimCallback {
+            client_data,
+            callback: preedit_start_cb as *const () as *mut c_void,
+        };
+        let cb_done = XimCallback {
+            client_data,
+            callback: preedit_done_cb as *const () as *mut c_void,
+        };
+        let cb_draw = XimCallback {
+            client_data,
+            callback: preedit_draw_cb as *const () as *mut c_void,
+        };
+        let cb_caret = XimCallback {
+            client_data,
+            callback: preedit_caret_cb as *const () as *mut c_void,
+        };
+        let style_cb: c_ulong = XIM_PREEDIT_CALLBACKS | XIM_STATUS_NOTHING;
+        // SAFETY: All attribute names are static NUL-terminated strings; callback structs stay live
+        // across `XCreateIC`; `client_data` points into pinned `cb_ctx` retained in `XimIcEntry`
+        // until after `XDestroyIC`; `nested_cb` is freed via `XFree`.
+        let (xic_cb, nested_cb) = unsafe {
             let nested = (tbl.va_create_nested_list)(
                 0,
-                c"spotLocation".as_ptr(),
-                &spot as *const XPoint,
+                c"preeditStartCallback".as_ptr(),
+                &cb_start as *const XimCallback,
+                c"preeditDoneCallback".as_ptr(),
+                &cb_done as *const XimCallback,
+                c"preeditDrawCallback".as_ptr(),
+                &cb_draw as *const XimCallback,
+                c"preeditCaretCallback".as_ptr(),
+                &cb_caret as *const XimCallback,
                 ptr::null::<c_void>(),
             );
             let xic = if !nested.is_null() {
                 (tbl.create_ic)(
                     entry.xim,
                     c"inputStyle".as_ptr(),
-                    style_pos,
+                    style_cb,
                     c"clientWindow".as_ptr(),
                     wid_ul,
                     c"focusWindow".as_ptr(),
@@ -1002,37 +1267,88 @@ mod xim_x11 {
             };
             (xic, nested)
         };
-        if !nested.is_null() {
-            // SAFETY: `nested` was allocated by `XVaCreateNestedList` above and must be freed via `XFree`.
-            unsafe { (tbl.xfree)(nested) };
+        if !nested_cb.is_null() {
+            // SAFETY: `nested_cb` was allocated by `XVaCreateNestedList` above.
+            unsafe { (tbl.xfree)(nested_cb) };
         }
-        let (xic, preedit_pos) = if !xic_pos.is_null() {
-            (xic_pos, true)
+        let ic_entry = if !xic_cb.is_null() {
+            XimIcEntry {
+                xic: xic_cb,
+                mode: IcPreeditMode::Callbacks,
+                _callback_ctx: Some(cb_ctx),
+            }
         } else {
-            let style_nothing: c_ulong = XIM_PREEDIT_NOTHING | XIM_STATUS_NOTHING;
-            // SAFETY: Fallback root/nothing style using `c_ulong` width and `ptr::null::<c_void>()` sentinel.
-            let xic_fb = unsafe {
-                (tbl.create_ic)(
-                    entry.xim,
-                    c"inputStyle".as_ptr(),
-                    style_nothing,
-                    c"clientWindow".as_ptr(),
-                    wid_ul,
-                    c"focusWindow".as_ptr(),
-                    wid_ul,
+            // 2. Fall back to `XIMPreeditPosition` (spotLocation) if IM declines callbacks.
+            let style_pos: c_ulong = XIM_PREEDIT_POSITION | XIM_STATUS_NOTHING;
+            let spot = XPoint { x: 0, y: 0 };
+            // SAFETY: All attribute names are static NUL-terminated strings; `spot` lives across
+            // the call; variadic sentinel is `ptr::null::<c_void>()` and `nested` is freed via `XFree`.
+            let (xic_pos, nested) = unsafe {
+                let nested = (tbl.va_create_nested_list)(
+                    0,
+                    c"spotLocation".as_ptr(),
+                    &spot as *const XPoint,
                     ptr::null::<c_void>(),
-                )
+                );
+                let xic = if !nested.is_null() {
+                    (tbl.create_ic)(
+                        entry.xim,
+                        c"inputStyle".as_ptr(),
+                        style_pos,
+                        c"clientWindow".as_ptr(),
+                        wid_ul,
+                        c"focusWindow".as_ptr(),
+                        wid_ul,
+                        c"preeditAttributes".as_ptr(),
+                        nested,
+                        ptr::null::<c_void>(),
+                    )
+                } else {
+                    ptr::null_mut()
+                };
+                (xic, nested)
             };
-            (xic_fb, false)
+            if !nested.is_null() {
+                // SAFETY: `nested` was allocated by `XVaCreateNestedList` above.
+                unsafe { (tbl.xfree)(nested) };
+            }
+            if !xic_pos.is_null() {
+                XimIcEntry {
+                    xic: xic_pos,
+                    mode: IcPreeditMode::Position,
+                    _callback_ctx: None,
+                }
+            } else {
+                // 3. Final fallback to `XIMPreeditNothing`.
+                let style_nothing: c_ulong = XIM_PREEDIT_NOTHING | XIM_STATUS_NOTHING;
+                // SAFETY: `c_ulong` width args terminated by `ptr::null::<c_void>()`.
+                let xic_fb = unsafe {
+                    (tbl.create_ic)(
+                        entry.xim,
+                        c"inputStyle".as_ptr(),
+                        style_nothing,
+                        c"clientWindow".as_ptr(),
+                        wid_ul,
+                        c"focusWindow".as_ptr(),
+                        wid_ul,
+                        ptr::null::<c_void>(),
+                    )
+                };
+                if xic_fb.is_null() {
+                    return false;
+                }
+                XimIcEntry {
+                    xic: xic_fb,
+                    mode: IcPreeditMode::Nothing,
+                    _callback_ctx: None,
+                }
+            }
         };
-        if xic.is_null() {
-            return false;
-        }
-        if let Some((old, _)) = entry.ics.insert(window_xid, (xic, preedit_pos))
-            && !old.is_null()
+        if let Some(old) = entry.ics.insert(window_xid, ic_entry)
+            && !old.xic.is_null()
         {
-            // SAFETY: Replace any prior IC for the same XID by destroying it cleanly.
-            unsafe { (tbl.destroy_ic)(old) };
+            // SAFETY: Destroy prior IC before dropping its `_callback_ctx`.
+            unsafe { (tbl.destroy_ic)(old.xic) };
         }
         true
     }
@@ -1045,11 +1361,14 @@ mod xim_x11 {
             return;
         };
         if let Some(entry) = map.get_mut(&handle)
-            && let Some((xic, _)) = entry.ics.remove(&window_xid)
-            && !xic.is_null()
+            && let Some(old) = entry.ics.remove(&window_xid)
+            && !old.xic.is_null()
         {
-            // SAFETY: `xic` is owned by `entry` and removed from the map before destruction.
-            unsafe { (tbl.destroy_ic)(xic) };
+            // SAFETY: `old.xic` is removed from map and destroyed strictly before `old._callback_ctx` drops.
+            unsafe { (tbl.destroy_ic)(old.xic) };
+        }
+        if let Ok(mut ev_map) = preedit_events().lock() {
+            ev_map.remove(&(handle, window_xid));
         }
     }
 
@@ -1061,11 +1380,11 @@ mod xim_x11 {
             return;
         };
         if let Some(entry) = map.get(&handle)
-            && let Some(&(xic, _)) = entry.ics.get(&window_xid)
-            && !xic.is_null()
+            && let Some(ic) = entry.ics.get(&window_xid)
+            && !ic.xic.is_null()
         {
-            // SAFETY: `xic` is live while `map` mutex is held.
-            unsafe { (tbl.set_ic_focus)(xic) };
+            // SAFETY: `ic.xic` is live while `map` mutex is held.
+            unsafe { (tbl.set_ic_focus)(ic.xic) };
         }
     }
 
@@ -1077,11 +1396,11 @@ mod xim_x11 {
             return;
         };
         if let Some(entry) = map.get(&handle)
-            && let Some(&(xic, _)) = entry.ics.get(&window_xid)
-            && !xic.is_null()
+            && let Some(ic) = entry.ics.get(&window_xid)
+            && !ic.xic.is_null()
         {
-            // SAFETY: `xic` is live while `map` mutex is held.
-            unsafe { (tbl.unset_ic_focus)(xic) };
+            // SAFETY: `ic.xic` is live while `map` mutex is held.
+            unsafe { (tbl.unset_ic_focus)(ic.xic) };
         }
     }
 
@@ -1095,10 +1414,10 @@ mod xim_x11 {
         let Some(entry) = map.get(&handle) else {
             return false;
         };
-        let Some(&(xic, true)) = entry.ics.get(&window_xid) else {
+        let Some(ic) = entry.ics.get(&window_xid) else {
             return false;
         };
-        if xic.is_null() {
+        if ic.mode != IcPreeditMode::Position || ic.xic.is_null() {
             return false;
         }
         let spot = XPoint { x, y };
@@ -1115,7 +1434,7 @@ mod xim_x11 {
                 return false;
             }
             let err = (tbl.set_ic_values)(
-                xic,
+                ic.xic,
                 c"preeditAttributes".as_ptr(),
                 nested,
                 ptr::null::<c_void>(),
@@ -1160,8 +1479,8 @@ mod xim_x11 {
         let tbl = xim_table()?;
         let map = registry().lock().ok()?;
         let entry = map.get(&handle)?;
-        let &(xic, _) = entry.ics.get(&window_xid)?;
-        if xic.is_null() {
+        let ic = entry.ics.get(&window_xid)?;
+        if ic.xic.is_null() {
             return None;
         }
         let mut ev = build_x_event_buffer(entry.display, window_xid, root_xid, pkt);
@@ -1172,7 +1491,7 @@ mod xim_x11 {
         // 256 writable bytes, and out-params `keysym`/`status` are valid stack slots.
         let len = unsafe {
             (tbl.utf8_lookup_string)(
-                xic,
+                ic.xic,
                 &mut ev.key,
                 stack_buf.as_mut_ptr().cast(),
                 stack_buf.len() as c_int,
@@ -1192,7 +1511,7 @@ mod xim_x11 {
             // SAFETY: `heap_buf` holds exact `need <= MAX_XIM_LOOKUP_BYTES` writable bytes.
             let len2 = unsafe {
                 (tbl.utf8_lookup_string)(
-                    xic,
+                    ic.xic,
                     &mut ev.key,
                     heap_buf.as_mut_ptr().cast(),
                     heap_buf.len() as c_int,
@@ -1230,6 +1549,13 @@ mod xim_x11 {
         Some((ks_out, text_out))
     }
 
+    fn xim_drain_preedit(handle: u64, window_xid: u32) -> Vec<XimPreeditEvent> {
+        let Ok(mut map) = preedit_events().lock() else {
+            return Vec::new();
+        };
+        map.remove(&(handle, window_xid)).unwrap_or_default()
+    }
+
     pub(in super::super) fn xim_ffi() -> XimFfi {
         XimFfi {
             open_im: xim_open_im,
@@ -1241,6 +1567,102 @@ mod xim_x11 {
             set_ic_spot: xim_set_ic_spot,
             filter_event: xim_filter_event,
             lookup_utf8: xim_lookup_utf8,
+            drain_preedit: xim_drain_preedit,
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn ensure_ctype_locale_for_test() -> bool {
+        ensure_ctype_locale()
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn exercise_preedit_callbacks_for_test() -> Vec<String> {
+        use super::super::input::XimPreeditBuffer;
+
+        let handle = 0xFFFF_0001u64;
+        let wid = 0xDEAD_BEEFu32;
+        let mut ctx = Box::new(XimCallbackCtx {
+            handle,
+            window_xid: wid,
+        });
+        let client_data = (&mut *ctx as *mut XimCallbackCtx).cast::<c_char>();
+        let mut mb_bytes = b"\xE4\xBD\xA0\xE5\xA5\xBD\0".to_vec(); // "你好\0"
+        let mut wc_chars: Vec<u32> = vec!['世' as u32, '界' as u32];
+        let mut xtext_mb = XimText {
+            length: 2, // char count (smaller than UTF-8 byte length 6)
+            feedback: ptr::null_mut(),
+            encoding_is_wchar: 0,
+            string: XimTextString {
+                multi_byte: mb_bytes.as_mut_ptr().cast(),
+            },
+        };
+        let mut xtext_wc = XimText {
+            length: 2,
+            feedback: ptr::null_mut(),
+            encoding_is_wchar: 1,
+            string: XimTextString {
+                wide_char: wc_chars.as_mut_ptr(),
+            },
+        };
+        let mut draw1 = XimPreeditDrawCallbackStruct {
+            caret: 2,
+            chg_first: 0,
+            chg_length: 0,
+            text: &mut xtext_mb,
+        };
+        let mut draw2 = XimPreeditDrawCallbackStruct {
+            caret: 3,
+            chg_first: 1,
+            chg_length: 1,
+            text: &mut xtext_wc,
+        };
+        let mut draw3 = XimPreeditDrawCallbackStruct {
+            caret: 1,
+            chg_first: 1,
+            chg_length: 2,
+            text: ptr::null_mut(),
+        };
+        // SAFETY: All local structs, buffers, and `ctx` remain live across callback invocations.
+        unsafe {
+            let max_len = preedit_start_cb(ptr::null_mut(), client_data, ptr::null_mut());
+            assert_eq!(max_len, -1);
+            preedit_draw_cb(
+                ptr::null_mut(),
+                client_data,
+                (&mut draw1 as *mut XimPreeditDrawCallbackStruct).cast(),
+            );
+            preedit_draw_cb(
+                ptr::null_mut(),
+                client_data,
+                (&mut draw2 as *mut XimPreeditDrawCallbackStruct).cast(),
+            );
+            preedit_draw_cb(
+                ptr::null_mut(),
+                client_data,
+                (&mut draw3 as *mut XimPreeditDrawCallbackStruct).cast(),
+            );
+            preedit_done_cb(ptr::null_mut(), client_data, ptr::null_mut());
+        }
+        let mut buf = XimPreeditBuffer::default();
+        let mut trace = Vec::new();
+        for ev in xim_drain_preedit(handle, wid) {
+            match ev {
+                XimPreeditEvent::Started => {
+                    let _ = buf.apply(XimPreeditEvent::Started);
+                    trace.push("start".to_owned());
+                }
+                XimPreeditEvent::Done => {
+                    let _ = buf.apply(XimPreeditEvent::Done);
+                    trace.push("done".to_owned());
+                }
+                other => {
+                    if let Some(s) = buf.apply(other) {
+                        trace.push(format!("draw:{s}:{}", buf.caret()));
+                    }
+                }
+            }
+        }
+        trace
     }
 }

@@ -377,6 +377,18 @@ mod stub {
                 Err(capability_denied(EXT, REASON))
             }
 
+            /// Triggers EWMH `_NET_WM_MOVERESIZE` interactive resize on `edge`.
+            ///
+            /// # Errors
+            /// Always returns [`FormaError::CapabilityDenied`] on disabled builds.
+            pub fn begin_interactive_resize(
+                &mut self,
+                _id: WindowId,
+                _edge: forma_kernel::ResizeEdge,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
             /// Claims `CLIPBOARD` selection ownership via `SetSelectionOwner`.
             ///
             /// # Errors

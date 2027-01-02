@@ -74,6 +74,7 @@ pub(crate) const ATOM_ATOM: u32 = 4;
 pub(crate) const ATOM_CARDINAL: u32 = 6;
 pub(crate) const ATOM_STRING: u32 = 31;
 pub(crate) const ATOM_WINDOW: u32 = 33;
+pub(crate) const ATOM_WM_TRANSIENT_FOR: u32 = 68;
 
 // X11 core event codes.
 pub(crate) const EV_KEY_PRESS: u8 = 2;
@@ -85,6 +86,8 @@ pub(crate) const EV_FOCUS_IN: u8 = 9;
 pub(crate) const EV_FOCUS_OUT: u8 = 10;
 pub(crate) const EV_EXPOSE: u8 = 12;
 pub(crate) const EV_CONFIGURE_NOTIFY: u8 = 22;
+pub(crate) const EV_PROPERTY_NOTIFY: u8 = 28;
+pub(crate) const PROPERTY_NEW_VALUE: u8 = 0;
 pub(crate) const EV_SELECTION_CLEAR: u8 = 29;
 pub(crate) const EV_SELECTION_REQUEST: u8 = 30;
 pub(crate) const EV_SELECTION_NOTIFY: u8 = 31;
@@ -101,11 +104,16 @@ const RR_DOUBLE_SCAN_FLAG: u32 = 0x0020;
 // X11 CreateWindow value mask & event mask bits.
 const CW_BACK_PIXEL: u32 = 0x0002;
 const CW_BORDER_PIXEL: u32 = 0x0008;
+const CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
 const CW_EVENT_MASK: u32 = 0x0800;
 const CW_CURSOR: u32 = 1 << 14;
 
+pub(crate) const OP_DELETE_PROPERTY: u8 = 19;
+pub(crate) const OP_GRAB_POINTER: u8 = 26;
+pub(crate) const OP_UNGRAB_POINTER: u8 = 27;
 pub(crate) const OP_GRAB_KEY: u8 = 33;
 pub(crate) const OP_UNGRAB_KEY: u8 = 34;
+pub(crate) const OP_SET_INPUT_FOCUS: u8 = 42;
 pub(crate) const X11_LOCK_MASK: u16 = 1 << 1;
 pub(crate) const X11_MOD2_MASK: u16 = 1 << 4;
 pub(crate) const X11_LOCK_PERMUTATIONS: [u16; 4] = [
@@ -137,7 +145,8 @@ pub(crate) const WINDOW_EVENT_MASK: u32 = EM_KEY_PRESS
     | EM_POINTER_MOTION
     | EM_EXPOSURE
     | EM_STRUCTURE_NOTIFY
-    | EM_FOCUS_CHANGE;
+    | EM_FOCUS_CHANGE
+    | EM_PROPERTY_CHANGE;
 
 const GC_GRAPHICS_EXPOSURES: u32 = 0x0001_0000;
 const CONFIG_WIDTH: u16 = 0x0004;
@@ -457,11 +466,46 @@ pub(crate) struct PropertyReply {
     pub(crate) value: Vec<u8>,
 }
 
-/// Discovered primary/active RandR output metadata.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Geometry, DPI scale factor, and refresh rate for an active RandR output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RandrMonitor {
+    pub(crate) output_id: u32,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale_factor: f32,
+    pub(crate) refresh_hz: Option<f32>,
+    pub(crate) is_primary: bool,
+}
+
+/// Discovered RandR output metadata (primary summary + all active monitors).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RandrOutputState {
     pub(crate) scale_factor: Option<f32>,
     pub(crate) refresh_hz: Option<f32>,
+    pub(crate) monitors: Vec<RandrMonitor>,
+}
+
+/// Selects the active RandR monitor whose half-open rectangle contains `(center_x, center_y)`,
+/// falling back to the primary monitor (or first active monitor).
+#[must_use]
+pub(crate) fn select_randr_monitor_for_center(
+    monitors: &[RandrMonitor],
+    center_x: i32,
+    center_y: i32,
+) -> Option<&RandrMonitor> {
+    monitors
+        .iter()
+        .find(|m| {
+            let right =
+                m.x.saturating_add(i32::try_from(m.width).unwrap_or(i32::MAX));
+            let bottom =
+                m.y.saturating_add(i32::try_from(m.height).unwrap_or(i32::MAX));
+            center_x >= m.x && center_x < right && center_y >= m.y && center_y < bottom
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
 }
 
 /// Discovered XInput2 smooth-scroll axis keyed by `(sourceid, valuator_num)`.
@@ -1035,28 +1079,115 @@ impl X11Connection {
         width: u32,
         height: u32,
     ) -> Result<(), FormaError> {
+        self.create_window_inner(wid, 0, 0, width, height, false)
+    }
+
+    pub(crate) fn create_popup_window(
+        &mut self,
+        wid: u32,
+        x: i16,
+        y: i16,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FormaError> {
+        self.create_window_inner(wid, x, y, width, height, true)
+    }
+
+    fn create_window_inner(
+        &mut self,
+        wid: u32,
+        x: i16,
+        y: i16,
+        width: u32,
+        height: u32,
+        override_redirect: bool,
+    ) -> Result<(), FormaError> {
         let w = u16::try_from(width.max(1)).map_err(|_| invalid_op("window width exceeds u16"))?;
         let h =
             u16::try_from(height.max(1)).map_err(|_| invalid_op("window height exceeds u16"))?;
-        let value_mask = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_EVENT_MASK;
+        let mut value_mask = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_EVENT_MASK;
+        if override_redirect {
+            value_mask |= CW_OVERRIDE_REDIRECT;
+        }
+        let value_count: u16 = if override_redirect { 4 } else { 3 };
         let event_mask = WINDOW_EVENT_MASK;
-        let mut req = Vec::with_capacity(44);
+        let mut req = Vec::with_capacity(32 + usize::from(value_count) * 4);
         req.push(1); // CreateWindow
         req.push(self.setup.visual.root_depth);
-        req.extend_from_slice(&11u16.to_le_bytes()); // 8 fixed + 3 values = 11 words
+        req.extend_from_slice(&(8u16 + value_count).to_le_bytes());
         req.extend_from_slice(&wid.to_le_bytes());
         req.extend_from_slice(&self.setup.root_window.to_le_bytes());
-        req.extend_from_slice(&0i16.to_le_bytes());
-        req.extend_from_slice(&0i16.to_le_bytes());
+        req.extend_from_slice(&x.to_le_bytes());
+        req.extend_from_slice(&y.to_le_bytes());
         req.extend_from_slice(&w.to_le_bytes());
         req.extend_from_slice(&h.to_le_bytes());
         req.extend_from_slice(&0u16.to_le_bytes()); // border_width
         req.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
         req.extend_from_slice(&0u32.to_le_bytes()); // CopyFromParent
         req.extend_from_slice(&value_mask.to_le_bytes());
+        // Values strictly follow ascending bit order of `value_mask`.
         req.extend_from_slice(&self.setup.black_pixel.to_le_bytes());
         req.extend_from_slice(&self.setup.black_pixel.to_le_bytes());
+        if override_redirect {
+            req.extend_from_slice(&1u32.to_le_bytes());
+        }
         req.extend_from_slice(&event_mask.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_property(&mut self, window: u32, property: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 12];
+        req[0] = OP_DELETE_PROPERTY;
+        req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..12].copy_from_slice(&property.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn grab_pointer(
+        &mut self,
+        grab_window: u32,
+        event_mask: u16,
+        time: u32,
+    ) -> Result<(), FormaError> {
+        let mut req = [0u8; 24];
+        req[0] = OP_GRAB_POINTER;
+        req[1] = 1; // owner_events = true
+        req[2..4].copy_from_slice(&6u16.to_le_bytes());
+        req[4..8].copy_from_slice(&grab_window.to_le_bytes());
+        req[8..10].copy_from_slice(&event_mask.to_le_bytes());
+        req[10] = 1; // pointer_mode = Async
+        req[11] = 1; // keyboard_mode = Async
+        req[20..24].copy_from_slice(&time.to_le_bytes());
+        let seq = self.send_request(&req)?;
+        let reply = self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)?;
+        if reply.get(1).copied() != Some(0) {
+            return Err(invalid_op(format!(
+                "X11 GrabPointer failed with status={}",
+                reply.get(1).copied().unwrap_or(u8::MAX)
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ungrab_pointer(&mut self, time: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 8];
+        req[0] = OP_UNGRAB_POINTER;
+        req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        req[4..8].copy_from_slice(&time.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_input_focus(&mut self, window: u32, time: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 12];
+        req[0] = OP_SET_INPUT_FOCUS;
+        req[1] = 2; // RevertToParent
+        req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..12].copy_from_slice(&time.to_le_bytes());
         let _ = self.send_request(&req)?;
         Ok(())
     }
@@ -1598,8 +1729,13 @@ impl X11Connection {
             }
         }
 
+        let primary_output = if has_randr_13 {
+            self.randr_get_output_primary(major)
+        } else {
+            None
+        };
         let mut candidates: Vec<u32> = Vec::with_capacity(num_outputs.saturating_add(1));
-        if has_randr_13 && let Some(primary) = self.randr_get_output_primary(major) {
+        if let Some(primary) = primary_output {
             candidates.push(primary);
         }
         for i in 0..num_outputs {
@@ -1626,6 +1762,7 @@ impl X11Connection {
             }
         }
 
+        let mut monitors = Vec::new();
         for output in candidates {
             let mut out_req = [0u8; 12];
             out_req[0] = major;
@@ -1658,17 +1795,35 @@ impl X11Connection {
             if crep.len() < 24 || crep[1] != 0 {
                 continue;
             }
+            let crtc_x = i16::from_le_bytes([crep[12], crep[13]]);
+            let crtc_y = i16::from_le_bytes([crep[14], crep[15]]);
             let crtc_w = u16::from_le_bytes([crep[16], crep[17]]);
+            let crtc_h = u16::from_le_bytes([crep[18], crep[19]]);
             let mode_id = u32::from_le_bytes([crep[20], crep[21], crep[22], crep[23]]);
-            if crtc_w > 0 {
+            if crtc_w > 0 && crtc_h > 0 {
                 let dpi = f32::from(crtc_w) * 25.4 / (mm_w as f32);
-                return Ok(RandrOutputState {
-                    scale_factor: Some((dpi / 96.0).clamp(0.5, 4.0)),
+                monitors.push(RandrMonitor {
+                    output_id: output,
+                    x: i32::from(crtc_x),
+                    y: i32::from(crtc_y),
+                    width: u32::from(crtc_w),
+                    height: u32::from(crtc_h),
+                    scale_factor: (dpi / 96.0).clamp(0.5, 4.0),
                     refresh_hz: mode_refresh.get(&mode_id).copied(),
+                    is_primary: primary_output == Some(output),
                 });
             }
         }
-        Ok(RandrOutputState::default())
+        let default_mon = monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| monitors.first())
+            .copied();
+        Ok(RandrOutputState {
+            scale_factor: default_mon.map(|m| m.scale_factor),
+            refresh_hz: default_mon.and_then(|m| m.refresh_hz),
+            monitors,
+        })
     }
 
     fn randr_get_output_primary(&mut self, major: u8) -> Option<u32> {

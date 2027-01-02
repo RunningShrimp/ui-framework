@@ -17,8 +17,9 @@ use crate::common::clipboard_codec::{
 use crate::{guard_clipboard_payload_write, guard_clipboard_write};
 
 use super::wire::{
-    ATOM_ATOM, ATOM_NONE, ATOM_STRING, EV_SELECTION_NOTIFY, EV_SELECTION_REQUEST, EXT,
-    X11Connection, invalid_op, push_bounded_deferred,
+    ATOM_ATOM, ATOM_NONE, ATOM_STRING, EV_PROPERTY_NOTIFY, EV_SELECTION_NOTIFY,
+    EV_SELECTION_REQUEST, EXT, PROPERTY_NEW_VALUE, X11Connection, invalid_op,
+    push_bounded_deferred,
 };
 
 pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -336,13 +337,24 @@ impl X11ClipboardState {
         window: u32,
         timeout: Duration,
     ) -> Result<Option<String>, FormaError> {
+        self.request_text_bounded(conn, atoms, window, MAX_CLIPBOARD_BYTES, timeout)
+    }
+
+    pub(crate) fn request_text_bounded(
+        &mut self,
+        conn: &mut X11Connection,
+        atoms: ClipboardAtoms,
+        window: u32,
+        max_wire_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Option<String>, FormaError> {
         let deadline = Instant::now() + timeout;
         let Some(bytes) = self.convert_and_read(
             conn,
             atoms,
             window,
             atoms.utf8_string,
-            MAX_CLIPBOARD_BYTES,
+            max_wire_bytes,
             deadline,
         )?
         else {
@@ -521,31 +533,164 @@ impl X11ClipboardState {
         if prop == ATOM_NONE {
             return Ok(None);
         }
-        let bytes = read_property_bounded(conn, window, prop, atoms.incr, max_wire_bytes)?;
+        let bytes = read_property_or_incr_bounded(
+            self,
+            conn,
+            atoms,
+            window,
+            prop,
+            max_wire_bytes,
+            deadline,
+        )?;
         Ok(Some(bytes))
     }
 }
 
-/// Reads an X11 window property across `bytes_after > 0` chunks up to `max_wire_bytes`,
-/// rejecting `INCR` transfers cleanly with [`FormaError::CapabilityDenied`].
-pub(crate) fn read_property_bounded(
+/// Reads an X11 selection property, completing bounded ICCCM inbound `INCR` transfers when the
+/// selection owner replies with property type `INCR`. Deletes the property after every chunk
+/// (and on error/timeout) so the sender never stalls with stale data.
+fn read_property_or_incr_bounded(
+    clipboard: &X11ClipboardState,
+    conn: &mut X11Connection,
+    atoms: ClipboardAtoms,
+    window: u32,
+    property: u32,
+    max_wire_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FormaError> {
+    let first = conn.get_property(
+        false,
+        window,
+        property,
+        ATOM_NONE,
+        0,
+        GET_PROPERTY_CHUNK_WORDS,
+    )?;
+    if first.prop_type != atoms.incr {
+        return finish_property_chunks(conn, window, property, atoms.incr, first, max_wire_bytes);
+    }
+
+    // ICCCM 2.7.2: `INCR` property value is a 32-bit lower-bound size hint when present.
+    if first.value.len() >= 4 {
+        let hint = u32::from_le_bytes([
+            first.value[0],
+            first.value[1],
+            first.value[2],
+            first.value[3],
+        ]) as usize;
+        if hint > max_wire_bytes {
+            let _ = conn.delete_property(window, property);
+            return Err(invalid_op(format!(
+                "clipboard INCR hint exceeds limit ({hint} > {max_wire_bytes})"
+            )));
+        }
+    }
+
+    // Deleting the initial `INCR` marker signals the sender to write chunk 1.
+    conn.delete_property(window, property)?;
+
+    let mut assembled = Vec::new();
+    let mut deferred = VecDeque::new();
+    let result = (|| -> Result<Vec<u8>, FormaError> {
+        loop {
+            let got_new_value = wait_for_property_new_value(
+                clipboard,
+                conn,
+                atoms,
+                window,
+                property,
+                deadline,
+                &mut deferred,
+            )?;
+            if !got_new_value {
+                let _ = conn.delete_property(window, property);
+                return Err(invalid_op(
+                    "clipboard INCR transfer timed out waiting for PropertyNotify",
+                ));
+            }
+            let remaining = max_wire_bytes.saturating_sub(assembled.len());
+            let head = conn.get_property(
+                false,
+                window,
+                property,
+                ATOM_NONE,
+                0,
+                GET_PROPERTY_CHUNK_WORDS,
+            )?;
+            if head.prop_type == atoms.incr {
+                let _ = conn.delete_property(window, property);
+                return Err(invalid_op("unexpected nested INCR clipboard property"));
+            }
+            if head.prop_type == ATOM_NONE {
+                let _ = conn.delete_property(window, property);
+                return Err(invalid_op("clipboard INCR property cleared unexpectedly"));
+            }
+            let chunk =
+                match finish_property_chunks(conn, window, property, atoms.incr, head, remaining) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = conn.delete_property(window, property);
+                        return Err(err);
+                    }
+                };
+            let is_terminator = chunk.is_empty();
+            assembled.extend_from_slice(&chunk);
+            conn.delete_property(window, property)?;
+            if is_terminator {
+                return Ok(assembled);
+            }
+        }
+    })();
+
+    for pkt in deferred.into_iter().rev() {
+        conn.requeue_event_front(pkt);
+    }
+    result
+}
+
+fn wait_for_property_new_value(
+    clipboard: &X11ClipboardState,
+    conn: &mut X11Connection,
+    atoms: ClipboardAtoms,
+    window: u32,
+    property: u32,
+    deadline: Instant,
+    deferred: &mut VecDeque<[u8; 32]>,
+) -> Result<bool, FormaError> {
+    while Instant::now() < deadline {
+        conn.drain_available_nonblocking()?;
+        while let Some(pkt) = conn.pop_event() {
+            let code = pkt[0] & 0x7F;
+            if code == EV_PROPERTY_NOTIFY {
+                let ev_win = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                let ev_prop = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                let ev_state = pkt[16];
+                if ev_win == window && ev_prop == property && ev_state == PROPERTY_NEW_VALUE {
+                    return Ok(true);
+                }
+            } else if code == EV_SELECTION_REQUEST {
+                let _ = clipboard.handle_selection_request(conn, atoms, &pkt);
+                continue;
+            }
+            push_bounded_deferred(deferred, pkt);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(false)
+}
+
+fn finish_property_chunks(
     conn: &mut X11Connection,
     window: u32,
     property: u32,
     incr_atom: u32,
+    first: super::wire::PropertyReply,
     max_wire_bytes: usize,
 ) -> Result<Vec<u8>, FormaError> {
     let mut assembled = Vec::new();
     let mut long_offset = 0u32;
+    let mut rep = first;
     loop {
-        let rep = conn.get_property(
-            false,
-            window,
-            property,
-            ATOM_NONE,
-            long_offset,
-            GET_PROPERTY_CHUNK_WORDS,
-        )?;
         if rep.prop_type == incr_atom {
             return Err(capability_denied(
                 EXT,
@@ -583,6 +728,34 @@ pub(crate) fn read_property_bounded(
         long_offset = long_offset
             .checked_add(advance_words)
             .ok_or_else(|| invalid_op("GetProperty long_offset overflow"))?;
+        rep = conn.get_property(
+            false,
+            window,
+            property,
+            ATOM_NONE,
+            long_offset,
+            GET_PROPERTY_CHUNK_WORDS,
+        )?;
     }
     Ok(assembled)
+}
+
+/// Reads an X11 window property across `bytes_after > 0` chunks up to `max_wire_bytes`,
+/// rejecting `INCR` transfers cleanly with [`FormaError::CapabilityDenied`].
+pub(crate) fn read_property_bounded(
+    conn: &mut X11Connection,
+    window: u32,
+    property: u32,
+    incr_atom: u32,
+    max_wire_bytes: usize,
+) -> Result<Vec<u8>, FormaError> {
+    let first = conn.get_property(
+        false,
+        window,
+        property,
+        ATOM_NONE,
+        0,
+        GET_PROPERTY_CHUNK_WORDS,
+    )?;
+    finish_property_chunks(conn, window, property, incr_atom, first, max_wire_bytes)
 }
