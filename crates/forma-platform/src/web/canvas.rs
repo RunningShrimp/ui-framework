@@ -1173,10 +1173,10 @@ impl WebGpuPresenter {
             let val_err = match js_call0(&dev, "popErrorScope")
                 .and_then(|v| v.dyn_into::<js_sys::Promise>())
             {
-                Ok(p) => JsPromiseFuture::new(p)
-                    .await
-                    .ok()
-                    .filter(|e| !e.is_null() && !e.is_undefined()),
+                Ok(p) => match JsPromiseFuture::new(p).await {
+                    Ok(e) => (!e.is_null() && !e.is_undefined()).then_some(e),
+                    Err(e) => Some(e),
+                },
                 Err(_) => Some(jstr("popErrorScope failed")),
             };
             if cfg_ok && val_err.is_none() {
@@ -3822,7 +3822,12 @@ impl WebGpuCanvasTarget {
     pub fn last_negotiation_error(&self) -> Option<&str> {
         self.negotiation.last_negotiation_error.as_deref()
     }
-    /// 尚未协商时是否曾以临时 Canvas2D 呈现 `CpuPixels`（仍允许后续 `negotiate_backend` 升级）。
+    /// 尚未协商时是否曾以临时 Canvas2D 呈现 `CpuPixels`（对应 `SPEC-V6-02-R3.3` 的非锁定状态标记）。
+    ///
+    /// Rust 侧协商状态机保持未锁定（不阻断后续 `negotiate_backend` 再次调用）；但在真实浏览器中，
+    /// HTML `<canvas>` 规范规定首次 `getContext("2d")` 会永久绑定该 DOM 元素为 2D 上下文，导致后续
+    /// `getContext("webgpu")` / `getContext("webgl2")` 返回 `null`。需要 GPU 加速的浏览器宿主必须
+    /// 在提交首帧 `CpuPixels` 前完成 `negotiate_backend()`。
     #[must_use]
     pub const fn implicit_canvas2d_from_cpu(&self) -> bool {
         self.negotiation.implicit_canvas2d_from_cpu
