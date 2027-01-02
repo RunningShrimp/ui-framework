@@ -67,12 +67,13 @@ pub struct Win32Surface {
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
     tray_items: BTreeMap<u64, (isize, u32)>,
     tray_menu_item_ids: BTreeMap<(u64, u32), u64>,
+    tray_cmd_ids_by_handle: BTreeMap<u64, Vec<u16>>,
     hotkey_items: BTreeMap<u64, (isize, i32)>,
     pending_hotkey_triggers: VecDeque<u64>,
     pending_tray_events: VecDeque<crate::win32::decode::Win32TrayEvent>,
     pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     next_shell_id: u64,
-    next_tray_cmd_id: u32,
+    tray_cmd_alloc: crate::win32::decode::Win32TrayCmdIdAllocator,
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     _not_send_sync: PhantomData<*const ()>,
@@ -112,12 +113,13 @@ impl Default for Win32Surface {
             drag_trackers: BTreeMap::new(),
             tray_items: BTreeMap::new(),
             tray_menu_item_ids: BTreeMap::new(),
+            tray_cmd_ids_by_handle: BTreeMap::new(),
             hotkey_items: BTreeMap::new(),
             pending_hotkey_triggers: VecDeque::new(),
             pending_tray_events: VecDeque::new(),
             pending_shell_events: VecDeque::new(),
             next_shell_id: 1,
-            next_tray_cmd_id: u32::from(crate::win32::decode::WIN32_TRAY_CMD_MIN),
+            tray_cmd_alloc: crate::win32::decode::Win32TrayCmdIdAllocator::new(),
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             _not_send_sync: PhantomData,
@@ -158,6 +160,14 @@ impl Drop for Win32Surface {
 }
 
 impl Win32Surface {
+    fn reclaim_tray_cmd_ids(&mut self, handle_id: u64) {
+        self.tray_menu_item_ids
+            .retain(|&(tid, _), _| tid != handle_id);
+        if let Some(ids) = self.tray_cmd_ids_by_handle.remove(&handle_id) {
+            self.tray_cmd_alloc.free_all(ids);
+        }
+    }
+
     fn drain_shell_removals(&mut self) {
         let tray_ids: Vec<u64> = self
             .pending_tray_removals
@@ -165,6 +175,7 @@ impl Win32Surface {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for id in tray_ids {
+            self.reclaim_tray_cmd_ids(id);
             if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
                 let _ = ffi::remove_tray_icon(hwnd, uid);
             }
@@ -190,7 +201,7 @@ impl Win32Surface {
             .collect();
         for id in tray_ids {
             if let Some((owner, uid)) = self.tray_items.remove(&id) {
-                self.tray_menu_item_ids.retain(|&(tid, _), _| tid != id);
+                self.reclaim_tray_cmd_ids(id);
                 let _ = ffi::remove_tray_icon(owner, uid);
             }
         }
@@ -512,26 +523,41 @@ impl Win32Surface {
             }
         }
         for ev in ffi::drain_tray_events() {
-            push_bounded_fifo(&mut self.pending_tray_events, ev, MAX_ENV_EVENT_QUEUE);
-            let mapped = match ev {
-                crate::win32::decode::Win32TrayEvent::Activated { uid } => self
-                    .tray_items
-                    .iter()
-                    .find(|(_, (_, u))| *u == uid)
-                    .map(|(&tray_id, _)| crate::shell::ShellEvent::TrayActivated { tray_id }),
-                crate::win32::decode::Win32TrayEvent::MenuCommand { uid, command_id } => self
-                    .tray_items
-                    .iter()
-                    .find(|(_, (_, u))| *u == uid)
-                    .map(|(&tray_id, _)| {
+            let (translated_ev, mapped) = match ev {
+                crate::win32::decode::Win32TrayEvent::Activated { uid } => (
+                    ev,
+                    self.tray_items
+                        .iter()
+                        .find(|(_, (_, u))| *u == uid)
+                        .map(|(&tray_id, _)| crate::shell::ShellEvent::TrayActivated { tray_id }),
+                ),
+                crate::win32::decode::Win32TrayEvent::MenuCommand { uid, command_id } => {
+                    if let Some((&tray_id, _)) =
+                        self.tray_items.iter().find(|(_, (_, u))| *u == uid)
+                    {
                         let item_id = self
                             .tray_menu_item_ids
                             .get(&(tray_id, command_id))
                             .copied()
                             .unwrap_or_else(|| u64::from(command_id));
-                        crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }
-                    }),
+                        let caller_cmd_id = u32::try_from(item_id).unwrap_or(command_id);
+                        (
+                            crate::win32::decode::Win32TrayEvent::MenuCommand {
+                                uid,
+                                command_id: caller_cmd_id,
+                            },
+                            Some(crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }),
+                        )
+                    } else {
+                        (ev, None)
+                    }
+                }
             };
+            push_bounded_fifo(
+                &mut self.pending_tray_events,
+                translated_ev,
+                MAX_ENV_EVENT_QUEUE,
+            );
             if let Some(shell_ev) = mapped {
                 push_bounded_fifo(
                     &mut self.pending_shell_events,
@@ -964,15 +990,22 @@ impl crate::shell::OsShell for Win32Surface {
         ffi::create_tray_icon(hwnd, uid, &spec.tooltip, spec.icon.as_deref())?;
         self.tray_items.insert(id, (hwnd, uid));
         if !spec.menu.is_empty() {
-            let (menu_items, accels) = crate::win32::decode::build_win32_tray_menu_items_from(
+            let (menu_items, accels) = crate::win32::decode::build_win32_tray_menu_items_with_alloc(
                 &spec.menu,
-                &mut self.next_tray_cmd_id,
+                &mut self.tray_cmd_alloc,
             );
+            let mut allocated_ids = Vec::with_capacity(menu_items.len());
             for item in &menu_items {
                 if !item.separator {
+                    if let Ok(cmd) = u16::try_from(item.command_id) {
+                        allocated_ids.push(cmd);
+                    }
                     self.tray_menu_item_ids
                         .insert((id, item.command_id), item.id);
                 }
+            }
+            if !allocated_ids.is_empty() {
+                self.tray_cmd_ids_by_handle.insert(id, allocated_ids);
             }
             ffi::set_tray_menu_items(hwnd, uid, menu_items, accels);
         }
@@ -984,7 +1017,7 @@ impl crate::shell::OsShell for Win32Surface {
 
     fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
         let id = handle.id();
-        self.tray_menu_item_ids.retain(|&(tid, _), _| tid != id);
+        self.reclaim_tray_cmd_ids(id);
         if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
             ffi::remove_tray_icon(hwnd, uid)?;
         }
@@ -1150,13 +1183,22 @@ impl Win32Surface {
                 reason: format!("unknown Win32 tray handle {handle_id}"),
             });
         };
-        self.tray_menu_item_ids
-            .retain(|&(tid, _), _| tid != handle_id);
-        for &(command_id, _) in &items {
+        self.reclaim_tray_cmd_ids(handle_id);
+        let mut allocated_items = Vec::with_capacity(items.len());
+        let mut allocated_ids = Vec::with_capacity(items.len());
+        for (caller_id, label) in items {
+            let Some(cmd_id) = self.tray_cmd_alloc.alloc() else {
+                break;
+            };
+            allocated_ids.push(cmd_id);
             self.tray_menu_item_ids
-                .insert((handle_id, command_id), u64::from(command_id));
+                .insert((handle_id, u32::from(cmd_id)), u64::from(caller_id));
+            allocated_items.push((u32::from(cmd_id), label));
         }
-        ffi::set_tray_menu(hwnd, uid, items);
+        if !allocated_ids.is_empty() {
+            self.tray_cmd_ids_by_handle.insert(handle_id, allocated_ids);
+        }
+        ffi::set_tray_menu(hwnd, uid, allocated_items);
         Ok(())
     }
 
@@ -2136,11 +2178,71 @@ mod tests {
         );
         assert!(surface.drain_shell_events().is_empty());
 
-        // Replacing a tray menu clears stale `(handle_id, command_id) -> item_id` mappings.
+        // Replacing a tray menu clears stale `(handle_id, command_id) -> item_id` mappings,
+        // allocates internal HMENU command IDs strictly inside WIN32_TRAY_CMD_MIN..=MAX,
+        // preserves legacy caller IDs on both shell and tray event paths, and reclaims old IDs.
         surface
             .set_tray_menu(7, vec![(2, "New".to_owned())])
             .expect("replace tray menu");
         assert!(!surface.tray_menu_item_ids.contains_key(&(7, 1)));
-        assert_eq!(surface.tray_menu_item_ids.get(&(7, 2)).copied(), Some(2));
+        assert!(!surface.tray_menu_item_ids.contains_key(&(7, 2)));
+        let allocated_ids = surface
+            .tray_cmd_ids_by_handle
+            .get(&7)
+            .expect("allocated tray ids")
+            .clone();
+        assert_eq!(allocated_ids.len(), 1);
+        let internal_cmd = allocated_ids[0];
+        assert!(
+            (crate::win32::decode::WIN32_TRAY_CMD_MIN..=crate::win32::decode::WIN32_TRAY_CMD_MAX)
+                .contains(&internal_cmd)
+        );
+        assert_eq!(
+            surface
+                .tray_menu_item_ids
+                .get(&(7, u32::from(internal_cmd)))
+                .copied(),
+            Some(2)
+        );
+
+        ffi::push_tray_and_hotkey_events_for_test(7, u32::from(internal_cmd), 11);
+        let drained_legacy = surface.drain_shell_events();
+        assert_eq!(
+            drained_legacy,
+            vec![
+                OsShellEvent::GlobalHotkeyTriggered { hotkey_id: 11 },
+                OsShellEvent::TrayActivated { tray_id: 7 },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id: 7,
+                    item_id: 2,
+                },
+            ]
+        );
+        let tray_events = surface.take_tray_events();
+        assert!(
+            tray_events.contains(&crate::win32::decode::Win32TrayEvent::MenuCommand {
+                uid: 7,
+                command_id: 2,
+            })
+        );
+
+        // Replacing again reclaims the previous internal HMENU command ID.
+        surface
+            .set_tray_menu(7, vec![(3, "Newer".to_owned())])
+            .expect("replace tray menu again");
+        assert_eq!(
+            surface.tray_cmd_ids_by_handle.get(&7).map(Vec::as_slice),
+            Some(&[crate::win32::decode::WIN32_TRAY_CMD_MIN][..])
+        );
+        assert_eq!(
+            surface
+                .tray_menu_item_ids
+                .get(&(7, u32::from(crate::win32::decode::WIN32_TRAY_CMD_MIN)))
+                .copied(),
+            Some(3)
+        );
+        surface.reclaim_tray_cmd_ids(7);
+        assert!(!surface.tray_cmd_ids_by_handle.contains_key(&7));
+        assert!(surface.tray_menu_item_ids.is_empty());
     }
 }

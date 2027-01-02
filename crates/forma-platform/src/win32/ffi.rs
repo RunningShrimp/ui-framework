@@ -1203,9 +1203,11 @@ impl UiaProviderGuard {
 impl Drop for UiaProviderGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: UiaProviderGuard owns the initial refcount=1 allocation exclusively.
+            // SAFETY: UiaProviderGuard owns the initial refcount=1 allocation exclusively;
+            // release through COM vtable slot 2 (`IUnknown::Release`).
             unsafe {
-                release_uia_provider(self.0);
+                let vtbl = &*(*self.0).lp_vtbl;
+                let _ = (vtbl.release)(self.0.cast());
             }
             self.0 = null_mut();
         }
@@ -4882,7 +4884,7 @@ pub(crate) fn save_file_dialog(
     hwnd: isize,
     spec: &crate::shell::SaveFileDialogSpec,
 ) -> Result<Option<String>, FormaError> {
-    let _ = OleInitGuard::ensure_on_thread();
+    let _co_init = CoInitGuard::new_sta()?;
     let mut dialog_raw: *mut core::ffi::c_void = null_mut();
     // SAFETY: instantiates COM `FileSaveDialog` implementing `IFileSaveDialogVtbl`.
     let hr = unsafe {

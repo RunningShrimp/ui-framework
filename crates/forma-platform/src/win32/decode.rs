@@ -2,7 +2,7 @@
 
 #[cfg(any(windows, test))]
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use forma_kernel::{
     AxRelation, AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
@@ -1355,17 +1355,80 @@ pub const fn should_reinsert_tray_accel(
     }
 }
 
-/// Build escaped `\t<Accel>` tray menu entries and matching `ACCEL` descriptors using a caller
-/// cursor inside the disjoint tray band [`WIN32_TRAY_CMD_MIN`]..=[`WIN32_TRAY_CMD_MAX`].
+/// Reusable allocator for Win32 system-tray command IDs within
+/// [`WIN32_TRAY_CMD_MIN`]..=[`WIN32_TRAY_CMD_MAX`].
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-#[must_use]
-pub fn build_win32_tray_menu_items_from(
-    items: &[crate::shell::TrayMenuItem],
-    next_cmd: &mut u32,
-) -> (Vec<Win32TrayMenuItem>, Vec<Win32AccelEntry>) {
-    if *next_cmd < u32::from(WIN32_TRAY_CMD_MIN) {
-        *next_cmd = u32::from(WIN32_TRAY_CMD_MIN);
+#[derive(Clone, Debug)]
+pub struct Win32TrayCmdIdAllocator {
+    next: u32,
+    free: BTreeSet<u16>,
+}
+
+impl Default for Win32TrayCmdIdAllocator {
+    fn default() -> Self {
+        Self {
+            next: u32::from(WIN32_TRAY_CMD_MIN),
+            free: BTreeSet::new(),
+        }
     }
+}
+
+impl Win32TrayCmdIdAllocator {
+    /// Create an empty allocator starting at [`WIN32_TRAY_CMD_MIN`].
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocate the lowest available tray command ID inside `WIN32_TRAY_CMD_MIN..=WIN32_TRAY_CMD_MAX`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn alloc(&mut self) -> Option<u16> {
+        if let Some(id) = self.free.pop_first() {
+            return Some(id);
+        }
+        if self.next > u32::from(WIN32_TRAY_CMD_MAX) {
+            return None;
+        }
+        let id = self.next as u16;
+        self.next = self.next.saturating_add(1);
+        Some(id)
+    }
+
+    /// Reclaim a previously allocated tray command ID (ignores out-of-band or unallocated IDs).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn free(&mut self, id: u16) {
+        if id < WIN32_TRAY_CMD_MIN || u32::from(id) >= self.next {
+            return;
+        }
+        self.free.insert(id);
+        self.compact();
+    }
+
+    /// Reclaim multiple previously allocated tray command IDs.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub fn free_all(&mut self, ids: impl IntoIterator<Item = u16>) {
+        for id in ids {
+            if id >= WIN32_TRAY_CMD_MIN && u32::from(id) < self.next {
+                self.free.insert(id);
+            }
+        }
+        self.compact();
+    }
+
+    fn compact(&mut self) {
+        while self.next > u32::from(WIN32_TRAY_CMD_MIN)
+            && self.free.remove(&((self.next - 1) as u16))
+        {
+            self.next -= 1;
+        }
+    }
+}
+
+fn build_win32_tray_menu_items_inner(
+    items: &[crate::shell::TrayMenuItem],
+    mut next_cmd: impl FnMut() -> Option<u16>,
+) -> (Vec<Win32TrayMenuItem>, Vec<Win32AccelEntry>) {
     let mut out_items = Vec::with_capacity(items.len());
     let mut accels = Vec::new();
     for item in items {
@@ -1380,11 +1443,9 @@ pub fn build_win32_tray_menu_items_from(
             });
             continue;
         }
-        if *next_cmd > u32::from(WIN32_TRAY_CMD_MAX) {
+        let Some(cmd) = next_cmd() else {
             break;
-        }
-        let cmd = *next_cmd as u16;
-        *next_cmd = next_cmd.saturating_add(1);
+        };
         let label = format_menu_label(&item.label, item.shortcut.as_deref());
         let accel = if item.enabled {
             item.shortcut
@@ -1406,6 +1467,39 @@ pub fn build_win32_tray_menu_items_from(
         });
     }
     (out_items, accels)
+}
+
+/// Build escaped `\t<Accel>` tray menu entries and matching `ACCEL` descriptors using a reusable
+/// [`Win32TrayCmdIdAllocator`] inside the disjoint tray band
+/// [`WIN32_TRAY_CMD_MIN`]..=[`WIN32_TRAY_CMD_MAX`].
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn build_win32_tray_menu_items_with_alloc(
+    items: &[crate::shell::TrayMenuItem],
+    alloc: &mut Win32TrayCmdIdAllocator,
+) -> (Vec<Win32TrayMenuItem>, Vec<Win32AccelEntry>) {
+    build_win32_tray_menu_items_inner(items, || alloc.alloc())
+}
+
+/// Build escaped `\t<Accel>` tray menu entries and matching `ACCEL` descriptors using a caller
+/// cursor inside the disjoint tray band [`WIN32_TRAY_CMD_MIN`]..=[`WIN32_TRAY_CMD_MAX`].
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn build_win32_tray_menu_items_from(
+    items: &[crate::shell::TrayMenuItem],
+    next_cmd: &mut u32,
+) -> (Vec<Win32TrayMenuItem>, Vec<Win32AccelEntry>) {
+    if *next_cmd < u32::from(WIN32_TRAY_CMD_MIN) {
+        *next_cmd = u32::from(WIN32_TRAY_CMD_MIN);
+    }
+    build_win32_tray_menu_items_inner(items, || {
+        if *next_cmd > u32::from(WIN32_TRAY_CMD_MAX) {
+            return None;
+        }
+        let cmd = *next_cmd as u16;
+        *next_cmd = next_cmd.saturating_add(1);
+        Some(cmd)
+    })
 }
 
 /// Build escaped `\t<Accel>` tray menu entries and matching `ACCEL` descriptors starting at
@@ -1579,6 +1673,7 @@ pub(crate) fn compute_tsf_text_ext_logical(
         || !rect.y.is_finite()
         || !rect.width.is_finite()
         || !rect.height.is_finite()
+        || rect.width < 0.0
         || rect.height <= 0.0
     {
         return None;
@@ -3034,6 +3129,41 @@ mod tests {
     }
 
     #[test]
+    fn win32_tray_cmd_id_allocator_reclaims_and_never_exhausts() {
+        let mut alloc = Win32TrayCmdIdAllocator::new();
+        // Repeated create/remove cycles beyond the 32,768 band always reuse freed IDs.
+        for _ in 0..40_000 {
+            let a = alloc.alloc().expect("alloc a");
+            let b = alloc.alloc().expect("alloc b");
+            assert_eq!(a, WIN32_TRAY_CMD_MIN);
+            assert_eq!(b, WIN32_TRAY_CMD_MIN + 1);
+            alloc.free_all([a, b]);
+        }
+        // Middle free is reused before advancing cursor; double-free and out-of-band frees ignored.
+        let a = alloc.alloc().expect("a");
+        let b = alloc.alloc().expect("b");
+        let c = alloc.alloc().expect("c");
+        alloc.free(WIN32_MENU_BAR_CMD_MAX);
+        alloc.free(c + 5);
+        alloc.free(b);
+        alloc.free(b);
+        assert_eq!(alloc.alloc(), Some(b));
+        assert_eq!(alloc.alloc(), Some(c + 1));
+        alloc.free_all([a, b, c, c + 1]);
+
+        // Full band exhaustion stops cleanly and frees make the ID immediately reusable.
+        let band_len = usize::from(WIN32_TRAY_CMD_MAX - WIN32_TRAY_CMD_MIN) + 1;
+        let mut held = Vec::with_capacity(band_len);
+        for _ in 0..band_len {
+            held.push(alloc.alloc().expect("alloc within band"));
+        }
+        assert_eq!(alloc.alloc(), None);
+        let reclaimed = held.swap_remove(100);
+        alloc.free(reclaimed);
+        assert_eq!(alloc.alloc(), Some(reclaimed));
+    }
+
+    #[test]
     fn win32_tsf_geometry() {
         let rect = ImeCursorRect {
             x: 10.0,
@@ -3071,6 +3201,34 @@ mod tests {
                 1
             ),
             None
+        );
+        assert_eq!(
+            compute_tsf_text_ext_logical(
+                ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: -1.0,
+                    height: 24.0,
+                },
+                0,
+                1,
+                4
+            ),
+            None
+        );
+        assert_eq!(
+            compute_tsf_text_ext_logical(
+                ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 0.0,
+                    height: 24.0,
+                },
+                0,
+                0,
+                4
+            ),
+            Some((10.0, 20.0, 11.0, 44.0))
         );
 
         assert_eq!(
