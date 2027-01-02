@@ -1079,7 +1079,8 @@ impl FrameEngine {
         }
     }
 
-    pub(super) fn needs_text_resettle(&mut self) -> bool {
+    pub(super) fn changed_text_resettles(&mut self) -> Vec<NodeId> {
+        let mut changed = Vec::new();
         let ids: Vec<NodeId> = self.scene.leaf_texts.keys();
         for node in ids {
             let (Some(leaf), Some(layout)) = (
@@ -1116,10 +1117,10 @@ impl FrameEngine {
                 self.text
                     .measure_spec_rich(&leaf.content, &spec, &span_specs, Some(available));
             if (measured.height / dpr - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
-                return true;
+                changed.push(node);
             }
         }
-        false
+        changed
     }
 
     /// 返回节点级字形轮廓缓存统计 `(hits, misses)`。
@@ -1465,10 +1466,9 @@ impl FrameEngine {
         self.editor.clear_selection(node);
         self.scene.mark_geometry_dirty();
     }
-    /// Capture an engine-wide checkpoint covering overlays, focus traps, AX (roles, names,
-    /// states, live regions, relations, agent actions, selection, focus), command handlers, and
-    /// shortcuts before a rollback-safe `.fuic` batch executes.
-    pub(crate) fn capture_rollback_checkpoint(&self) -> super::EngineRollbackCheckpoint {
+    /// Capture an engine-wide checkpoint covering overlays, focus traps, AX, command handlers,
+    /// shortcuts, text editor state, and typed `state_store` undo tracking (`ADR-027`).
+    pub(crate) fn capture_rollback_checkpoint(&mut self) -> super::EngineRollbackCheckpoint {
         let mut trapped_overlay_nodes = Vec::new();
         self.trapped_overlay_nodes
             .for_each(|node, ()| trapped_overlay_nodes.push(node));
@@ -1483,7 +1483,14 @@ impl FrameEngine {
             command_handlers,
             shortcut_bindings: self.shortcut_bindings.clone(),
             triggered_shortcuts: self.triggered_shortcuts.clone(),
+            editor_snapshot: self.editor.capture_rollback_snapshot(),
+            state_store_snapshot: self.state_store.begin_checkpoint(),
         }
+    }
+
+    /// Commit an [`EngineRollbackCheckpoint`](super::EngineRollbackCheckpoint), releasing undo logs.
+    pub(crate) fn commit_rollback_checkpoint(&mut self, cp: super::EngineRollbackCheckpoint) {
+        self.state_store.commit_checkpoint(cp.state_store_snapshot);
     }
 
     /// Restore an [`EngineRollbackCheckpoint`](super::EngineRollbackCheckpoint) on rollback.
@@ -1501,6 +1508,11 @@ impl FrameEngine {
         }
         self.shortcut_bindings = cp.shortcut_bindings;
         self.triggered_shortcuts = cp.triggered_shortcuts;
+        self.editor.restore_rollback_snapshot(cp.editor_snapshot);
+        self.state_store
+            .rollback_checkpoint(cp.state_store_snapshot);
+        self.state_store
+            .prune_stale(|id| self.scene.tree.flags(id).is_ok());
         self.scene.mark_structure_dirty();
     }
 
@@ -1585,6 +1597,7 @@ impl FrameEngine {
             when_state: self.when_states.get(node).cloned(),
             scroll_offset: self.motion.scroll.get(node).copied(),
             gestures: self.input.arena.snapshot_bindings(node),
+            editor: self.editor.snapshot_node(node),
             parent_pos,
         })
     }
@@ -1634,6 +1647,7 @@ impl FrameEngine {
         restore_opt!(self.when_states, snap.when_state);
         restore_opt!(self.motion.scroll, snap.scroll_offset);
         self.input.arena.restore_bindings(node, snap.gestures);
+        self.editor.restore_node(node, snap.editor);
         // Only detach previously unparented nodes here; parented sibling ordering is restored
         // authoritatively from `original_children` captured prior to any topology mutation.
         if snap.parent_pos.is_none() {
@@ -1651,6 +1665,38 @@ impl FrameEngine {
     pub fn clear_text_caret(&mut self, node: NodeId) {
         self.editor.clear_caret(node);
         self.scene.mark_geometry_dirty();
+    }
+    #[cfg(test)]
+    pub(crate) fn set_editor_test_fields(
+        &mut self,
+        node: NodeId,
+        affinity: forma_text::CaretAffinity,
+        preferred_x: Option<f32>,
+    ) {
+        self.editor.caret_affinity.insert(node, affinity);
+        match preferred_x {
+            Some(x) => {
+                self.editor.preferred_caret_x.insert(node, x);
+            }
+            None => {
+                self.editor.preferred_caret_x.remove(node);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn caret_affinity_for_test(
+        &self,
+        node: NodeId,
+    ) -> Option<forma_text::CaretAffinity> {
+        self.editor.caret_affinity.get(node).copied()
+    }
+    #[cfg(test)]
+    pub(crate) fn preferred_caret_x_for_test(&self, node: NodeId) -> Option<f32> {
+        self.editor.preferred_caret_x.get(node).copied()
+    }
+    #[cfg(test)]
+    pub(crate) fn has_composition_for_test(&self, node: NodeId) -> bool {
+        self.editor.composition.get(node).is_some()
     }
     /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x` 与视觉 BiDi+ZWJ `ArrowLeft`/`ArrowRight`)。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {

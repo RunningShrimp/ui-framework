@@ -416,6 +416,69 @@ pub(crate) struct TextEditorService {
     pub(crate) text_underlines: NodeTable<Vec<(Rect, [u8; 4])>>,
 }
 
+type ColoredRect = (Rect, [u8; 4]);
+
+/// Per-node snapshot of all [`TextEditorService`] tables keyed by `NodeId` (`ADR-027`).
+pub(crate) struct NodeEditorSnapshot {
+    selection: Option<(usize, usize)>,
+    selection_rects: Option<Vec<Rect>>,
+    caret: Option<usize>,
+    caret_affinity: Option<forma_text::CaretAffinity>,
+    caret_rects: Option<Rect>,
+    text_edit_anchor: Option<usize>,
+    preferred_caret_x: Option<f32>,
+    text_history: Option<Vec<EditStep>>,
+    text_redo: Option<Vec<EditStep>>,
+    last_edit: Option<(EditKind, usize)>,
+    composition: Option<CompositionState>,
+    glyph_keys: Option<GlyphCacheKey>,
+    glyph_runs: Option<Vec<CachedGlyphRun>>,
+    text_backgrounds: Option<Vec<ColoredRect>>,
+    text_underlines: Option<Vec<ColoredRect>>,
+}
+
+/// Full [`TextEditorService`] rollback snapshot covering all 25 fields (`ADR-027`).
+pub(crate) struct EditorRollbackSnapshot {
+    selection: Vec<(NodeId, (usize, usize))>,
+    selection_rects: Vec<(NodeId, Vec<Rect>)>,
+    caret: Vec<(NodeId, usize)>,
+    caret_affinity: Vec<(NodeId, forma_text::CaretAffinity)>,
+    caret_rects: Vec<(NodeId, Rect)>,
+    text_edit_anchor: Vec<(NodeId, usize)>,
+    preferred_caret_x: Vec<(NodeId, f32)>,
+    text_history: Vec<(NodeId, Vec<EditStep>)>,
+    text_redo: Vec<(NodeId, Vec<EditStep>)>,
+    last_edit: Vec<(NodeId, (EditKind, usize))>,
+    composition: Vec<(NodeId, CompositionState)>,
+    dragging_node: Option<NodeId>,
+    dragging_pointer: Option<u32>,
+    drag_selection_moved: bool,
+    clipboard: Option<ClipboardPayload>,
+    pending_clipboard_write: Option<ClipboardPayload>,
+    edit_revision: u64,
+    glyph_keys: Vec<(NodeId, GlyphCacheKey)>,
+    glyph_cache_hits: u64,
+    glyph_cache_misses: u64,
+    glyph_runs: Vec<(NodeId, Vec<CachedGlyphRun>)>,
+    registered_font_ids: Vec<u64>,
+    font_register_failures: u64,
+    text_backgrounds: Vec<(NodeId, Vec<ColoredRect>)>,
+    text_underlines: Vec<(NodeId, Vec<ColoredRect>)>,
+}
+
+fn clone_editor_table<T: Clone>(table: &NodeTable<T>) -> Vec<(NodeId, T)> {
+    let mut out = Vec::new();
+    table.for_each(|id, val| out.push((id, val.clone())));
+    out
+}
+
+fn restore_editor_table<T>(table: &mut NodeTable<T>, entries: Vec<(NodeId, T)>) {
+    table.clear();
+    for (id, val) in entries {
+        table.insert(id, val);
+    }
+}
+
 impl TextEditorService {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -423,6 +486,118 @@ impl TextEditorService {
 
     pub(crate) fn bump_revision(&mut self) {
         self.edit_revision = self.edit_revision.wrapping_add(1);
+    }
+
+    /// Capture all per-node editor state for transactional undo (`ADR-027`).
+    pub(crate) fn snapshot_node(&self, node: NodeId) -> NodeEditorSnapshot {
+        NodeEditorSnapshot {
+            selection: self.selection.get(node).copied(),
+            selection_rects: self.selection_rects.get(node).cloned(),
+            caret: self.caret.get(node).copied(),
+            caret_affinity: self.caret_affinity.get(node).copied(),
+            caret_rects: self.caret_rects.get(node).copied(),
+            text_edit_anchor: self.text_edit_anchor.get(node).copied(),
+            preferred_caret_x: self.preferred_caret_x.get(node).copied(),
+            text_history: self.text_history.get(node).cloned(),
+            text_redo: self.text_redo.get(node).cloned(),
+            last_edit: self.last_edit.get(node).copied(),
+            composition: self.composition.get(node).cloned(),
+            glyph_keys: self.glyph_keys.get(node).cloned(),
+            glyph_runs: self.glyph_runs.get(node).cloned(),
+            text_backgrounds: self.text_backgrounds.get(node).cloned(),
+            text_underlines: self.text_underlines.get(node).cloned(),
+        }
+    }
+
+    /// Restore all per-node editor state for `node` (`ADR-027`).
+    pub(crate) fn restore_node(&mut self, node: NodeId, snap: NodeEditorSnapshot) {
+        macro_rules! restore_opt {
+            ($table:expr, $val:expr) => {
+                match $val {
+                    Some(v) => {
+                        $table.insert(node, v);
+                    }
+                    None => {
+                        $table.remove(node);
+                    }
+                }
+            };
+        }
+        restore_opt!(self.selection, snap.selection);
+        restore_opt!(self.selection_rects, snap.selection_rects);
+        restore_opt!(self.caret, snap.caret);
+        restore_opt!(self.caret_affinity, snap.caret_affinity);
+        restore_opt!(self.caret_rects, snap.caret_rects);
+        restore_opt!(self.text_edit_anchor, snap.text_edit_anchor);
+        restore_opt!(self.preferred_caret_x, snap.preferred_caret_x);
+        restore_opt!(self.text_history, snap.text_history);
+        restore_opt!(self.text_redo, snap.text_redo);
+        restore_opt!(self.last_edit, snap.last_edit);
+        restore_opt!(self.composition, snap.composition);
+        restore_opt!(self.glyph_keys, snap.glyph_keys);
+        restore_opt!(self.glyph_runs, snap.glyph_runs);
+        restore_opt!(self.text_backgrounds, snap.text_backgrounds);
+        restore_opt!(self.text_underlines, snap.text_underlines);
+    }
+
+    /// Capture a complete rollback snapshot of all 25 [`TextEditorService`] fields (`ADR-027`).
+    pub(crate) fn capture_rollback_snapshot(&self) -> EditorRollbackSnapshot {
+        EditorRollbackSnapshot {
+            selection: clone_editor_table(&self.selection),
+            selection_rects: clone_editor_table(&self.selection_rects),
+            caret: clone_editor_table(&self.caret),
+            caret_affinity: clone_editor_table(&self.caret_affinity),
+            caret_rects: clone_editor_table(&self.caret_rects),
+            text_edit_anchor: clone_editor_table(&self.text_edit_anchor),
+            preferred_caret_x: clone_editor_table(&self.preferred_caret_x),
+            text_history: clone_editor_table(&self.text_history),
+            text_redo: clone_editor_table(&self.text_redo),
+            last_edit: clone_editor_table(&self.last_edit),
+            composition: clone_editor_table(&self.composition),
+            dragging_node: self.dragging_node,
+            dragging_pointer: self.dragging_pointer,
+            drag_selection_moved: self.drag_selection_moved,
+            clipboard: self.clipboard.clone(),
+            pending_clipboard_write: self.pending_clipboard_write.clone(),
+            edit_revision: self.edit_revision,
+            glyph_keys: clone_editor_table(&self.glyph_keys),
+            glyph_cache_hits: self.glyph_cache_hits,
+            glyph_cache_misses: self.glyph_cache_misses,
+            glyph_runs: clone_editor_table(&self.glyph_runs),
+            registered_font_ids: self.registered_font_ids.clone(),
+            font_register_failures: self.font_register_failures,
+            text_backgrounds: clone_editor_table(&self.text_backgrounds),
+            text_underlines: clone_editor_table(&self.text_underlines),
+        }
+    }
+
+    /// Restore a complete rollback snapshot of all 25 [`TextEditorService`] fields (`ADR-027`).
+    pub(crate) fn restore_rollback_snapshot(&mut self, snap: EditorRollbackSnapshot) {
+        restore_editor_table(&mut self.selection, snap.selection);
+        restore_editor_table(&mut self.selection_rects, snap.selection_rects);
+        restore_editor_table(&mut self.caret, snap.caret);
+        restore_editor_table(&mut self.caret_affinity, snap.caret_affinity);
+        restore_editor_table(&mut self.caret_rects, snap.caret_rects);
+        restore_editor_table(&mut self.text_edit_anchor, snap.text_edit_anchor);
+        restore_editor_table(&mut self.preferred_caret_x, snap.preferred_caret_x);
+        restore_editor_table(&mut self.text_history, snap.text_history);
+        restore_editor_table(&mut self.text_redo, snap.text_redo);
+        restore_editor_table(&mut self.last_edit, snap.last_edit);
+        restore_editor_table(&mut self.composition, snap.composition);
+        self.dragging_node = snap.dragging_node;
+        self.dragging_pointer = snap.dragging_pointer;
+        self.drag_selection_moved = snap.drag_selection_moved;
+        self.clipboard = snap.clipboard;
+        self.pending_clipboard_write = snap.pending_clipboard_write;
+        self.edit_revision = snap.edit_revision;
+        restore_editor_table(&mut self.glyph_keys, snap.glyph_keys);
+        self.glyph_cache_hits = snap.glyph_cache_hits;
+        self.glyph_cache_misses = snap.glyph_cache_misses;
+        restore_editor_table(&mut self.glyph_runs, snap.glyph_runs);
+        self.registered_font_ids = snap.registered_font_ids;
+        self.font_register_failures = snap.font_register_failures;
+        restore_editor_table(&mut self.text_backgrounds, snap.text_backgrounds);
+        restore_editor_table(&mut self.text_underlines, snap.text_underlines);
     }
 
     /// 原子卸载单节点的全部文本编辑与字形缓存条目。

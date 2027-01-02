@@ -8,7 +8,9 @@ use forma_kernel::{FormaError, NodeId, NodeStateKey, NodeTable};
 trait AnyNodeTable {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn remove_node(&mut self, id: NodeId);
+    fn remove_node_boxed(&mut self, id: NodeId) -> Option<Box<dyn Any>>;
+    fn insert_boxed(&mut self, id: NodeId, value: Box<dyn Any>);
+    fn retain_live(&mut self, is_live: &dyn Fn(NodeId) -> bool);
     fn len(&self) -> usize;
 }
 
@@ -21,8 +23,18 @@ impl<T: 'static> AnyNodeTable for NodeTable<T> {
         self
     }
 
-    fn remove_node(&mut self, id: NodeId) {
-        let _ = self.remove(id);
+    fn remove_node_boxed(&mut self, id: NodeId) -> Option<Box<dyn Any>> {
+        self.remove(id).map(|v| Box::new(v) as Box<dyn Any>)
+    }
+
+    fn insert_boxed(&mut self, id: NodeId, value: Box<dyn Any>) {
+        if let Ok(v) = value.downcast::<T>() {
+            let _ = self.insert(id, *v);
+        }
+    }
+
+    fn retain_live(&mut self, is_live: &dyn Fn(NodeId) -> bool) {
+        self.retain(|id, _| is_live(id));
     }
 
     fn len(&self) -> usize {
@@ -30,7 +42,26 @@ impl<T: 'static> AnyNodeTable for NodeTable<T> {
     }
 }
 
-type StateTableEntry = ((TypeId, &'static str), Box<dyn AnyNodeTable>);
+type StateKey = (TypeId, &'static str);
+type StateTableEntry = (StateKey, Box<dyn AnyNodeTable>);
+
+enum StateUndoOp {
+    Inserted {
+        map_key: StateKey,
+        node: NodeId,
+    },
+    Removed {
+        map_key: StateKey,
+        node: NodeId,
+        value: Box<dyn Any>,
+    },
+}
+
+/// 事务检查点标记(供 [`NodeStateStore`] 回滚/提交配合 `ADR-027` 使用)。
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct StateStoreCheckpoint {
+    marker: usize,
+}
 
 /// 运行时类型化节点附属状态仓库。
 ///
@@ -39,6 +70,8 @@ type StateTableEntry = ((TypeId, &'static str), Box<dyn AnyNodeTable>);
 #[derive(Default)]
 pub struct NodeStateStore {
     tables: Vec<StateTableEntry>,
+    checkpoint_depth: u32,
+    undo_log: Vec<StateUndoOp>,
 }
 
 impl NodeStateStore {
@@ -46,6 +79,58 @@ impl NodeStateStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 开启一次零 `Clone` 撤销记录窗口(仅在事务回滚期间记录新增与 `remove_all_for_node`)。
+    pub(crate) fn begin_checkpoint(&mut self) -> StateStoreCheckpoint {
+        self.checkpoint_depth = self.checkpoint_depth.saturating_add(1);
+        StateStoreCheckpoint {
+            marker: self.undo_log.len(),
+        }
+    }
+
+    /// 提交一次撤销窗口;外层窗口归零后丢弃缓存的撤销条目。
+    pub(crate) fn commit_checkpoint(&mut self, _cp: StateStoreCheckpoint) {
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
+    /// 按逆序回放撤销日志至 `cp.marker`,还原 `remove_all_for_node` 移除的条目并删除新增条目。
+    pub(crate) fn rollback_checkpoint(&mut self, cp: StateStoreCheckpoint) {
+        while self.undo_log.len() > cp.marker {
+            let Some(op) = self.undo_log.pop() else {
+                break;
+            };
+            match op {
+                StateUndoOp::Inserted { map_key, node } => {
+                    if let Some((_, table)) = self.tables.iter_mut().find(|(k, _)| *k == map_key) {
+                        let _ = table.remove_node_boxed(node);
+                    }
+                }
+                StateUndoOp::Removed {
+                    map_key,
+                    node,
+                    value,
+                } => {
+                    if let Some((_, table)) = self.tables.iter_mut().find(|(k, _)| *k == map_key) {
+                        table.insert_boxed(node, value);
+                    }
+                }
+            }
+        }
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
+    /// 清除所有不满足 `is_live` 的悬垂节点条目,确保回滚后零悬垂 `NodeId`。
+    pub(crate) fn prune_stale(&mut self, is_live: impl Fn(NodeId) -> bool) {
+        for (_, table) in &mut self.tables {
+            table.retain_live(&is_live);
+        }
     }
 
     /// 读取指定节点在 `key` 下的状态;未设置或代际不匹配返回 `None`。
@@ -92,6 +177,9 @@ impl NodeStateStore {
         if table.get(node).is_none() {
             let value = init();
             let _ = table.insert(node, value);
+            if self.checkpoint_depth > 0 && table.get(node).is_some() {
+                self.undo_log.push(StateUndoOp::Inserted { map_key, node });
+            }
         }
         table.get_mut(node).ok_or(FormaError::StaleNode)
     }
@@ -106,10 +194,19 @@ impl NodeStateStore {
             .remove(node)
     }
 
-    /// 移除指定节点在全部状态表中的条目(原子卸载时调用)。
+    /// 移除指定节点在全部状态表中的条目(原子卸载时调用;检查点期间零 `Clone` 暂存以便回滚)。
     pub fn remove_all_for_node(&mut self, node: NodeId) {
-        for (_, table) in &mut self.tables {
-            table.remove_node(node);
+        let record = self.checkpoint_depth > 0;
+        for (map_key, table) in &mut self.tables {
+            if let Some(value) = table.remove_node_boxed(node)
+                && record
+            {
+                self.undo_log.push(StateUndoOp::Removed {
+                    map_key: *map_key,
+                    node,
+                    value,
+                });
+            }
         }
     }
 

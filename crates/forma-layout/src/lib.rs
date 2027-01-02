@@ -26,6 +26,7 @@ pub use leaf::{
 pub use world::{
     LayoutDirection, StyleTable, add_root_inset_padding, run_layout, run_layout_with_direction,
     run_layout_with_text, run_layout_with_text_dpr, run_layout_with_text_dpr_dir,
+    run_layout_with_text_dpr_dir_overrides,
 };
 // re-export 视口尺寸与网格布局类型:运行时层(forma-runtime)不直依 taffy,经本 crate 取类型。
 pub use taffy::style_helpers::{

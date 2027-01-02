@@ -8661,3 +8661,230 @@ fn apply_text_key_arrow_left_right_uses_visual_bidi_order() {
     }
     assert_eq!(engine.caret(node), Some(0));
 }
+
+#[test]
+fn style_table_no_full_clone() {
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 400.0,
+    });
+    engine
+        .set_safe_area(SafeAreaInsets {
+            top: 24.0,
+            right: 8.0,
+            bottom: 16.0,
+            left: 12.0,
+        })
+        .unwrap();
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(300.0),
+                    height: Dimension::length(400.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    let mut children = Vec::new();
+    for i in 0..8 {
+        let child = engine.create_node();
+        engine.insert_child(root, child, InsertPos::Append).unwrap();
+        engine
+            .set_style(
+                child,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(120.0),
+                        height: Dimension::length(24.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+        if i == 0 {
+            engine.set_leaf_text(child, "clamped content", 16.0, 400, None);
+            engine.set_content_clamp_ch(child, Some(6));
+        }
+        children.push(child);
+    }
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).unwrap();
+
+    // Verify both root inset and content clamp still take effect.
+    let root_layout = engine.cache.final_layout(root).unwrap();
+    assert_eq!(root_layout.padding.top, 24.0);
+    assert_eq!(root_layout.padding.bottom, 16.0);
+    let clamped_layout = engine.cache.final_layout(children[0]).unwrap();
+    assert!(
+        clamped_layout.size.width <= 6.0 * 16.0 * CH_WIDTH_EM + 1.0,
+        "clamped child width should honor content_clamp_ch, got {}",
+        clamped_layout.size.width
+    );
+    assert_eq!(
+        engine.style_table_clones, 0,
+        "run_layout_phase must not clone the full StyleTable when root inset or content clamps are active"
+    );
+}
+
+#[test]
+fn text_resettle_partial_invalidation() {
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 400.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    let sibling = engine.create_node();
+    let sibling_leaf = engine.create_node();
+    engine
+        .insert_child(root, sibling, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(sibling, sibling_leaf, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(
+            sibling,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::length(40.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            sibling_leaf,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(80.0),
+                    height: Dimension::length(20.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    let wrap_row = engine.create_node();
+    engine
+        .insert_child(root, wrap_row, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(
+            wrap_row,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    let spacer = engine.create_node();
+    engine
+        .insert_child(wrap_row, spacer, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(
+            spacer,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(160.0),
+                    height: Dimension::length(20.0),
+                },
+                flex_shrink: 0.0,
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    let text_leaf = engine.create_node();
+    engine
+        .insert_child(wrap_row, text_leaf, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(
+            text_leaf,
+            forma_layout::Style {
+                flex_shrink: 1.0,
+                padding: forma_layout::Rect {
+                    top: forma_layout::LengthPercentage::length(8.0),
+                    bottom: forma_layout::LengthPercentage::length(8.0),
+                    left: forma_layout::LengthPercentage::length(0.0),
+                    right: forma_layout::LengthPercentage::length(0.0),
+                },
+                min_size: Size {
+                    width: Dimension::length(0.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine.set_leaf_text(
+        text_leaf,
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron",
+        16.0,
+        400,
+        None,
+    );
+
+    let graph = ReactiveGraph::new();
+    let report = engine.tick(&graph, root).unwrap();
+    assert!(
+        report.layout_passes > 1,
+        "expected wrapping text leaf to trigger a text resettle pass, got {} pass(es)",
+        report.layout_passes
+    );
+    assert!(
+        engine.last_resettle_retained_nodes.contains(&sibling),
+        "sibling container must stay cached during text resettle, retained={:?}",
+        engine.last_resettle_retained_nodes
+    );
+    assert!(
+        engine.last_resettle_retained_nodes.contains(&sibling_leaf),
+        "sibling leaf must stay cached during text resettle, retained={:?}",
+        engine.last_resettle_retained_nodes
+    );
+    assert!(
+        !engine.last_resettle_retained_nodes.contains(&text_leaf),
+        "changed text leaf must be invalidated during text resettle"
+    );
+    assert!(
+        !engine.last_resettle_retained_nodes.contains(&wrap_row),
+        "changed text leaf parent must be invalidated during text resettle"
+    );
+    assert!(
+        !engine.last_resettle_retained_nodes.contains(&root),
+        "root ancestor must be invalidated during text resettle"
+    );
+    assert!(engine.cache.final_layout(sibling).is_some());
+    assert!(engine.cache.final_layout(sibling_leaf).is_some());
+}

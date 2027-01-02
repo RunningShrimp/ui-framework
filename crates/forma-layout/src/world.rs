@@ -54,6 +54,7 @@ const CHILD_CURSOR_CAP: usize = 16;
 pub(crate) struct LayoutWorld<'a, 'b> {
     tree: &'a NodeArena,
     styles: &'a StyleTable,
+    style_overrides: Option<&'a StyleTable>,
     default_style: Style,
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
@@ -97,8 +98,11 @@ impl LayoutWorld<'_, '_> {
     }
 
     fn style_ref(&self, id: NodeId) -> &Style {
-        // 树中节点缺风格 = 调用方契约缺口;回退默认风格引用,零克隆。
-        self.styles.get(id).unwrap_or(&self.default_style)
+        // 树中节点缺风格 = 调用方契约缺口;优先查阅稀疏覆盖表,零克隆回退默认风格引用。
+        self.style_overrides
+            .and_then(|ov| ov.get(id))
+            .or_else(|| self.styles.get(id))
+            .unwrap_or(&self.default_style)
     }
 
     fn child_id_at(&self, parent: NodeId, index: usize) -> Option<NodeId> {
@@ -296,7 +300,11 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
             }
             // 叶子:桥有文本载荷则文本驱动测量(L-M3);否则样式驱动(空测量,L-M1 路径)。
             if world.tree.child_count(kernel_id).unwrap_or(0) == 0 {
-                let style = world.styles.get(kernel_id).unwrap_or(&world.default_style);
+                let style = world
+                    .style_overrides
+                    .and_then(|ov| ov.get(kernel_id))
+                    .or_else(|| world.styles.get(kernel_id))
+                    .unwrap_or(&world.default_style);
                 let query = world
                     .leaf_bridge
                     .as_deref_mut()
@@ -775,6 +783,37 @@ pub fn run_layout_with_text_dpr_dir(
     scale_factor: f32,
     direction: LayoutDirection,
 ) -> Result<(), FormaError> {
+    run_layout_with_text_dpr_dir_overrides(
+        tree,
+        root,
+        viewport,
+        styles,
+        None,
+        cache,
+        leaf_bridge,
+        dirty_roots,
+        scale_factor,
+        direction,
+    )
+}
+
+/// 同 [`run_layout_with_text_dpr_dir`],另支持稀疏 `style_overrides` 叠加层（`ADR-027`）。
+///
+/// 仅需临时覆盖的节点（如 `root` inset 或 `content_clamp_ch` 节点）写入 `style_overrides`,
+/// 其余节点直接回落至 `styles`,全程零全表克隆与零返回借用生命周期。
+#[allow(clippy::too_many_arguments)]
+pub fn run_layout_with_text_dpr_dir_overrides(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    style_overrides: Option<&StyleTable>,
+    cache: &mut LayoutCacheTable,
+    leaf_bridge: Option<&mut dyn LeafTextBridge>,
+    dirty_roots: Option<&[NodeId]>,
+    scale_factor: f32,
+    direction: LayoutDirection,
+) -> Result<(), FormaError> {
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
 
@@ -795,6 +834,7 @@ pub fn run_layout_with_text_dpr_dir(
     let mut world = LayoutWorld {
         tree,
         styles,
+        style_overrides,
         default_style: Style::default(),
         cache,
         leaf_bridge,
@@ -1407,6 +1447,7 @@ mod tests {
         let world = LayoutWorld {
             tree: &tree,
             styles: &styles,
+            style_overrides: None,
             default_style: Style::default(),
             cache: &mut cache,
             leaf_bridge: None,
@@ -1478,6 +1519,7 @@ mod tests {
             let mut world = LayoutWorld {
                 tree: &tree,
                 styles: &styles,
+                style_overrides: None,
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
@@ -1510,6 +1552,7 @@ mod tests {
             let mut world = LayoutWorld {
                 tree: &tree,
                 styles: &styles,
+                style_overrides: None,
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
@@ -1597,6 +1640,7 @@ mod tests {
         let mut world = LayoutWorld {
             tree: &tree,
             styles: &styles,
+            style_overrides: None,
             default_style: Style::default(),
             cache: &mut cache,
             leaf_bridge: None,

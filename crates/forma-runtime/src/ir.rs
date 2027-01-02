@@ -3188,6 +3188,7 @@ impl UiCommandExecutor {
                         }
                     }
                 }
+                engine.commit_rollback_checkpoint(engine_checkpoint);
                 Ok(FuicReloadReport {
                     root,
                     commands_applied,
@@ -7695,5 +7696,125 @@ mod tests {
             "pointer 2 must not remain active after DragOp::Begin followed by RemoveSubtree"
         );
         assert_eq!(engine.tree().children(root_node).unwrap(), vec![node_3]);
+    }
+
+    #[test]
+    fn apply_bytes_rollback_safe_restores_editor_and_state_store() {
+        use forma_kernel::NodeStateKey;
+        static PERSIST_KEY: NodeStateKey<u64> = NodeStateKey::new("rollback.persist");
+        static TEMP_KEY: NodeStateKey<u64> = NodeStateKey::new("rollback.temp");
+
+        let mut engine = FrameEngine::new(Size {
+            width: 800.0,
+            height: 600.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+        let init = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "hello world".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &init).unwrap();
+        let text_node = exec.node_id(CommandNodeId(2)).unwrap();
+
+        // Populate editor caret, active IME composition (preedit), selection, caret_affinity,
+        // preferred_caret_x, and a typed state_store entry before injecting mid-commit failure.
+        engine.set_text_caret(text_node, 6);
+        assert!(engine.begin_composition(text_node));
+        assert!(engine.update_composition(text_node, "漢字"));
+        engine.set_text_selection(text_node, 2, 10);
+        engine.set_editor_test_fields(text_node, forma_text::CaretAffinity::Upstream, Some(42.5));
+        *engine
+            .state_store_mut()
+            .get_or_insert_with(text_node, &PERSIST_KEY, || 0)
+            .unwrap() = 42;
+
+        let expected_content = engine.leaf_text(text_node).unwrap().content.clone();
+        let expected_caret = engine.caret(text_node);
+        let expected_selection = engine.text_selection(text_node);
+        let expected_state_entries = engine.table_counts().state_store_entries;
+
+        let shorten_then_fail = encode_batch(&[
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "x".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &shorten_then_fail, Some(1))
+                .is_err()
+        );
+        assert!(exec.node_id(CommandNodeId(99)).is_none());
+        assert_eq!(
+            engine.leaf_text(text_node).unwrap().content,
+            expected_content
+        );
+        assert_eq!(engine.caret(text_node), expected_caret);
+        assert_eq!(engine.text_selection(text_node), expected_selection);
+        assert_eq!(
+            engine.caret_affinity_for_test(text_node),
+            Some(forma_text::CaretAffinity::Upstream)
+        );
+        assert_eq!(engine.preferred_caret_x_for_test(text_node), Some(42.5));
+        assert!(engine.has_composition_for_test(text_node));
+        assert_eq!(engine.state_store().get(text_node, &PERSIST_KEY), Some(&42));
+        assert_eq!(
+            engine.table_counts().state_store_entries,
+            expected_state_entries
+        );
+
+        // Verify direct checkpoint rollback restores removed/inserted state_store entries and
+        // leaves zero dangling NodeId entries.
+        let cp = engine.capture_rollback_checkpoint();
+        engine.state_store_mut().remove_all_for_node(text_node);
+        let temp_node = engine.create_node();
+        *engine
+            .state_store_mut()
+            .get_or_insert_with(temp_node, &TEMP_KEY, || 0)
+            .unwrap() = 99;
+        engine.unmount_subtree(temp_node).unwrap();
+        engine.restore_rollback_checkpoint(cp);
+        assert_eq!(engine.state_store().get(text_node, &PERSIST_KEY), Some(&42));
+        assert_eq!(engine.state_store().get(temp_node, &TEMP_KEY), None);
+        assert_eq!(
+            engine.table_counts().state_store_entries,
+            expected_state_entries
+        );
+        assert!(engine.cancel_composition(text_node));
+        assert_eq!(engine.leaf_text(text_node).unwrap().content, "hello world");
+        assert_eq!(engine.caret(text_node), Some(6));
     }
 }

@@ -28,10 +28,7 @@ use forma_kernel::{
 };
 #[cfg(test)]
 use forma_layout::run_layout_with_text;
-use forma_layout::{
-    Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable,
-    run_layout_with_text_dpr_dir,
-};
+use forma_layout::{Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable};
 use forma_text::{CacheStats, TextEngine};
 
 use crate::bridge::TextBridgeAdapter;
@@ -242,10 +239,29 @@ pub struct FocusedTextGeometry {
     pub selection_rects: Vec<Rect>,
 }
 
-/// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限。
+/// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限(`ADR-027`: `(1 + 1) * 4 = 8`)。
 #[must_use]
 pub const fn composite_layout_cap() -> u32 {
     (MAX_TEXT_SETTLE_ROUNDS + 1) * MAX_LAYOUT_PASSES
+}
+
+/// 仅失效需要文本高度收口的叶子及其到根的祖先链,保留未受影响兄弟子树缓存(`ADR-027`)。
+pub(crate) fn invalidate_text_resettle_ancestors(
+    cache: &mut LayoutCacheTable,
+    tree: &forma_kernel::NodeArena,
+    changed: &[NodeId],
+) {
+    let mut visited = NodeTable::new();
+    for &leaf in changed {
+        let mut cursor = Some(leaf);
+        while let Some(node) = cursor {
+            if visited.insert(node, ()).is_some() {
+                break;
+            }
+            cache.remove_node(node);
+            cursor = tree.parent(node).ok().flatten();
+        }
+    }
 }
 
 /// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
@@ -663,10 +679,11 @@ pub(crate) struct NodeUndoSnapshot {
     when_state: Option<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
     scroll_offset: Option<f32>,
     gestures: Vec<crate::input::GestureBinding>,
+    editor: crate::text_edit::NodeEditorSnapshot,
     pub(crate) parent_pos: Option<(NodeId, usize)>,
 }
 
-/// Engine-wide checkpoint for transactional `.fuic` hot-reload rollback.
+/// Engine-wide checkpoint for transactional `.fuic` hot-reload rollback (`ADR-027`).
 pub(crate) struct EngineRollbackCheckpoint {
     overlay_stack: Vec<OverlayEntry>,
     trapped_overlay_nodes: Vec<NodeId>,
@@ -675,6 +692,8 @@ pub(crate) struct EngineRollbackCheckpoint {
     command_handlers: Vec<(NodeId, Vec<CommandId>)>,
     shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
     triggered_shortcuts: Vec<CommandId>,
+    editor_snapshot: crate::text_edit::EditorRollbackSnapshot,
+    state_store_snapshot: crate::state_store::StateStoreCheckpoint,
 }
 
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
@@ -741,6 +760,10 @@ pub struct FrameEngine {
     cached_ime_hit_test: Option<(ImeHitTestCacheKey, ImeHitTestSnapshot)>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
+    #[cfg(test)]
+    pub(crate) style_table_clones: u64,
+    #[cfg(test)]
+    pub(crate) last_resettle_retained_nodes: Vec<NodeId>,
 }
 
 impl FrameEngine {
@@ -814,6 +837,10 @@ impl FrameEngine {
             cached_ime_hit_test: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: monotonic_now_ns,
+            #[cfg(test)]
+            style_table_clones: 0,
+            #[cfg(test)]
+            last_resettle_retained_nodes: Vec::new(),
         }
     }
 
@@ -2145,12 +2172,9 @@ impl FrameEngine {
                 || root_insets.right > 0.0
                 || root_insets.bottom > 0.0
                 || root_insets.left > 0.0;
-            let clamped_styles =
+            let style_overrides =
                 (!self.scene.content_clamps.is_empty() || has_root_insets).then(|| {
                     let mut out = StyleTable::new();
-                    self.scene.styles.for_each(|node, style| {
-                        out.insert(node, style.clone());
-                    });
                     let text_scale = self.visual.adaptive_env.text_scale;
                     self.scene.content_clamps.for_each(|node, &max_ch| {
                         let font_size = self
@@ -2159,20 +2183,20 @@ impl FrameEngine {
                             .get(node)
                             .map_or(16.0, |l| l.font_size);
                         let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
-                        if let Some(style) = out.get_mut(node) {
-                            let next_max = match style.max_size.width.into_option() {
-                                Some(existing) if existing.is_finite() => existing.min(limit),
-                                _ => limit,
-                            };
-                            style.max_size.width = Dimension::length(next_max);
-                        } else {
-                            let mut style = Style::default();
-                            style.max_size.width = Dimension::length(limit);
-                            out.insert(node, style);
-                        }
+                        let mut style = self.scene.styles.get(node).cloned().unwrap_or_default();
+                        let next_max = match style.max_size.width.into_option() {
+                            Some(existing) if existing.is_finite() => existing.min(limit),
+                            _ => limit,
+                        };
+                        style.max_size.width = Dimension::length(next_max);
+                        out.insert(node, style);
                     });
                     if has_root_insets {
-                        let mut root_style = out.get(root).cloned().unwrap_or_default();
+                        let mut root_style = out
+                            .get(root)
+                            .or_else(|| self.scene.styles.get(root))
+                            .cloned()
+                            .unwrap_or_default();
                         // Physical cutouts/hinges never mirror under RTL (`world.rs:708-712`).
                         let (inset_r, inset_l) =
                             if self.layout_direction == forma_layout::LayoutDirection::Rtl {
@@ -2200,15 +2224,15 @@ impl FrameEngine {
             }
             let mut round_dirty: Option<Vec<NodeId>> = (!full_relayout).then_some(dirty_nodes);
             loop {
-                let active_styles = clamped_styles.as_ref().unwrap_or(&self.scene.styles);
                 layout_passes += run_layout_passes(|_round| {
                     let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
                         .with_text_scale(self.visual.adaptive_env.text_scale);
-                    if let Err(e) = run_layout_with_text_dpr_dir(
+                    if let Err(e) = forma_layout::run_layout_with_text_dpr_dir_overrides(
                         &self.scene.tree,
                         root,
                         self.viewport,
-                        active_styles,
+                        &self.scene.styles,
+                        style_overrides.as_ref(),
                         &mut self.cache,
                         Some(&mut bridge),
                         round_dirty.as_deref(),
@@ -2249,11 +2273,22 @@ impl FrameEngine {
                     return Err(e);
                 }
                 settle_round += 1;
-                if settle_round > MAX_TEXT_SETTLE_ROUNDS || !self.needs_text_resettle() {
+                let changed_text_nodes = self.changed_text_resettles();
+                if settle_round > MAX_TEXT_SETTLE_ROUNDS || changed_text_nodes.is_empty() {
                     break;
                 }
-                self.cache.clear();
-                round_dirty = None;
+                invalidate_text_resettle_ancestors(
+                    &mut self.cache,
+                    &self.scene.tree,
+                    &changed_text_nodes,
+                );
+                #[cfg(test)]
+                {
+                    let mut retained = Vec::new();
+                    self.cache.for_each_final_layout(|id, _| retained.push(id));
+                    self.last_resettle_retained_nodes = retained;
+                }
+                round_dirty = Some(changed_text_nodes);
             }
             self.last_layout_root = Some(root);
             self.scene.geometry_dirty = true;
