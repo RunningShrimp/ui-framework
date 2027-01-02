@@ -1111,6 +1111,29 @@ fn map_surface_target(
                 )))
             }
         }
+        GpuSurfaceSource::OhosNativeWindow { native_window_ptr } => {
+            #[cfg(all(target_os = "linux", target_env = "ohos"))]
+            {
+                let win =
+                    core::ptr::NonNull::new(native_window_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} handle is null or zero")))?;
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Ohos(
+                        wgpu::rwh::OhosDisplayHandle::new(),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::OhosNdk(
+                        wgpu::rwh::OhosNdkWindowHandle::new(win),
+                    ),
+                })
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+            {
+                let _ = native_window_ptr;
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
         GpuSurfaceSource::AndroidNativeWindow { native_window_ptr } => {
             #[cfg(target_os = "android")]
             {
@@ -1177,12 +1200,6 @@ fn map_surface_target(
             let _ = canvas_id_hash;
             Err(denied(String::from(
                 "WebCanvas is routed through forma_platform::web::WebGpuCanvasTarget, not GpuWindowBackend::attach",
-            )))
-        }
-        other => {
-            let _ = other;
-            Err(denied(format!(
-                "{platform_name} surface bridge requires platform native window adapter"
             )))
         }
     }
@@ -1426,6 +1443,7 @@ impl GpuWindowBackend {
     ///   `wl_display` 与 `wl_surface`。
     /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向存活的 `xcb_connection_t`,
     ///   `screen` 为非负 X11 screen 索引,`window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
+    /// - [`GpuSurfaceSource::OhosNativeWindow`]: `native_window_ptr` 指向存活的 `OHNativeWindow`。
     /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
@@ -4155,5 +4173,101 @@ mod tests {
         assert!((g - 0.033_194_1).abs() < 0.02, "g={g}");
         assert!((b - 0.017_082_7).abs() < 0.02, "b={b}");
         assert!((a - 1.0).abs() < 0.01, "a={a}");
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    #[test]
+    fn ohos_native_window_target_denied_off_ohos() {
+        let non_null_err = match super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0x1000,
+            },
+            "OhosNativeWindow",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("OhosNativeWindow must be denied off OHOS targets"),
+        };
+        match non_null_err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("not compiled on this target OS"),
+                    "expected target-OS denial reason, got: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // SAFETY: null handle is rejected by `validate_handle` before any platform call.
+        let null_err = match unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource::OhosNativeWindow {
+                    native_window_ptr: 0,
+                },
+                32,
+                32,
+            )
+        } {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow handle must be denied"),
+        };
+        match null_err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("null"),
+                    "expected null-handle denial reason, got: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    #[test]
+    fn ohos_native_window_target_rejects_null_and_maps_valid_ptr() {
+        let null_err = match super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0,
+            },
+            "OhosNativeWindow",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow must be rejected on OHOS"),
+        };
+        assert!(matches!(null_err, FormaError::CapabilityDenied { .. }));
+
+        // SAFETY: null handle is rejected by `validate_handle` before any platform call.
+        let attach_null_err = match unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource::OhosNativeWindow {
+                    native_window_ptr: 0,
+                },
+                32,
+                32,
+            )
+        } {
+            Err(err) => err,
+            Ok(_) => panic!("null OhosNativeWindow attach must be denied on OHOS"),
+        };
+        assert!(matches!(
+            attach_null_err,
+            FormaError::CapabilityDenied { .. }
+        ));
+
+        let valid = super::map_surface_target(
+            GpuSurfaceSource::OhosNativeWindow {
+                native_window_ptr: 0x1000,
+            },
+            "OhosNativeWindow",
+        )
+        .expect("non-null OhosNativeWindow must map on OHOS");
+        match valid {
+            wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Ohos(_)),
+                raw_window_handle: wgpu::rwh::RawWindowHandle::OhosNdk(win),
+            } => {
+                assert_eq!(win.native_window.as_ptr() as usize, 0x1000);
+            }
+            _ => panic!("unexpected OHOS SurfaceTargetUnsafe variant"),
+        }
     }
 }

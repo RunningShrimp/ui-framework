@@ -38,6 +38,9 @@ default = []
 #   - `embedded-cjk-font` / `full-cjk`: adds `NotoSansSC-Regular.otf` (~1.74 MiB asset payload) on
 #     top of `latin-only` + `cjk-segmentation`; OPT-IN / external-font-pack mode (> 2,500,000 B
 #     ceiling — NEVER enable in `default`).
+#   - `gpu`: opt-in `wgpu` / `VK_OHOS_surface` `SceneDirect` bridge (`SPEC-V6-03-R4`); NEVER
+#     enable in `default` so the baseline `.so` remains CPU-only within the 2,500,000 B budget.
+gpu = ["forma-render/gpu", "forma-platform/gpu"]
 system-fonts = ["forma-runtime/system-fonts"]
 embedded-latin-font = ["forma-runtime/embedded-latin-font"]
 embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]

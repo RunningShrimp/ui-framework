@@ -463,30 +463,195 @@ pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), Fo
 }
 
 /// Reports whether the production `OH_Vulkan` `SceneDirect` swapchain backend is compiled and ready.
-///
-/// Honestly returns `false` until `crates/forma-render/src/gpu_window.rs` implements
-/// `GpuSurfaceSource::OhosNativeWindow` and `forma-ohos-napi` enables GPU (`PENDING-HARDWARE-OHOS`).
 pub(crate) const fn vulkan_scene_direct_ready() -> bool {
-    false
+    cfg!(all(
+        target_os = "linux",
+        target_env = "ohos",
+        feature = "gpu"
+    ))
 }
 
-/// Attempts to present a `SceneDirect` frame over `OH_Vulkan` (`SPEC-V5-02-R2`).
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "gpu"))]
+type OhosGpuWindowEntry = (forma_render::gpu_window::GpuWindowBackend, (u16, u16));
+
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "gpu"))]
+fn ohos_gpu_backends() -> &'static Mutex<BTreeMap<usize, OhosGpuWindowEntry>> {
+    static OHOS_GPU_BACKENDS: OnceLock<Mutex<BTreeMap<usize, OhosGpuWindowEntry>>> =
+        OnceLock::new();
+    OHOS_GPU_BACKENDS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Drops any cached `GpuWindowBackend` swapchain bound to `window` before the host destroys it.
+pub(crate) fn evict_vulkan_window_backend(window: OpaqueWindowHandle) {
+    #[cfg(all(target_os = "linux", target_env = "ohos", feature = "gpu"))]
+    {
+        let mut cache = ohos_gpu_backends()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = cache.remove(&window.addr());
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "ohos", feature = "gpu")))]
+    {
+        let _ = window;
+    }
+}
+
+/// Registers raw font bytes onto an already-cached OHOS `GpuWindowBackend`, if present.
+pub(crate) fn register_vulkan_window_font(
+    window: OpaqueWindowHandle,
+    font_id: u64,
+    bytes: &Arc<[u8]>,
+) -> Result<(), FormaError> {
+    #[cfg(all(target_os = "linux", target_env = "ohos", feature = "gpu"))]
+    {
+        let mut cache = ohos_gpu_backends()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((backend, _)) = cache.get_mut(&window.addr()) {
+            backend.register_font_bytes(font_id, Arc::clone(bytes))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "ohos", feature = "gpu")))]
+    {
+        let _ = (window, font_id, bytes);
+        Ok(())
+    }
+}
+
+/// Attempts to present a `SceneDirect` frame over `OH_Vulkan` (`SPEC-V5-02-R2`, `SPEC-V6-03-R4`).
 ///
-/// Re-checks [`probe_vulkan_ohos_surface`] first. Until `forma-render` adds an
-/// `OhosNativeWindow` `wgpu` swapchain (`crates/forma-render/src/gpu_window.rs:382,1070`),
-/// this honestly returns [`FormaError::CapabilityDenied`] instead of faking `Ok`
-/// (`PENDING-HARDWARE-OHOS`).
+/// Re-checks [`probe_vulkan_ohos_surface`] first, then routes through a per-window cached
+/// `forma_render::gpu_window::GpuWindowBackend` attached via `GpuSurfaceSource::OhosNativeWindow`.
+/// Evicts the cache entry on any probe/surface/present failure so callers fall back cleanly to
+/// `NativeWindowCpu`.
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "gpu"))]
+pub(crate) fn present_vulkan_scene_direct(
+    window: OpaqueWindowHandle,
+    scene: &forma_kernel::RecordedSceneFrame,
+    decision: &forma_runtime::PresentDecision,
+    viewport: (u32, u32),
+    _scale_factor: f32,
+    registered_fonts: &BTreeMap<u64, Arc<[u8]>>,
+) -> Result<forma_runtime::PresentOutcome, FormaError> {
+    use forma_render::gpu_window::{GpuSurfaceSource, GpuWindowBackend};
+    use forma_runtime::{PresentDecision, PresentOutcome};
+
+    let key = window.addr();
+    if let Err(err) = probe_vulkan_ohos_surface(key as u64) {
+        evict_vulkan_window_backend(window);
+        return Err(err);
+    }
+    let width = match u16::try_from(viewport.0) {
+        Ok(w) => w,
+        Err(_) => {
+            evict_vulkan_window_backend(window);
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS SceneDirect width exceeds u16::MAX: {}", viewport.0),
+            });
+        }
+    };
+    let height = match u16::try_from(viewport.1) {
+        Ok(h) => h,
+        Err(_) => {
+            evict_vulkan_window_backend(window);
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS SceneDirect height exceeds u16::MAX: {}", viewport.1),
+            });
+        }
+    };
+    if width == 0 || height == 0 {
+        evict_vulkan_window_backend(window);
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS SceneDirect viewport must be non-zero, got {width}x{height}"),
+        });
+    }
+    if matches!(decision, PresentDecision::Skip) {
+        return Ok(PresentOutcome::SkippedStatic);
+    }
+
+    let mut cache = ohos_gpu_backends()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !cache.contains_key(&key) {
+        // SAFETY: `window` is an open, non-null `OHNativeWindow` kept alive until `close`/`Drop`
+        // calls `evict_vulkan_window_backend(window)` to drop the cached `wgpu::Surface` first.
+        let mut backend = unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource::OhosNativeWindow {
+                    native_window_ptr: key as u64,
+                },
+                width,
+                height,
+            )?
+        };
+        for (&font_id, bytes) in registered_fonts {
+            backend.register_font_bytes(font_id, Arc::clone(bytes))?;
+        }
+        cache.insert(key, (backend, (width, height)));
+    }
+    let res = match cache.get_mut(&key) {
+        Some((backend, stored_size)) => {
+            if *stored_size != (width, height) {
+                backend.resize(width, height);
+                *stored_size = (width, height);
+            }
+            let skipped_before = backend.skipped_present_count();
+            match decision {
+                PresentDecision::Skip => Ok(PresentOutcome::SkippedStatic),
+                PresentDecision::Full => backend.present_frame(scene).map(|_| {
+                    if backend.skipped_present_count() != skipped_before {
+                        PresentOutcome::SkippedStatic
+                    } else {
+                        PresentOutcome::PresentedFull
+                    }
+                }),
+                PresentDecision::Partial(rects) => {
+                    if rects.is_empty() {
+                        Ok(PresentOutcome::SkippedStatic)
+                    } else {
+                        backend.present_frame_damaged(scene, rects).map(|_| {
+                            if backend.skipped_present_count() != skipped_before {
+                                PresentOutcome::SkippedStatic
+                            } else {
+                                PresentOutcome::PresentedPartial {
+                                    rects: u32::try_from(rects.len()).unwrap_or(u32::MAX),
+                                }
+                            }
+                        })
+                    }
+                }
+            }
+        }
+        None => Err(FormaError::CapabilityDenied {
+            extension: "platform.harmonyos.vulkan".to_owned(),
+            reason: "OHOS Vulkan swapchain cache entry missing after attach".to_owned(),
+        }),
+    };
+    if res.is_err() {
+        let _ = cache.remove(&key);
+    }
+    res
+}
+
+/// Attempts to present a `SceneDirect` frame over `OH_Vulkan` (`SPEC-V5-02-R2`, `SPEC-V6-03-R4`).
+///
+/// Re-checks [`probe_vulkan_ohos_surface`] first. On non-OHOS targets or builds without
+/// `feature = "gpu"`, honestly returns [`FormaError::CapabilityDenied`] so callers fall back
+/// to `NativeWindowCpu` (`PENDING-HARDWARE-OHOS`).
+#[cfg(not(all(target_os = "linux", target_env = "ohos", feature = "gpu")))]
 pub(crate) fn present_vulkan_scene_direct(
     window: OpaqueWindowHandle,
     _scene: &forma_kernel::RecordedSceneFrame,
     _decision: &forma_runtime::PresentDecision,
     _viewport: (u32, u32),
     _scale_factor: f32,
+    _registered_fonts: &BTreeMap<u64, Arc<[u8]>>,
 ) -> Result<forma_runtime::PresentOutcome, FormaError> {
     probe_vulkan_ohos_surface(window.addr() as u64)?;
     Err(FormaError::CapabilityDenied {
         extension: "platform.harmonyos.vulkan".to_owned(),
-        reason: "OH_Vulkan VK_OHOS_surface probed ok, but forma-render lacks OhosNativeWindow wgpu swapchain; falling back to NativeWindowCpu (PENDING-HARDWARE-OHOS)".to_owned(),
+        reason: "OH_Vulkan VK_OHOS_surface probed ok, but forma-platform gpu feature is disabled (or non-OHOS target); falling back to NativeWindowCpu (PENDING-HARDWARE-OHOS)".to_owned(),
     })
 }
 

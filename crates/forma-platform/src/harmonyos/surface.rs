@@ -135,6 +135,7 @@ pub struct HarmonyosSurface {
     input_queue: OhosInputQueue,
     ax_bridge: OhosAccessibilityBridge,
     pending_a11y_actions: VecDeque<(u64, AxAction)>,
+    registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     clipboard_bridge:
         crate::common::stub::BridgeSlot<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>,
     #[cfg(test)]
@@ -182,6 +183,7 @@ impl HarmonyosSurface {
             input_queue: OhosInputQueue::new(),
             ax_bridge: OhosAccessibilityBridge::new(),
             pending_a11y_actions: VecDeque::new(),
+            registered_fonts: BTreeMap::new(),
             clipboard_bridge: crate::common::stub::BridgeSlot::default(),
             #[cfg(test)]
             vulkan_probe_override: None,
@@ -288,7 +290,11 @@ impl HarmonyosSurface {
 
     /// 挂接 `OH_ArkUI_SurfaceHolder` 宿主传入的安全不透明 `OHNativeWindow` 句柄。
     pub fn attach_window(&mut self, window: OpaqueWindowHandle) -> Result<(), FormaError> {
-        self.pending_window = Some(window);
+        if let Some(prev) = self.pending_window.replace(window)
+            && prev != window
+        {
+            ffi::evict_vulkan_window_backend(prev);
+        }
         Ok(())
     }
 
@@ -875,6 +881,21 @@ impl HarmonyosSurface {
     }
 }
 
+impl Drop for HarmonyosSurface {
+    fn drop(&mut self) {
+        // Evict cached `wgpu::Surface` swapchains before the host destroys native windows.
+        for (_, entry) in self.core.iter_mut() {
+            if entry.open {
+                entry.open = false;
+                ffi::evict_vulkan_window_backend(entry.handle);
+            }
+        }
+        if let Some(pending) = self.pending_window.take() {
+            ffi::evict_vulkan_window_backend(pending);
+        }
+    }
+}
+
 impl Default for HarmonyosSurface {
     fn default() -> Self {
         Self::new()
@@ -923,7 +944,8 @@ impl Surface for HarmonyosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if self.core.close_window_checked(id, "鸿蒙")?.is_some() {
+        if let Some(entry) = self.core.close_window_checked(id, "鸿蒙")? {
+            ffi::evict_vulkan_window_backend(entry.handle);
             if let Some(mut adapter) = self.adapters.remove(&id.0) {
                 adapter.on_surface_destroyed();
             }
@@ -980,6 +1002,25 @@ impl PresentTarget for HarmonyosSurface {
         saw_open && all_vulkan
     }
 
+    fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        if font_id == 0 || bytes.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("font_id and font bytes must be non-empty"),
+            });
+        }
+        for (_, entry) in self.core.iter_mut() {
+            if entry.open {
+                ffi::register_vulkan_window_font(entry.handle, font_id, &bytes)?;
+            }
+        }
+        self.registered_fonts.insert(font_id, bytes);
+        Ok(())
+    }
+
     fn present_frame(
         &mut self,
         window: WindowId,
@@ -990,6 +1031,7 @@ impl PresentTarget for HarmonyosSurface {
         let probe_override = self.vulkan_probe_override.as_ref();
         #[cfg(test)]
         let present_override = self.scene_direct_override.as_ref();
+        let registered_fonts = &self.registered_fonts;
         let adapter =
             self.adapters
                 .get_mut(&window.0)
@@ -1030,6 +1072,7 @@ impl PresentTarget for HarmonyosSurface {
                         decision,
                         (phys_w, phys_h),
                         scale_factor,
+                        registered_fonts,
                     )
                 };
                 return adapter.dispatch_scene_direct_with(
@@ -1048,6 +1091,7 @@ impl PresentTarget for HarmonyosSurface {
         {
             adapter.fallback_to_cpu(err.to_string());
         }
+        ffi::evict_vulkan_window_backend(native_window);
         let (plan_damage, clamped) = sanitize_damage_pair(&damage, pixels.width, pixels.height);
         let decision = adapter.plan_present((pixels.width, pixels.height), &plan_damage);
         let flush_damage = match decision {
@@ -1182,6 +1226,26 @@ mod tests {
     #[test]
     fn harmonyos_surface_lifecycle_hide_skip_and_close_idempotent() {
         let mut surface = HarmonyosSurface::new();
+        #[cfg(feature = "gpu")]
+        surface.set_vulkan_hooks(
+            Some(Arc::new(|_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "dummy handle in unit test".to_owned(),
+                })
+            })),
+            None,
+        );
+        let minimal_sfnt: Arc<[u8]> =
+            Arc::from(*b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert!(matches!(
+            surface.register_font_bytes(0, Arc::clone(&minimal_sfnt)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.register_font_bytes(1, Arc::from([])),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        surface.register_font_bytes(1, minimal_sfnt).unwrap();
         surface.attach_window(dummy_window()).unwrap();
         let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
         assert!(matches!(
@@ -1628,8 +1692,11 @@ mod tests {
         }
     }
 
+    /// Verifies only the `HarmonySurfaceAdapter` dispatch/fallback contract with mock closures.
+    ///
+    /// Does NOT exercise real hardware `VK_OHOS_surface` swapchain presentation (`FG-16`).
     #[test]
-    fn harmonyos_surface_scene_direct_ok_with_injected_vulkan_hook() {
+    fn harmonyos_surface_scene_direct_dispatch_contract_with_mock_hook() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let probe_calls = Arc::new(AtomicUsize::new(0));
