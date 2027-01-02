@@ -1162,7 +1162,10 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
                 if (!isfinite(tp.x) || !isfinite(tp.y)) {
                     continue;
                 }
-                uint8_t pt_kind = top_kind;
+                // Only fall back to top-level touch.type for the triggering point or single-point
+                // batches; held fingers with unmapped tp.type stay MOVE (1) pending device verification
+                // (PENDING-HARDWARE-OHOS).
+                uint8_t pt_kind = (tp.id == touch.id || raw_count == 1) ? top_kind : 1;
                 bool pt_tick = false;
                 if (MapTouchType(tp.type, &pt_kind, &pt_tick)) {
                     should_tick = should_tick || pt_tick;

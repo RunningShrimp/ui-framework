@@ -1119,6 +1119,9 @@ pub unsafe extern "C" fn forma_ohos_session_clipboard_get_image_rgba(
     if out_w.is_null() || out_h.is_null() || (out_buf.is_null() && out_cap > 0) {
         return i64::from(ERR_NULL_PTR);
     }
+    if !out_w.is_aligned() || !out_h.is_aligned() {
+        return i64::from(ERR_INVALID_ARG);
+    }
     if out_cap > isize::MAX as usize {
         return i64::from(ERR_INVALID_ARG);
     }
@@ -2459,6 +2462,28 @@ mod tests {
                 ),
                 i64::from(ERR_NULL_PTR)
             );
+            let mut align_buf = [0u32; 4];
+            let unaligned_u32 = align_buf.as_mut_ptr().cast::<u8>().add(1).cast::<u32>();
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    ptr::null_mut(),
+                    0,
+                    unaligned_u32,
+                    &mut out_h
+                ),
+                i64::from(ERR_INVALID_ARG)
+            );
+            assert_eq!(
+                forma_ohos_session_clipboard_get_image_rgba(
+                    sid,
+                    ptr::null_mut(),
+                    0,
+                    &mut out_w,
+                    unaligned_u32
+                ),
+                i64::from(ERR_INVALID_ARG)
+            );
             assert_eq!(
                 forma_ohos_session_clipboard_get_image_rgba(
                     sid,
@@ -2503,6 +2528,34 @@ mod tests {
             assert_eq!(
                 forma_ohos_udmf_validate_payload(ptr::null(), 4, ptr::null(), 0, 0.0, 0.0),
                 ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(ptr::null(), 0, ptr::null(), 0, 0.0, 0.0),
+                ERR_INVALID_ARG
+            );
+            let nul_text = b"a\0b";
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(
+                    nul_text.as_ptr(),
+                    nul_text.len(),
+                    ptr::null(),
+                    0,
+                    0.0,
+                    0.0
+                ),
+                ERR_INVALID_ARG
+            );
+            let nul_uri = b"file:///tmp/a\0b";
+            assert_eq!(
+                forma_ohos_udmf_validate_payload(
+                    ptr::null(),
+                    0,
+                    nul_uri.as_ptr(),
+                    nul_uri.len(),
+                    0.0,
+                    0.0
+                ),
+                ERR_INVALID_ARG
             );
             let bad_utf8 = [0xFFu8, 0xFEu8];
             assert_eq!(

@@ -1249,6 +1249,9 @@ pub fn udmf_validate_payload(
     x: f32,
     y: f32,
 ) -> Result<(), FormaError> {
+    if text.as_deref().is_some_and(|s| s.contains('\0')) {
+        return Err(invalid_napi("UDMF text must not contain NUL bytes"));
+    }
     let mut mime_types = Vec::new();
     if text.is_some() {
         mime_types.push("text/plain".to_owned());
@@ -1266,6 +1269,8 @@ pub fn udmf_validate_payload(
         uri_list,
         point: (x, y),
     };
+    // Run `UdmfDropPayload::validate` first so empty payloads and control/NUL URIs fail explicitly.
+    payload.validate()?;
     let _ = payload.into_unified_drop()?;
     Ok(())
 }
