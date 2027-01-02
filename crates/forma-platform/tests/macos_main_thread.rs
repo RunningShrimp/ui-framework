@@ -606,6 +606,19 @@ mod imp {
             surface.query_permission(PermissionKind::Notifications),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert!(matches!(
+            surface.dispatch_deep_link("forma://bad\0nul"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        surface
+            .dispatch_deep_link("FORMA://main/tab?id=1")
+            .expect("valid deep-link URI must enqueue");
+        assert_eq!(
+            surface.drain_shell_events(),
+            vec![forma_platform::shell::ShellEvent::DeepLinkOpened {
+                uri: "forma://main/tab?id=1".to_owned(),
+            }]
+        );
 
         let id = surface
             .open(&WindowSpec::new("ChromeToggle", 400, 300))

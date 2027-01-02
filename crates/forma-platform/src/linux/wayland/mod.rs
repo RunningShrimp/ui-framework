@@ -1856,6 +1856,45 @@ impl crate::shell::OsShell for WaylandWindowSurface {
         ))
     }
 
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            return crate::linux::portal::query_permission_status(kind);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            Err(forma_runtime::capability_denied(
+                "permissions",
+                format!(
+                    "Wayland permission query requires linux-portal feature and session bus for {kind:?}"
+                ),
+            ))
+        }
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        self.query_permission(kind)
+    }
+
+    /// Forwarded from desktop URI handler / argv activation.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
     fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
         self.pending_shell_events.drain(..).collect()
     }

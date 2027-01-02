@@ -1721,6 +1721,61 @@ pub fn read_setting(
     }
 }
 
+/// Honest XDG Desktop Portal permission status query (`SPEC-V6-04-R6`).
+///
+/// Never fabricates [`crate::shell::PermissionStatus::Granted`]; returns
+/// [`FormaError::CapabilityDenied`] when the session bus is unreachable or until an app-ID-scoped
+/// `org.freedesktop.impl.portal.PermissionStore` client is configured.
+///
+/// # Errors
+/// Always returns [`FormaError::CapabilityDenied`] with an honest diagnostic reason.
+pub fn query_permission_status(
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        if !is_session_bus_reachable() {
+            return Err(forma_runtime::capability_denied(
+                "permissions",
+                format!("XDG portal session bus unreachable for {kind:?} query"),
+            ));
+        }
+        Err(forma_runtime::capability_denied(
+            "permissions",
+            format!("XDG portal PermissionStore query not configured for {kind:?}"),
+        ))
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(capability_denied(
+            "permissions",
+            format!(
+                "XDG portal requires target_os=linux (non-OHOS) and feature linux-portal for {kind:?}"
+            ),
+        ))
+    }
+}
+
+/// Honest XDG Desktop Portal permission request (`SPEC-V6-04-R6`).
+///
+/// Delegates to [`query_permission_status`] so unsupported portal prompts never fake `Granted`.
+///
+/// # Errors
+/// Always returns [`FormaError::CapabilityDenied`] with an honest diagnostic reason.
+pub fn request_permission_status(
+    kind: crate::shell::PermissionKind,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    query_permission_status(kind)
+}
+
 #[cfg(all(
     test,
     target_os = "linux",

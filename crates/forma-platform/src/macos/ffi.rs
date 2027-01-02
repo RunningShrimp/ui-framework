@@ -3148,11 +3148,80 @@ static NOTIF_AUTH_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
 
 static NOTIF_AUTH_GLOBAL_BLOCK: OnceLock<&'static ObjCGlobalBlock> = OnceLock::new();
 
+static NOTIF_AUTH_STATUS: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+fn map_un_auth_status(raw: i8) -> crate::shell::PermissionStatus {
+    // Matches `UNAuthorizationStatus` in `UNNotificationSettings.h`:
+    // 0 = NotDetermined, 1 = Denied, 2 = Authorized, 3 = Provisional, 4 = Ephemeral.
+    match raw {
+        1 => crate::shell::PermissionStatus::Denied,
+        2..=4 => crate::shell::PermissionStatus::Granted,
+        _ => crate::shell::PermissionStatus::PromptRequired,
+    }
+}
+
+#[repr(C)]
+struct ObjCSettingsGlobalBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*const ObjCSettingsGlobalBlock, *mut AnyObject),
+    descriptor: *const ObjCBlockDescriptor,
+}
+
+// SAFETY: `_NSConcreteGlobalBlock` is immutable process-lifetime storage from `libSystem`;
+// `ObjCSettingsGlobalBlock` holds only static pointers and integer metadata.
+unsafe impl Sync for ObjCSettingsGlobalBlock {}
+// SAFETY: same immutability invariant as `Sync` above.
+unsafe impl Send for ObjCSettingsGlobalBlock {}
+
+static NOTIF_SETTINGS_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
+    reserved: 0,
+    size: core::mem::size_of::<ObjCSettingsGlobalBlock>(),
+};
+
+static NOTIF_SETTINGS_GLOBAL_BLOCK: OnceLock<&'static ObjCSettingsGlobalBlock> = OnceLock::new();
+
+// SAFETY: Objective-C block ABI callback matching `void (^)(UNNotificationSettings *)` in
+// `UNUserNotificationCenter.h:60`; `settings` is checked for null before messaging.
+unsafe extern "C" fn record_notification_settings_completion(
+    _block: *const ObjCSettingsGlobalBlock,
+    settings: *mut AnyObject,
+) {
+    if settings.is_null() {
+        NOTIF_AUTH_STATUS.store(-1, Ordering::Release);
+        return;
+    }
+    // SAFETY: `UNUserNotificationCenter.h:60` guarantees a live `UNNotificationSettings *`
+    // for the duration of the completion callback; `authorizationStatus` returns `NSInteger`.
+    let status: isize = unsafe { msg_send![settings, authorizationStatus] };
+    let clamped = i8::try_from(status).unwrap_or(-1);
+    NOTIF_AUTH_STATUS.store(clamped, Ordering::Release);
+}
+
+fn static_notif_settings_block() -> &'static ObjCSettingsGlobalBlock {
+    NOTIF_SETTINGS_GLOBAL_BLOCK.get_or_init(|| {
+        let isa: *const c_void = &raw const _NSConcreteGlobalBlock;
+        Box::leak(Box::new(ObjCSettingsGlobalBlock {
+            isa,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: record_notification_settings_completion,
+            descriptor: &raw const NOTIF_SETTINGS_BLOCK_DESCRIPTOR,
+        }))
+    })
+}
+
 unsafe extern "C" fn noop_notification_auth_completion(
     _block: *const ObjCGlobalBlock,
-    _granted: objc2::runtime::Bool,
-    _error: *mut AnyObject,
+    granted: objc2::runtime::Bool,
+    error: *mut AnyObject,
 ) {
+    if error.is_null() {
+        NOTIF_AUTH_STATUS.store(if granted.as_bool() { 2 } else { 1 }, Ordering::Release);
+    } else {
+        NOTIF_AUTH_STATUS.store(-1, Ordering::Release);
+    }
 }
 
 fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
@@ -3168,7 +3237,30 @@ fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
     })
 }
 
-/// Requests macOS notification authorization asynchronously with a static global no-op block.
+/// Queries macOS notification authorization status asynchronously without blocking the main thread.
+///
+/// Defaults to [`PermissionStatus::PromptRequired`] until `UNUserNotificationCenter` delivers an
+/// actual OS status (never fakes `Granted`).
+pub(crate) fn query_notification_permission(
+    _mtm: MainThreadMarker,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    let center = current_notification_center()?;
+    let completion: *const c_void =
+        (static_notif_settings_block() as *const ObjCSettingsGlobalBlock).cast();
+    // SAFETY: `center` is verified non-null; `UNUserNotificationCenter.h:60` requires a non-null
+    // `(UNNotificationSettings *) -> void` block, satisfied by the `'static` global block above.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            getNotificationSettingsWithCompletionHandler: completion
+        ]
+    };
+    Ok(map_un_auth_status(
+        NOTIF_AUTH_STATUS.load(Ordering::Acquire),
+    ))
+}
+
+/// Requests macOS notification authorization asynchronously with a static global block.
 /// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
 pub(crate) fn request_notification_permission(
     _mtm: MainThreadMarker,

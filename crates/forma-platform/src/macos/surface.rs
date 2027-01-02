@@ -125,6 +125,8 @@ pub struct MacSurface {
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// 主线程已排空的全局热键触发队列（有界 FIFO）。
     pending_hotkey_triggers: VecDeque<u64>,
+    /// Queued shell events (e.g. `DeepLinkOpened` forwarded from `application:openURLs:`).
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
@@ -459,6 +461,7 @@ impl MacSurface {
             next_carbon_hotkey_id: 1,
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_triggers: VecDeque::new(),
+            pending_shell_events: VecDeque::new(),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
             last_vsync_ns: None,
@@ -1875,6 +1878,21 @@ impl crate::shell::OsShell for MacSurface {
         ffi::send_notification(self.mtm, spec)
     }
 
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        match kind {
+            crate::shell::PermissionKind::Notifications => {
+                ffi::query_notification_permission(self.mtm)
+            }
+            other => Err(forma_runtime::capability_denied(
+                "permissions",
+                format!("macOS permission query unsupported for {other:?}"),
+            )),
+        }
+    }
+
     fn request_permission(
         &mut self,
         kind: crate::shell::PermissionKind,
@@ -1884,10 +1902,16 @@ impl crate::shell::OsShell for MacSurface {
                 ffi::request_notification_permission(self.mtm)
             }
             other => Err(forma_runtime::capability_denied(
-                "permission",
+                "permissions",
                 format!("macOS permission request unsupported for {other:?}"),
             )),
         }
+    }
+
+    /// Forwarded from `NSApplicationDelegate::application:openURLs:`; validates URI syntax
+    /// and queues [`crate::shell::ShellEvent::DeepLinkOpened`].
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
     }
 
     fn start_drag(
@@ -1936,6 +1960,7 @@ impl crate::shell::OsShell for MacSurface {
         for hotkey_id in self.pending_hotkey_triggers.drain(..) {
             events.push(crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id });
         }
+        events.extend(self.pending_shell_events.drain(..));
         events
     }
 }

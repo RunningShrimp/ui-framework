@@ -131,9 +131,13 @@ mod stub {
             clipboard_bridge: crate::common::stub::BridgeSlot<
                 dyn crate::harmonyos::pc_ffi::OhosClipboardBridge,
             >,
+            permission_bridge:
+                crate::common::stub::BridgeSlot<dyn crate::shell::OsPermissionBridge>,
+            pending_shell_events: std::collections::VecDeque<crate::shell::ShellEvent>,
         }
         ext: EXT,
         reason: REASON,
+        skip_os_shell: true,
         impl_body: {
             /// 空壳构造(默认 `Mobile` 形态)。
             #[must_use]
@@ -147,7 +151,17 @@ mod stub {
                 Self {
                     form_factor,
                     clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+                    permission_bridge: crate::common::stub::BridgeSlot::default(),
+                    pending_shell_events: std::collections::VecDeque::new(),
                 }
+            }
+
+            /// Install or clear an optional ArkTS/host permission callback bridge (`SPEC-V6-04-R6`).
+            pub fn set_permission_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::shell::OsPermissionBridge>>,
+            ) {
+                self.permission_bridge.set(bridge);
             }
 
             /// 当前形态。
@@ -238,6 +252,47 @@ mod stub {
             ) -> Vec<(forma_kernel::NodeId, forma_runtime::AxAction)> {
                 Vec::new()
             }
+        }
+    }
+
+    impl crate::shell::OsShell for HarmonyosSurface {
+        fn query_permission(
+            &self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            let label = match self.form_factor {
+                HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+                HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+            };
+            crate::shell::query_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                label,
+                kind,
+            )
+        }
+
+        fn request_permission(
+            &mut self,
+            kind: crate::shell::PermissionKind,
+        ) -> Result<crate::shell::PermissionStatus, FormaError> {
+            let label = match self.form_factor {
+                HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+                HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+            };
+            crate::shell::request_permission_via_bridge(
+                self.permission_bridge.as_deref(),
+                label,
+                kind,
+            )
+        }
+
+        /// Forwarded from `UIAbility.onNewWant` / `want.uri`.
+        fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+            crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+        }
+
+        fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+            self.pending_shell_events.drain(..).collect()
         }
     }
 }

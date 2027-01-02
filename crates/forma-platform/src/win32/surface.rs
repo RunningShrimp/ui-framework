@@ -1079,6 +1079,38 @@ impl crate::shell::OsShell for Win32Surface {
         ffi::start_drag(payload)
     }
 
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        let reason = match kind {
+            crate::shell::PermissionKind::Notifications => {
+                "Win32 notification permission status requires packaged AUMID and Windows.UI.Notifications query"
+            }
+            other => {
+                return Err(forma_runtime::capability_denied(
+                    "permissions",
+                    format!(
+                        "Win32 permission query unsupported without WinRT DeviceAccessInformation broker for {other:?}"
+                    ),
+                ));
+            }
+        };
+        Err(forma_runtime::capability_denied("permissions", reason))
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        self.query_permission(kind)
+    }
+
+    /// Forwarded from Windows custom protocol activation / `WM_COPYDATA` URI launch.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
     fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
         self.drain_ffi_shell_events();
         self.pending_shell_events.drain(..).collect()
