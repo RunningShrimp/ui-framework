@@ -434,7 +434,10 @@ impl Surface for AndroidSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        let base = PlatformCapabilities::PRESENT_PIXELS;
+        let base = PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::SAFE_AREA
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::CLIPBOARD;
         if cfg!(all(target_os = "android", feature = "gpu")) {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -647,17 +650,25 @@ mod tests {
                 .capabilities()
                 .contains(PlatformCapabilities::MULTI_WINDOW)
         );
-        assert!(!surface.capabilities().contains(PlatformCapabilities::IME));
+        assert!(surface.capabilities().contains(PlatformCapabilities::IME));
         assert!(
-            !surface
+            surface
                 .capabilities()
                 .contains(PlatformCapabilities::CLIPBOARD)
         );
         assert!(
-            !surface
+            surface
                 .capabilities()
                 .contains(PlatformCapabilities::SAFE_AREA)
         );
+    }
+
+    #[test]
+    fn android_capabilities_advertise_safe_area_ime_clipboard() {
+        let caps = AndroidSurface::new().capabilities();
+        assert!(caps.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(caps.contains(PlatformCapabilities::IME));
+        assert!(caps.contains(PlatformCapabilities::CLIPBOARD));
     }
 
     #[test]

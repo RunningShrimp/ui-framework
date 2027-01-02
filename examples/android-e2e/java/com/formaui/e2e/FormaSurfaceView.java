@@ -29,6 +29,8 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static final int AX_FLAG_DISABLED = 1 << 1;
     private static final int AX_FLAG_CHECKED = 1 << 2;
     private static final int AX_FLAG_SELECTED = 1 << 4;
+    private static final int MAX_MOTION_POINTERS = 32;
+    private static final int MOTION_ACTION_HOVER = 4;
 
     static {
         System.loadLibrary("forma_android_e2e");
@@ -192,27 +194,101 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        int kind;
-        switch (event.getActionMasked()) {
+        if (event == null) {
+            return false;
+        }
+        int total = event.getPointerCount();
+        if (total <= 0) {
+            return false;
+        }
+        int action = event.getActionMasked();
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
-                kind = 0;
-                break;
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                int idx = event.getActionIndex();
+                return dispatchMotionPointers(event, 0, idx, 1, false);
+            }
             case MotionEvent.ACTION_MOVE:
-                kind = 1;
-                break;
+                return dispatchMotionPointers(
+                        event, 1, 0, Math.min(total, MAX_MOTION_POINTERS), false);
             case MotionEvent.ACTION_UP:
-                kind = 2;
-                break;
+            case MotionEvent.ACTION_POINTER_UP: {
+                int idx = event.getActionIndex();
+                boolean dispatched = dispatchMotionPointers(event, 2, idx, 1, false);
+                if (dispatched && action == MotionEvent.ACTION_UP) {
+                    performClick();
+                }
+                return dispatched;
+            }
             case MotionEvent.ACTION_CANCEL:
-                kind = 3;
-                break;
+                return dispatchMotionPointers(
+                        event, 3, 0, Math.min(total, MAX_MOTION_POINTERS), false);
             default:
                 return super.onTouchEvent(event);
         }
-        nativeOnTouch(kind, event.getX(), event.getY());
-        if (kind == 2) {
-            performClick();
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (event == null) {
+            return false;
         }
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            if (!Float.isFinite(hScroll) || !Float.isFinite(vScroll)) {
+                return false;
+            }
+            nativeOnScroll(event.getX(), event.getY(), hScroll, vScroll, event.getMetaState());
+            return true;
+        }
+        if (action == MotionEvent.ACTION_HOVER_ENTER
+                || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_HOVER_EXIT) {
+            int total = event.getPointerCount();
+            if (total <= 0) {
+                return false;
+            }
+            return dispatchMotionPointers(
+                    event, MOTION_ACTION_HOVER, 0, Math.min(total, MAX_MOTION_POINTERS), true);
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
+    private boolean dispatchMotionPointers(
+            MotionEvent event, int kind, int startIdx, int count, boolean hover) {
+        int total = event.getPointerCount();
+        if (count <= 0 || startIdx < 0 || count > MAX_MOTION_POINTERS || startIdx + count > total) {
+            return false;
+        }
+        int[] pointerIds = new int[count];
+        int[] toolTypes = new int[count];
+        float[] xs = new float[count];
+        float[] ys = new float[count];
+        float[] pressures = new float[count];
+        float[] tilts = new float[count];
+        float[] orientations = new float[count];
+        for (int i = 0; i < count; i++) {
+            int pIdx = startIdx + i;
+            pointerIds[i] = event.getPointerId(pIdx);
+            toolTypes[i] = event.getToolType(pIdx);
+            xs[i] = event.getX(pIdx);
+            ys[i] = event.getY(pIdx);
+            pressures[i] = hover ? 0.0f : event.getPressure(pIdx);
+            tilts[i] = event.getAxisValue(MotionEvent.AXIS_TILT, pIdx);
+            orientations[i] = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pIdx);
+        }
+        nativeOnMotion(
+                kind,
+                pointerIds,
+                toolTypes,
+                xs,
+                ys,
+                pressures,
+                tilts,
+                orientations,
+                event.getMetaState());
         return true;
     }
 
@@ -455,6 +531,18 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native void nativeOnSurfaceDestroyed();
     private static native boolean nativeTick(long frameTimeNanos);
     private static native void nativeOnTouch(int kind, float x, float y);
+    static native void nativeOnMotion(
+            int action,
+            int[] pointerIds,
+            int[] toolTypes,
+            float[] xs,
+            float[] ys,
+            float[] pressures,
+            float[] tilts,
+            float[] orientations,
+            int metaState);
+    static native void nativeOnScroll(
+            float x, float y, float hScroll, float vScroll, int metaState);
     private static native boolean nativeOnKey(int keycode, boolean shift, boolean pressed);
     static native void nativeOnTextInput(String text);
     static native void nativeOnComposition(int phase, String text);

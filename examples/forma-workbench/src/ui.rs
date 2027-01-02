@@ -925,6 +925,46 @@ impl WorkbenchApp {
         self.sync_shell()
     }
 
+    /// Override OS dynamic accent RGBA (e.g. Android Material You) and re-render shell/preview.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_dynamic_accent(&mut self, accent: Option<[u8; 4]>) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.dynamic_accent = accent;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Forward OS reduced-motion preference (`EI-05`) into both preview and shell engines.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.reduced_motion = reduced_motion;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Apply theme mode, reduced-motion, and dynamic accent together in one rebuild/sync pass.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn apply_os_appearance(
+        &mut self,
+        theme: ThemeMode,
+        reduced_motion: bool,
+        dynamic_accent: Option<[u8; 4]>,
+    ) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.theme = theme;
+        addons.reduced_motion = reduced_motion;
+        addons.dynamic_accent = dynamic_accent;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
     /// Switch brand strategy (`NativeFirst` / `BrandAdaptive` / `DtcgJson` / `CustomStyle`).
     ///
     /// # Errors
@@ -1240,17 +1280,43 @@ impl WorkbenchApp {
             }
             let mut scroll_idx = 0usize;
             for item in extended {
-                if let ExtendedEngineInput::Scroll { at, delta, .. } = item {
-                    let consumed = extended_consumed.get(scroll_idx).copied().unwrap_or(false);
-                    scroll_idx += 1;
-                    if !consumed
-                        && delta.dy != 0.0
-                        && let Some(rect) = preview_rect
-                        && point_in_rect(*at, rect)
-                    {
-                        self.preview.wheel(delta.dy)?;
-                        needs_sync = true;
+                match item {
+                    ExtendedEngineInput::PointerEvent {
+                        event_type: forma_kernel::EventType::PointerUp,
+                        sample,
+                        ..
+                    } => {
+                        if let Some(rect) = preview_rect
+                            && point_in_rect(
+                                Point {
+                                    x: sample.x,
+                                    y: sample.y,
+                                },
+                                rect,
+                            )
+                            && rect.width > 1.0
+                            && rect.height > 1.0
+                        {
+                            let (pw, ph) = self.preview.dimensions();
+                            let local_x = ((sample.x - rect.x) / rect.width) * pw as f32;
+                            let local_y = ((sample.y - rect.y) / rect.height) * ph as f32;
+                            self.preview.click(local_x, local_y)?;
+                            needs_sync = true;
+                        }
                     }
+                    ExtendedEngineInput::Scroll { at, delta, .. } => {
+                        let consumed = extended_consumed.get(scroll_idx).copied().unwrap_or(false);
+                        scroll_idx += 1;
+                        if !consumed
+                            && delta.dy != 0.0
+                            && let Some(rect) = preview_rect
+                            && point_in_rect(*at, rect)
+                        {
+                            self.preview.wheel(delta.dy)?;
+                            needs_sync = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
