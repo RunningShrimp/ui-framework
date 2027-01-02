@@ -651,6 +651,76 @@ pub fn win32_shell_capabilities(
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` (`0x8007_04C7`).
 pub const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
 
+/// Maximum encoded icon bytes accepted for Win32 custom tray `HICON` decoding (1 MiB).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub const MAX_TRAY_ICON_BYTES: usize = 1_048_576;
+
+/// Win32 `FVIRTKEY` accelerator flag (compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub const WIN32_FVIRTKEY: u8 = 0x01;
+/// Win32 `FSHIFT` accelerator flag (compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub const WIN32_FSHIFT: u8 = 0x04;
+/// Win32 `FCONTROL` accelerator flag (compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub const WIN32_FCONTROL: u8 = 0x08;
+/// Win32 `FALT` accelerator flag (compile-time asserted in `ffi.rs`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub const WIN32_FALT: u8 = 0x10;
+
+/// Supported encoded image format for Win32 custom tray icon bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayIconFormat {
+    /// PNG bytes decoded natively by `CreateIconFromResourceEx` (Vista+).
+    Png,
+}
+
+/// Pure-safe accelerator table entry mirroring Win32 `ACCEL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Win32AccelEntry {
+    /// `FVIRTKEY` | optional `FSHIFT`/`FCONTROL`/`FALT`.
+    pub f_virt: u8,
+    /// Virtual-key code (`VK_*`).
+    pub key: u16,
+    /// Non-zero menu command ID matching `Win32TrayMenuItem::command_id`.
+    pub cmd: u16,
+}
+
+/// Normalized Win32 tray popup menu entry built from [`crate::shell::TrayMenuItem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Win32TrayMenuItem {
+    /// Caller-assigned stable item identifier echoed in [`crate::shell::ShellEvent::MenuItemTriggered`].
+    pub id: u64,
+    /// 1-based `u16`-safe Win32 command ID (`0` for separators).
+    pub command_id: u32,
+    /// Escaped label with optional `\t<Shortcut>` suffix.
+    pub label: String,
+    /// Whether the menu item is enabled.
+    pub enabled: bool,
+    /// Whether this entry renders as `MF_SEPARATOR`.
+    pub separator: bool,
+    /// Optional parsed `ACCEL` binding for enabled non-separator items.
+    pub accel: Option<Win32AccelEntry>,
+}
+
+/// Result of a live Win32 UIA `IRawElementProviderSimple` + `IInvokeProvider::Invoke` probe.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Win32UiaProbeResult {
+    /// Whether `SendMessageW(hwnd, WM_GETOBJECT, 0, UiaRootObjectId)` returned non-zero.
+    pub wm_getobject_nonzero: bool,
+    /// `UIA_NamePropertyId` string value.
+    pub name: String,
+    /// `UIA_ControlTypePropertyId` integer value.
+    pub control_type_id: i32,
+    /// `UIA_IsEnabledPropertyId` boolean value.
+    pub is_enabled: bool,
+    /// `UIA_HasKeyboardFocusPropertyId` boolean value.
+    pub has_keyboard_focus: bool,
+    /// `HRESULT` returned by `IInvokeProvider::Invoke`.
+    pub invoke_hr: i32,
+}
+
 /// Win32 `S_OK` (`0x0000_0000`, compile-time asserted against `windows-sys` in `ffi.rs`).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) const WIN32_S_OK: i32 = 0;
@@ -703,21 +773,54 @@ pub(crate) fn replace_retained_sink_slot<T: Copy>(
     Ok(())
 }
 
+/// Returns `true` iff `CoInitializeEx` acquired a COM apartment reference that must be
+/// balanced with `CoUninitialize` (`S_OK` or `S_FALSE`; never `RPC_E_CHANGED_MODE`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub(crate) const fn should_balance_com_init(hr: i32) -> bool {
+    should_ro_uninitialize(hr)
+}
+
+/// Build a single `COMDLG_FILTERSPEC` name/pattern pair for `IFileOpenDialog::SetFileTypes`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn build_open_dialog_filter_specs(extensions: &[String]) -> Option<(String, String)> {
+    let patterns: Vec<String> = extensions
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').replace('\0', ""))
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| format!("*.{ext}"))
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+    Some(("Allowed Files".to_owned(), patterns.join(";")))
+}
+
 /// Distinguish user cancel (`Ok(false)`) from COM failure (`Err`) and selection (`Ok(true)`).
 ///
 /// # Errors
 /// Returns [`FormaError::InvalidOperation`] for any negative `HRESULT` other than
 /// [`HRESULT_ERROR_CANCELLED`].
-pub fn map_save_dialog_show_hresult(hr: i32) -> Result<bool, FormaError> {
+pub fn map_file_dialog_show_hresult(dialog_name: &str, hr: i32) -> Result<bool, FormaError> {
     if hr >= 0 {
         Ok(true)
     } else if hr == HRESULT_ERROR_CANCELLED {
         Ok(false)
     } else {
         Err(FormaError::InvalidOperation {
-            reason: format!("IFileSaveDialog::Show failed (hr=0x{:08x})", hr as u32),
+            reason: format!("{dialog_name}::Show failed (hr=0x{:08x})", hr as u32),
         })
     }
+}
+
+/// Distinguish user cancel (`Ok(false)`) from COM failure (`Err`) and selection (`Ok(true)`).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] for any negative `HRESULT` other than
+/// [`HRESULT_ERROR_CANCELLED`].
+pub fn map_save_dialog_show_hresult(hr: i32) -> Result<bool, FormaError> {
+    map_file_dialog_show_hresult("IFileSaveDialog", hr)
 }
 
 /// Decoded Win32 `NOTIFYICON_VERSION_4` tray callback event kind.
@@ -1135,6 +1238,141 @@ pub const fn take_ime_end_should_cancel(ime_committed: &mut bool) -> bool {
     !committed
 }
 
+/// Validate owner `hwnd != 0` before parsing a Win32 global hotkey shortcut.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `hwnd == 0` or `shortcut` is unsupported.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn validate_win32_hotkey_hwnd(hwnd: isize, shortcut: &str) -> Result<(u32, u32), FormaError> {
+    if hwnd == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "RegisterHotKey requires a valid owner window (hwnd == 0) for `{shortcut}`"
+            ),
+        });
+    }
+    parse_win32_hotkey(shortcut).ok_or_else(|| FormaError::InvalidOperation {
+        reason: format!("unsupported Win32 hotkey shortcut `{shortcut}`"),
+    })
+}
+
+/// Validate optional custom tray icon bytes without panicking on empty, corrupt, or oversized input.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn validate_tray_icon_bytes(bytes: &[u8]) -> Option<TrayIconFormat> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < PNG_MAGIC.len() || bytes.len() > MAX_TRAY_ICON_BYTES {
+        return None;
+    }
+    bytes.starts_with(PNG_MAGIC).then_some(TrayIconFormat::Png)
+}
+
+/// Parse an ASCII shortcut into a Win32 `ACCEL` entry (`MOD_WIN` is rejected as unsupported by `ACCEL`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn parse_win32_accel(shortcut: &str, cmd: u16) -> Option<Win32AccelEntry> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    if cmd == 0 {
+        return None;
+    }
+    let (mods, vk) = parse_win32_hotkey(shortcut)?;
+    if (mods & MOD_WIN) != 0 {
+        return None;
+    }
+    let mut f_virt = WIN32_FVIRTKEY;
+    if (mods & MOD_SHIFT) != 0 {
+        f_virt |= WIN32_FSHIFT;
+    }
+    if (mods & MOD_CONTROL) != 0 {
+        f_virt |= WIN32_FCONTROL;
+    }
+    if (mods & MOD_ALT) != 0 {
+        f_virt |= WIN32_FALT;
+    }
+    Some(Win32AccelEntry {
+        f_virt,
+        key: u16::try_from(vk).ok()?,
+        cmd,
+    })
+}
+
+/// Build escaped `\t<Accel>` tray menu entries and matching `ACCEL` descriptors.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub fn build_win32_tray_menu_items(
+    items: &[crate::shell::TrayMenuItem],
+) -> (Vec<Win32TrayMenuItem>, Vec<Win32AccelEntry>) {
+    let mut out_items = Vec::with_capacity(items.len());
+    let mut accels = Vec::new();
+    let mut next_cmd: u16 = 1;
+    for item in items {
+        if item.separator {
+            out_items.push(Win32TrayMenuItem {
+                id: item.id,
+                command_id: 0,
+                label: String::new(),
+                enabled: false,
+                separator: true,
+                accel: None,
+            });
+            continue;
+        }
+        if next_cmd == 0 {
+            // Exhausted u16 command IDs (`1..=u16::MAX`).
+            break;
+        }
+        let cmd = next_cmd;
+        next_cmd = next_cmd.wrapping_add(1);
+        let label = format_menu_label(&item.label, item.shortcut.as_deref());
+        let accel = if item.enabled {
+            item.shortcut
+                .as_deref()
+                .and_then(|s| parse_win32_accel(s, cmd))
+        } else {
+            None
+        };
+        if let Some(entry) = accel {
+            accels.push(entry);
+        }
+        out_items.push(Win32TrayMenuItem {
+            id: item.id,
+            command_id: u32::from(cmd),
+            label,
+            enabled: item.enabled,
+            separator: false,
+            accel,
+        });
+    }
+    (out_items, accels)
+}
+
+/// Compute `DwmExtendFrameIntoClientArea` margins matching `backdrop`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use]
+pub const fn dwm_backdrop_margins(backdrop: NativeBackdrop) -> (i32, i32, i32, i32) {
+    match backdrop {
+        NativeBackdrop::None => (0, 0, 0, 0),
+        NativeBackdrop::Mica | NativeBackdrop::Acrylic => (-1, -1, -1, -1),
+    }
+}
+
+/// Convert a DWM `HRESULT` into `Result<(), FormaError>` without swallowing failures.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `hr < 0`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn check_dwm_hresult(op: &str, hr: i32) -> Result<(), FormaError> {
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("{op} failed: 0x{hr:08X}"),
+        });
+    }
+    Ok(())
+}
+
 /// 将 [`NativeBackdrop`] 映射为 Windows 11 `DWM_SYSTEMBACKDROP_TYPE` 枚举值。
 #[must_use]
 pub const fn dwm_backdrop_value(backdrop: NativeBackdrop) -> i32 {
@@ -1255,6 +1493,87 @@ pub(crate) fn resolve_ime_cursor_rect(
     hwnd: isize,
 ) -> Option<ImeCursorRect> {
     rects.get(&hwnd).copied().or(default_rect)
+}
+
+/// Compute logical `(left, top, right, bottom)` bounds for TSF `GetTextExt` from the active
+/// layout/caret rectangle and UTF-16 buffer length instead of returning a hardcoded 1px box.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn compute_tsf_text_ext_logical(
+    rect: ImeCursorRect,
+    acp_start: i32,
+    acp_end: i32,
+    text_len_units: usize,
+) -> Option<(f32, f32, f32, f32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    let width = rect.width.max(1.0);
+    let top = rect.y;
+    let bottom = rect.y + rect.height;
+    if !bottom.is_finite() || !(rect.x + width).is_finite() {
+        return None;
+    }
+    if text_len_units == 0 {
+        return Some((rect.x, top, rect.x + width, bottom));
+    }
+    let len_i32 = text_len_units.min(i32::MAX as usize) as i32;
+    let start = acp_start.clamp(0, len_i32);
+    let end = acp_end.clamp(start, len_i32);
+    let len_f = len_i32 as f32;
+    let unit_w = (width / len_f).max(1.0);
+    if end > start {
+        let left = rect.x + width * (start as f32 / len_f);
+        let right = (rect.x + width * (end as f32 / len_f)).max(left + 1.0);
+        Some((left, top, right, bottom))
+    } else {
+        let left = rect.x + width * (start as f32 / len_f);
+        let right = (left + unit_w).min(rect.x + width).max(left + 1.0);
+        Some((left, top, right, bottom))
+    }
+}
+
+/// Map a logical client-area point `(logical_x, logical_y)` to a UTF-16 character index for TSF
+/// `GetACPFromPoint` using the active layout/caret rectangle and text length.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn compute_tsf_acp_from_point_logical(
+    rect: ImeCursorRect,
+    logical_x: f32,
+    logical_y: f32,
+    text_len_units: usize,
+) -> Option<i32> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !logical_x.is_finite()
+        || !logical_y.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    if text_len_units == 0 {
+        return Some(0);
+    }
+    let len_i32 = text_len_units.min(i32::MAX as usize) as i32;
+    if logical_y < rect.y {
+        return Some(0);
+    }
+    if logical_y > rect.y + rect.height {
+        return Some(len_i32);
+    }
+    let progress = ((logical_x - rect.x) / rect.width).clamp(0.0, 1.0);
+    let acp = (progress * len_i32 as f32)
+        .round()
+        .clamp(0.0, len_i32 as f32) as i32;
+    Some(acp)
 }
 
 /// 将 IME 光标矩形解析为候选窗左上角锚点 `(x, y + height)`;任一分量非有限时返回 `None`。
@@ -2481,5 +2800,176 @@ mod tests {
             vec!["add_ref:20".to_owned(), "release_unlocked:20".to_owned()]
         );
         assert_eq!(*slot.borrow(), Some(20));
+    }
+
+    #[test]
+    fn win32_dialog_ifileopendialog() {
+        assert_eq!(
+            build_open_dialog_filter_specs(&[".rs".to_owned(), "toml".to_owned(), String::new()]),
+            Some(("Allowed Files".to_owned(), "*.rs;*.toml".to_owned()))
+        );
+        assert_eq!(build_open_dialog_filter_specs(&[]), None);
+        assert_eq!(
+            build_open_dialog_filter_specs(&["rs\0bad".to_owned()]),
+            Some(("Allowed Files".to_owned(), "*.rsbad".to_owned()))
+        );
+        assert!(map_file_dialog_show_hresult("IFileOpenDialog", WIN32_S_OK).unwrap());
+        assert!(!map_file_dialog_show_hresult("IFileOpenDialog", HRESULT_ERROR_CANCELLED).unwrap());
+        let err = map_file_dialog_show_hresult("IFileOpenDialog", WIN32_E_FAIL)
+            .expect_err("non-cancel negative HRESULT must error");
+        assert!(matches!(
+            err,
+            FormaError::InvalidOperation { ref reason } if reason.contains("IFileOpenDialog::Show")
+        ));
+        assert!(should_balance_com_init(WIN32_S_OK));
+        assert!(should_balance_com_init(WIN32_S_FALSE));
+        assert!(!should_balance_com_init(WIN32_RPC_E_CHANGED_MODE));
+        assert!(!should_balance_com_init(WIN32_E_FAIL));
+    }
+
+    #[test]
+    fn win32_dwm_backdrop_error() {
+        assert_eq!(dwm_backdrop_margins(NativeBackdrop::None), (0, 0, 0, 0));
+        assert_eq!(dwm_backdrop_margins(NativeBackdrop::Mica), (-1, -1, -1, -1));
+        assert_eq!(
+            dwm_backdrop_margins(NativeBackdrop::Acrylic),
+            (-1, -1, -1, -1)
+        );
+        assert!(check_dwm_hresult("DwmExtendFrameIntoClientArea", WIN32_S_OK).is_ok());
+        let err = check_dwm_hresult("DwmExtendFrameIntoClientArea", WIN32_E_FAIL)
+            .expect_err("DWM failure must propagate Err");
+        assert!(matches!(
+            err,
+            FormaError::InvalidOperation { ref reason }
+                if reason.contains("DwmExtendFrameIntoClientArea")
+        ));
+    }
+
+    #[test]
+    fn win32_tray_hotkey_guard() {
+        assert!(matches!(
+            validate_win32_hotkey_hwnd(0, "Ctrl+K"),
+            Err(FormaError::InvalidOperation { ref reason }) if reason.contains("hwnd == 0")
+        ));
+        assert!(validate_win32_hotkey_hwnd(0x1001, "Ctrl+Shift+P").is_ok());
+        assert!(validate_win32_hotkey_hwnd(0x1001, "NotAKey").is_err());
+
+        // PNG magic + minimal length passes; corrupt, empty, and oversized reject cleanly.
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        assert_eq!(validate_tray_icon_bytes(&png), Some(TrayIconFormat::Png));
+        assert_eq!(validate_tray_icon_bytes(&[]), None);
+        assert_eq!(validate_tray_icon_bytes(&[0xDE, 0xAD, 0xBE, 0xEF]), None);
+        let oversized = vec![0u8; MAX_TRAY_ICON_BYTES + 1];
+        assert_eq!(validate_tray_icon_bytes(&oversized), None);
+
+        let items = vec![
+            crate::shell::TrayMenuItem {
+                id: 10,
+                label: "Save & Exit".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: Some("Ctrl+Shift+Q".to_owned()),
+            },
+            crate::shell::TrayMenuItem {
+                id: 20,
+                label: "Ignored".to_owned(),
+                enabled: true,
+                separator: true,
+                shortcut: Some("Ctrl+X".to_owned()),
+            },
+            crate::shell::TrayMenuItem {
+                id: 30,
+                label: "Disabled".to_owned(),
+                enabled: false,
+                separator: false,
+                shortcut: Some("Ctrl+D".to_owned()),
+            },
+            crate::shell::TrayMenuItem {
+                id: 40,
+                label: "WinKey".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: Some("Win+K".to_owned()),
+            },
+        ];
+        let (menu_items, accels) = build_win32_tray_menu_items(&items);
+        assert_eq!(menu_items.len(), 4);
+        assert_eq!(menu_items[0].label, "Save && Exit\tCtrl+Shift+Q");
+        assert_eq!(menu_items[0].command_id, 1);
+        assert!(menu_items[1].separator);
+        assert_eq!(menu_items[1].command_id, 0);
+        assert!(!menu_items[2].enabled);
+        assert_eq!(menu_items[3].accel, None);
+        assert_eq!(accels.len(), 1);
+        assert_eq!(
+            accels[0],
+            Win32AccelEntry {
+                f_virt: WIN32_FVIRTKEY | WIN32_FCONTROL | WIN32_FSHIFT,
+                key: b'Q' as u16,
+                cmd: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn win32_tsf_geometry() {
+        let rect = ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 24.0,
+        };
+        let (left, top, right, bottom) =
+            compute_tsf_text_ext_logical(rect, 0, 4, 4).expect("full span ext");
+        assert!((left - 10.0).abs() < 0.01);
+        assert!((top - 20.0).abs() < 0.01);
+        assert!((right - 130.0).abs() < 0.01, "must not collapse to 1px");
+        assert!((bottom - 44.0).abs() < 0.01);
+
+        let (sub_l, _, sub_r, _) =
+            compute_tsf_text_ext_logical(rect, 1, 3, 4).expect("sub-span ext");
+        assert!((sub_l - 40.0).abs() < 0.01);
+        assert!((sub_r - 100.0).abs() < 0.01);
+
+        let (caret_l, _, caret_r, _) =
+            compute_tsf_text_ext_logical(rect, 2, 2, 4).expect("caret ext");
+        assert!((caret_l - 70.0).abs() < 0.01);
+        assert!((caret_r - 100.0).abs() < 0.01);
+
+        assert_eq!(
+            compute_tsf_text_ext_logical(
+                ImeCursorRect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                0,
+                1,
+                1
+            ),
+            None
+        );
+
+        assert_eq!(
+            compute_tsf_acp_from_point_logical(rect, 5.0, 30.0, 4),
+            Some(0)
+        );
+        assert_eq!(
+            compute_tsf_acp_from_point_logical(rect, 70.0, 30.0, 4),
+            Some(2)
+        );
+        assert_eq!(
+            compute_tsf_acp_from_point_logical(rect, 200.0, 30.0, 4),
+            Some(4)
+        );
+        assert_eq!(
+            compute_tsf_acp_from_point_logical(rect, 70.0, 5.0, 4),
+            Some(0)
+        );
+        assert_eq!(
+            compute_tsf_acp_from_point_logical(rect, 70.0, 80.0, 4),
+            Some(4)
+        );
     }
 }

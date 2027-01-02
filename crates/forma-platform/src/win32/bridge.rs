@@ -95,6 +95,7 @@ pub struct Win32ShellBridge {
     high_contrast: AtomicBool,
     reduced_motion: AtomicBool,
     pending_cursor: Mutex<Option<CursorIcon>>,
+    pending_shell_errors: Mutex<VecDeque<FormaError>>,
 }
 
 impl Default for Win32ShellBridge {
@@ -120,6 +121,7 @@ impl Default for Win32ShellBridge {
             high_contrast: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(false),
             pending_cursor: Mutex::default(),
+            pending_shell_errors: Mutex::default(),
         }
     }
 }
@@ -144,11 +146,15 @@ impl Win32ShellBridge {
         if let Some(id) = target {
             self.active_hwnd
                 .store(surface.handle(id).unwrap_or(0), Ordering::Relaxed);
-            if let Some(spec) = self.take_window_chrome() {
-                let _ = crate::shell::OsShell::apply_window_chrome(surface, id, &spec);
+            if let Some(spec) = self.take_window_chrome()
+                && let Err(err) = crate::shell::OsShell::apply_window_chrome(surface, id, &spec)
+            {
+                self.push_shell_error(err);
             }
             for (_region, _radius, material) in self.take_backdrops() {
-                let _ = surface.set_backdrop(id, material);
+                if let Err(err) = surface.set_backdrop(id, material) {
+                    self.push_shell_error(err);
+                }
             }
             if let Some(tree) = self.take_last_menu() {
                 let _ = surface.apply_menu(id, &tree);
@@ -273,6 +279,21 @@ impl Win32ShellBridge {
     #[must_use]
     pub fn take_accesskit_dropped(&self) -> u64 {
         self.dropped_accesskit_updates.swap(0, Ordering::Relaxed)
+    }
+
+    /// 排空 `drain_into` 期间记录的壳层/DWM 错误(FIFO,容量 256),避免静默吞错。
+    #[must_use]
+    pub fn take_shell_errors(&self) -> Vec<FormaError> {
+        self.pending_shell_errors
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn push_shell_error(&self, err: FormaError) {
+        if let Ok(mut q) = self.pending_shell_errors.lock() {
+            push_bounded_fifo(&mut q, err, MAX_ENV_EVENT_QUEUE);
+        }
     }
 
     /// 取走最近一次更新的 IME 光标矩形。

@@ -434,7 +434,8 @@ fn run_live_ax_bridge_tcp_unix_pipe_e2e() {
 
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "macos"
+    target_os = "macos",
+    target_os = "windows"
 ))]
 fn pack_node(node: forma_kernel::NodeId) -> u64 {
     (u64::from(node.index) << 32) | u64::from(node.generation)
@@ -948,6 +949,82 @@ fn run_macos_nsaccessibility_live_e2e() {
     ax_probe_voiceover_and_parent_cycle(mtm).expect("ax_probe_voiceover_and_parent_cycle");
 }
 
+#[cfg(target_os = "windows")]
+fn run_windows_uia_live_e2e() {
+    use forma_kernel::{ColorRole, ReactiveGraph, Role};
+    use forma_platform::win32::Win32Surface;
+    use forma_runtime::{AxAction, FrameEngine, Size, Surface, WindowSpec};
+    use forma_rust_dsl::{Button, Direction, Element, Text, View, mount, sync_semantics};
+
+    let mut surface = Win32Surface::new().expect("init Win32Surface");
+    let win_id = surface
+        .open(&WindowSpec {
+            title: String::from("live-ax-e2e"),
+            width: 640,
+            height: 480,
+            scale_factor: 1.0,
+        })
+        .expect("open Win32Surface window");
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 640.0,
+        height: 480.0,
+    });
+    let root_view = Element::new(Role::Generic, "e2e-root")
+        .direction(Direction::Column)
+        .with_gap(12.0)
+        .padding(16.0)
+        .fill_role(ColorRole::Background)
+        .push(Text::title("Live App").color_role(ColorRole::Text))
+        .push(
+            Button::new("Save Changes")
+                .to_element()
+                .width(160.0)
+                .height(48.0),
+        );
+    let mounted = mount(&mut engine, None, &View::Element(root_view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    let btn_node = engine
+        .ax()
+        .entries()
+        .find(|(_, entry)| entry.role == Role::Button && entry.name == "Save Changes")
+        .map(|(node, _)| node)
+        .expect("Save Changes button registered");
+    engine.set_focus(Some(btn_node)).unwrap();
+    engine.tick(&graph, mounted.root).unwrap();
+    let serialized = engine
+        .take_encoded_ax_update()
+        .expect("encoded AccessKit v4 tree update");
+    surface
+        .apply_accesskit(&serialized)
+        .expect("apply_accesskit");
+
+    let probe = surface
+        .probe_uia_simple_and_invoke(win_id)
+        .expect("probe IRawElementProviderSimple + IInvokeProvider");
+    assert!(
+        probe.wm_getobject_nonzero,
+        "WM_GETOBJECT must return non-zero UIA provider token"
+    );
+    assert_eq!(probe.name, "Save Changes");
+    assert_eq!(probe.control_type_id, 50000);
+    assert!(probe.is_enabled);
+    assert_eq!(
+        probe.invoke_hr, 0,
+        "IInvokeProvider::Invoke must return S_OK"
+    );
+
+    surface.pump_os();
+    let packed = pack_node(btn_node);
+    assert_eq!(
+        surface.take_semantic_actions(&[packed]),
+        vec![(btn_node, AxAction::Press)]
+    );
+
+    surface.close(win_id).expect("close Win32Surface window");
+}
+
 fn main() {
     let mut nocapture = false;
     for arg in std::env::args().skip(1) {
@@ -977,6 +1054,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         run_macos_nsaccessibility_live_e2e();
+        passed += 1;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        run_windows_uia_live_e2e();
         passed += 1;
     }
 

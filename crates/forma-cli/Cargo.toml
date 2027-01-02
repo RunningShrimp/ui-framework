@@ -35,6 +35,9 @@ forma-platform = { version = "0.1.0", path = "../forma-platform", default-featur
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
 
+[target.'cfg(windows)'.dev-dependencies]
+forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
+
 [[test]]
 name = "live_ax_attach_e2e"
 harness = false

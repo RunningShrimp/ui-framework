@@ -66,8 +66,11 @@ pub struct Win32Surface {
     file_dialog_authorized: bool,
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
     tray_items: BTreeMap<u64, (isize, u32)>,
+    tray_menu_item_ids: BTreeMap<(u64, u32), u64>,
     hotkey_items: BTreeMap<u64, (isize, i32)>,
     pending_hotkey_triggers: VecDeque<u64>,
+    pending_tray_events: VecDeque<crate::win32::decode::Win32TrayEvent>,
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     next_shell_id: u64,
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
@@ -107,8 +110,11 @@ impl Default for Win32Surface {
             file_dialog_authorized: false,
             drag_trackers: BTreeMap::new(),
             tray_items: BTreeMap::new(),
+            tray_menu_item_ids: BTreeMap::new(),
             hotkey_items: BTreeMap::new(),
             pending_hotkey_triggers: VecDeque::new(),
+            pending_tray_events: VecDeque::new(),
+            pending_shell_events: VecDeque::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -182,6 +188,7 @@ impl Win32Surface {
             .collect();
         for id in tray_ids {
             if let Some((owner, uid)) = self.tray_items.remove(&id) {
+                self.tray_menu_item_ids.retain(|&(tid, _), _| tid != id);
                 let _ = ffi::remove_tray_icon(owner, uid);
             }
         }
@@ -483,14 +490,7 @@ impl Win32Surface {
         ffi::open_file_dialog(hwnd, req)
     }
 
-    /// 排空平台层消息,完成翻译并缓存。
-    pub fn pump_os(&mut self) {
-        for raw in ffi::pump() {
-            self.translate(raw);
-        }
-        for ev in ffi::drain_env_events() {
-            push_bounded_fifo(&mut self.env_events, ev, MAX_ENV_EVENT_QUEUE);
-        }
+    fn drain_ffi_shell_events(&mut self) {
         for hkid in ffi::drain_hotkey_events() {
             if let Some((&logical_id, _)) =
                 self.hotkey_items.iter().find(|(_, (_, id))| *id == hkid)
@@ -500,8 +500,55 @@ impl Win32Surface {
                     logical_id,
                     MAX_ENV_EVENT_QUEUE,
                 );
+                push_bounded_fifo(
+                    &mut self.pending_shell_events,
+                    crate::shell::ShellEvent::GlobalHotkeyTriggered {
+                        hotkey_id: logical_id,
+                    },
+                    MAX_ENV_EVENT_QUEUE,
+                );
             }
         }
+        for ev in ffi::drain_tray_events() {
+            push_bounded_fifo(&mut self.pending_tray_events, ev, MAX_ENV_EVENT_QUEUE);
+            let mapped = match ev {
+                crate::win32::decode::Win32TrayEvent::Activated { uid } => self
+                    .tray_items
+                    .iter()
+                    .find(|(_, (_, u))| *u == uid)
+                    .map(|(&tray_id, _)| crate::shell::ShellEvent::TrayActivated { tray_id }),
+                crate::win32::decode::Win32TrayEvent::MenuCommand { uid, command_id } => self
+                    .tray_items
+                    .iter()
+                    .find(|(_, (_, u))| *u == uid)
+                    .map(|(&tray_id, _)| {
+                        let item_id = self
+                            .tray_menu_item_ids
+                            .get(&(tray_id, command_id))
+                            .copied()
+                            .unwrap_or_else(|| u64::from(command_id));
+                        crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id }
+                    }),
+            };
+            if let Some(shell_ev) = mapped {
+                push_bounded_fifo(
+                    &mut self.pending_shell_events,
+                    shell_ev,
+                    MAX_ENV_EVENT_QUEUE,
+                );
+            }
+        }
+    }
+
+    /// 排空平台层消息,完成翻译并缓存。
+    pub fn pump_os(&mut self) {
+        for raw in ffi::pump() {
+            self.translate(raw);
+        }
+        for ev in ffi::drain_env_events() {
+            push_bounded_fifo(&mut self.env_events, ev, MAX_ENV_EVENT_QUEUE);
+        }
+        self.drain_ffi_shell_events();
     }
 
     /// 取走自上次调用以来的平台事件(供宿主转换成 `EngineInput`)。
@@ -858,7 +905,7 @@ impl crate::shell::OsShell for Win32Surface {
         let _ = self.core.set_title_checked(window, &spec.title, "Win32")?;
         ffi::set_title(hwnd, &spec.title);
         ffi::apply_window_chrome_cache(hwnd, spec);
-        let _ = self.set_backdrop(window, spec.backdrop);
+        self.set_backdrop(window, spec.backdrop)?;
         Ok(())
     }
 
@@ -912,8 +959,19 @@ impl crate::shell::OsShell for Win32Surface {
         self.next_shell_id = self.next_shell_id.saturating_add(1);
         // `NOTIFYICON_VERSION_4` delivers `uID` in `HIWORD(lparam)` (16-bit max 65,535 active IDs).
         let uid = (id & 0xFFFF) as u32;
-        ffi::create_tray_icon(hwnd, uid, &spec.tooltip)?;
+        ffi::create_tray_icon(hwnd, uid, &spec.tooltip, spec.icon.as_deref())?;
         self.tray_items.insert(id, (hwnd, uid));
+        if !spec.menu.is_empty() {
+            let (menu_items, accels) =
+                crate::win32::decode::build_win32_tray_menu_items(&spec.menu);
+            for item in &menu_items {
+                if !item.separator {
+                    self.tray_menu_item_ids
+                        .insert((id, item.command_id), item.id);
+                }
+            }
+            ffi::set_tray_menu_items(hwnd, uid, menu_items, accels);
+        }
         Ok(crate::shell::TrayHandle::new(
             id,
             Some(std::sync::Arc::clone(&self.pending_tray_removals)),
@@ -922,6 +980,7 @@ impl crate::shell::OsShell for Win32Surface {
 
     fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
         let id = handle.id();
+        self.tray_menu_item_ids.retain(|&(tid, _), _| tid != id);
         if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
             ffi::remove_tray_icon(hwnd, uid)?;
         }
@@ -934,9 +993,8 @@ impl crate::shell::OsShell for Win32Surface {
         spec: &crate::shell::GlobalHotkeySpec,
     ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
         spec.validate()?;
-        // Note: when no window is open (`hwnd == 0`), Windows delivers `WM_HOTKEY` as a thread
-        // message (`msg.hwnd == null`); `ffi::pump()` dispatches via `DispatchMessageW`, so
-        // `hwnd = 0` hotkeys are only delivered through `wnd_proc` once an owner window exists.
+        // Reject `hwnd == 0` via `ffi::register_global_hotkey` because thread-queue `WM_HOTKEY`
+        // messages are never routed to `wnd_proc` without a live owner window.
         let hwnd = self
             .first_open_window()
             .and_then(|w| self.handle(w))
@@ -1016,9 +1074,24 @@ impl crate::shell::OsShell for Win32Surface {
         let _hwnd = self.core.open_handle(window, "Win32")?;
         ffi::start_drag(payload)
     }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.drain_ffi_shell_events();
+        self.pending_shell_events.drain(..).collect()
+    }
 }
 
 impl Win32Surface {
+    /// Non-blocking live UIA `IRawElementProviderSimple` + `IInvokeProvider::Invoke` probe (`PG-09`).
+    #[doc(hidden)]
+    pub fn probe_uia_simple_and_invoke(
+        &self,
+        window: WindowId,
+    ) -> Result<crate::win32::decode::Win32UiaProbeResult, FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::probe_uia_simple_and_invoke(hwnd)
+    }
+
     /// Non-blocking outbound COM DnD probe for `tests/win32_clipboard.rs` (`SPEC-V5-06-R4`).
     #[doc(hidden)]
     pub fn probe_outbound_drag_object(
@@ -1047,7 +1120,8 @@ impl Win32Surface {
 
     /// Take queued tray activation and context-menu command events.
     pub fn take_tray_events(&mut self) -> Vec<crate::win32::decode::Win32TrayEvent> {
-        ffi::drain_tray_events()
+        self.drain_ffi_shell_events();
+        self.pending_tray_events.drain(..).collect()
     }
 }
 
@@ -1944,5 +2018,80 @@ mod tests {
         let _ = surface.poll();
         let ts = surface.last_vsync_ns();
         assert!(ts.is_none_or(|v| v > 0));
+    }
+
+    #[test]
+    fn win32_dwm_backdrop_error_propagates_from_chrome_and_bridge() {
+        use crate::shell::OsShell;
+
+        let mut surface = Win32Surface::default();
+        let spec = WindowSpec::new("dwm-err", 120, 80);
+        // Invalid HWND 0 causes `DwmExtendFrameIntoClientArea` to fail with a negative HRESULT.
+        let id = surface.core.insert_window(0, &spec, true);
+        let chrome = forma_kernel::WindowChromeSpec {
+            backdrop: NativeBackdrop::Mica,
+            ..forma_kernel::WindowChromeSpec::with_title("dwm-err")
+        };
+        let err = surface
+            .apply_window_chrome(id, &chrome)
+            .expect_err("apply_window_chrome must propagate DWM failure");
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+
+        let bridge = crate::win32::Win32ShellBridge::default();
+        bridge.set_active_window(Some(id));
+        forma_kernel::OsShellBridge::attach_compositor_backdrop(
+            &bridge,
+            forma_kernel::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            8.0,
+            NativeBackdrop::Acrylic,
+        );
+        bridge.drain_into(&mut surface);
+        let recorded = bridge.take_shell_errors();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "bridge must record DWM failure: {recorded:?}"
+        );
+        assert!(bridge.take_shell_errors().is_empty());
+    }
+
+    #[test]
+    fn win32_tray_hotkey_guard_rejects_zero_hwnd_and_drains_shell_events() {
+        use crate::shell::{GlobalHotkeySpec, OsShell, ShellEvent as OsShellEvent};
+
+        let mut surface = Win32Surface::default();
+        assert!(matches!(
+            ffi::register_global_hotkey(0, 1, "Ctrl+K"),
+            Err(FormaError::InvalidOperation { ref reason }) if reason.contains("hwnd == 0")
+        ));
+        assert!(matches!(
+            surface.register_global_hotkey(&GlobalHotkeySpec {
+                shortcut: "Ctrl+K".to_owned(),
+            }),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Synthetic tray + menu item mapping routed through `OsShell::drain_shell_events()`.
+        surface.tray_items.insert(7, (0x1234, 7));
+        surface.tray_menu_item_ids.insert((7, 1), 99);
+        surface.hotkey_items.insert(11, (0x1234, 11));
+        ffi::push_tray_and_hotkey_events_for_test(7, 1, 11);
+        let drained = surface.drain_shell_events();
+        assert_eq!(
+            drained,
+            vec![
+                OsShellEvent::GlobalHotkeyTriggered { hotkey_id: 11 },
+                OsShellEvent::TrayActivated { tray_id: 7 },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id: 7,
+                    item_id: 99,
+                },
+            ]
+        );
+        assert!(surface.drain_shell_events().is_empty());
     }
 }
