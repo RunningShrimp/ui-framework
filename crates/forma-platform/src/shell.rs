@@ -28,13 +28,59 @@ fn invalid(reason: impl Into<String>) -> FormaError {
     }
 }
 
-/// System tray item creation specification (`SPEC-V4-04-R5`).
+/// System tray context menu entry specification (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayMenuItem {
+    /// Stable caller-assigned menu item identifier echoed in [`ShellEvent::MenuItemTriggered`].
+    pub id: u64,
+    /// Display label (ignored when `separator` is `true`).
+    pub label: String,
+    /// Whether the menu item is interactive.
+    pub enabled: bool,
+    /// Whether this entry renders as a visual separator line.
+    pub separator: bool,
+    /// Optional keyboard shortcut descriptor (e.g. `"Cmd+Q"`).
+    pub shortcut: Option<String>,
+}
+
+/// System tray item creation specification (`SPEC-V4-04-R5`, `SPEC-V6-04-R1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraySpec {
     /// Accessibility / tooltip label.
     pub tooltip: String,
     /// Optional short text title displayed in status bar (e.g. macOS menu bar).
     pub title: Option<String>,
+    /// Optional encoded image bytes (PNG/TIFF/etc.) decoded into a native tray icon.
+    pub icon: Option<Vec<u8>>,
+    /// Ordered context menu entries attached to the tray item.
+    pub menu: Vec<TrayMenuItem>,
+}
+
+/// OS shell callback event emitted by tray icons, menus, global hotkeys, or deep links (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEvent {
+    /// Primary activation/click on a system tray item.
+    TrayActivated {
+        /// Identifier matching [`TrayHandle::id`].
+        tray_id: u64,
+    },
+    /// User triggered an item from a tray item's context menu.
+    MenuItemTriggered {
+        /// Identifier matching [`TrayHandle::id`].
+        tray_id: u64,
+        /// Identifier matching [`TrayMenuItem::id`].
+        item_id: u64,
+    },
+    /// System-wide global hotkey fired.
+    GlobalHotkeyTriggered {
+        /// Identifier matching [`GlobalHotkeyHandle::id`].
+        hotkey_id: u64,
+    },
+    /// OS routed a deep-link URI to this application.
+    DeepLinkOpened {
+        /// Raw URI string delivered by the OS.
+        uri: String,
+    },
 }
 
 /// Owned handle for a live OS tray item.
@@ -512,6 +558,11 @@ pub trait OsShell {
             "drag_drop",
             "outbound drag-and-drop not supported on this platform",
         ))
+    }
+
+    /// Drain pending OS shell callback events (tray activation, menu triggers, hotkeys, deep links).
+    fn drain_shell_events(&mut self) -> Vec<ShellEvent> {
+        Vec::new()
     }
 }
 

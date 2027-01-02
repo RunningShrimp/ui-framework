@@ -964,6 +964,213 @@ mod imp {
         }
     }
 
+    fn macos_status_item_icon_menu_click(mtm: MainThreadMarker) {
+        use forma_platform::shell::{OsShell, ShellEvent as OsShellEvent, TrayMenuItem, TraySpec};
+
+        // Valid 1x1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let mut surface = MacSurface::new(mtm);
+        let spec = TraySpec {
+            tooltip: "Forma Tray".to_owned(),
+            title: Some("F".to_owned()),
+            icon: Some(PNG_1X1.to_vec()),
+            menu: vec![
+                TrayMenuItem {
+                    id: 10,
+                    label: "Open".to_owned(),
+                    enabled: true,
+                    separator: false,
+                    shortcut: Some("Cmd+O".to_owned()),
+                },
+                TrayMenuItem {
+                    id: 0,
+                    label: String::new(),
+                    enabled: false,
+                    separator: true,
+                    shortcut: None,
+                },
+                TrayMenuItem {
+                    id: 20,
+                    label: "Quit".to_owned(),
+                    enabled: true,
+                    separator: false,
+                    shortcut: Some("Cmd+Q".to_owned()),
+                },
+            ],
+        };
+        let handle = surface.create_tray(&spec).expect("create tray");
+        let tray_id = handle.id();
+        let state = surface
+            .tray_item_state_for_test(tray_id)
+            .expect("tray snapshot");
+        assert!(
+            state.has_valid_image,
+            "valid PNG icon must populate NSImage"
+        );
+        assert_eq!(state.menu_item_count, spec.menu.len());
+        assert!(state.has_button_action, "status button target/action wired");
+
+        assert!(surface.trigger_tray_action_for_test(tray_id));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 0));
+        let events = surface.drain_shell_events();
+        assert_eq!(
+            events,
+            vec![
+                OsShellEvent::TrayActivated { tray_id },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id,
+                    item_id: 10,
+                },
+            ]
+        );
+        surface.remove_tray(handle).expect("remove tray");
+
+        // Corrupt bytes must never panic and must safely fall back to title/no image.
+        let corrupt = TraySpec {
+            tooltip: "Corrupt Tray".to_owned(),
+            title: Some("Fallback".to_owned()),
+            icon: Some(b"not-a-valid-image".to_vec()),
+            menu: Vec::new(),
+        };
+        let bad_handle = surface
+            .create_tray(&corrupt)
+            .expect("corrupt icon must not error or panic");
+        let bad_state = surface
+            .tray_item_state_for_test(bad_handle.id())
+            .expect("corrupt tray snapshot");
+        assert!(!bad_state.has_valid_image);
+        assert_eq!(bad_state.title, "Fallback");
+        assert_eq!(bad_state.menu_item_count, 0);
+        surface
+            .remove_tray(bad_handle)
+            .expect("remove corrupt tray");
+    }
+
+    fn macos_frameless_hides_traffic_lights(mtm: MainThreadMarker) {
+        use forma_platform::shell::OsShell;
+        use objc2_app_kit::NSWindowButton;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("TrafficLights", 320, 240))
+            .expect("open window");
+        let buttons = [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ];
+
+        let frameless = WindowChromeSpec {
+            title: "Frameless".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: Vec::new(),
+            resize_border_px: 4.0,
+            backdrop: NativeBackdrop::None,
+        };
+        OsShell::apply_window_chrome(&mut surface, id, &frameless).unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            for kind in buttons {
+                let btn = win
+                    .window
+                    .standardWindowButton(kind)
+                    .expect("standard button exists");
+                assert!(
+                    btn.isHidden(),
+                    "standardWindowButton {kind:?} must be hidden when !decorations"
+                );
+            }
+        }
+
+        let decorated = WindowChromeSpec::with_title("Decorated");
+        OsShell::apply_window_chrome(&mut surface, id, &decorated).unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            for kind in buttons {
+                let btn = win
+                    .window
+                    .standardWindowButton(kind)
+                    .expect("standard button exists");
+                assert!(
+                    !btn.isHidden(),
+                    "standardWindowButton {kind:?} must be visible when decorations restored"
+                );
+            }
+        }
+
+        surface.close(id).unwrap();
+    }
+
+    fn macos_ax_relations(mtm: MainThreadMarker) {
+        use forma_kernel::AxRelation;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("ax-relations", 320, 240))
+            .expect("open window");
+
+        let pack = |n: NodeId| (u64::from(n.index) << 32) | u64::from(n.generation);
+        let input = node(1);
+        let lbl = node(2);
+        let desc = node(3);
+        let err = node(4);
+        let panel = node(5);
+        let mut tree = AccessibilityTree::default();
+        tree.register(input, Role::TextInput, "Email").unwrap();
+        tree.register(lbl, Role::Text, "Email Label").unwrap();
+        tree.register(desc, Role::Text, "Hint").unwrap();
+        tree.register(err, Role::Text, "Invalid email").unwrap();
+        tree.register(panel, Role::TabPanel, "Preview").unwrap();
+        tree.set_relation(input, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_relation(input, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        tree.set_relation(input, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        tree.set_relation(input, AxRelation::Controls, Some(panel))
+            .unwrap();
+        let update = tree.take_tree_update().unwrap();
+        surface.apply_accesskit(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&update, &tree),
+        });
+
+        let snap = surface.query_ns_accessibility_tree(id).unwrap();
+        let input_id = format!("forma-ax-{}", pack(input));
+        let input_snap = snap
+            .iter()
+            .find(|n| n.identifier == input_id)
+            .expect("input AX element present");
+        assert_eq!(
+            input_snap.title_ui_element.as_deref(),
+            Some(format!("forma-ax-{}", pack(lbl)).as_str())
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(desc)))
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(err)))
+        );
+        assert!(
+            input_snap
+                .linked_ui_elements
+                .contains(&format!("forma-ax-{}", pack(panel)))
+        );
+
+        surface.close(id).unwrap();
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -1020,6 +1227,15 @@ mod imp {
         passed += 1;
 
         macos_outbound_start_drag_validates_and_initiates_session(mtm);
+        passed += 1;
+
+        macos_status_item_icon_menu_click(mtm);
+        passed += 1;
+
+        macos_frameless_hides_traffic_lights(mtm);
+        passed += 1;
+
+        macos_ax_relations(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

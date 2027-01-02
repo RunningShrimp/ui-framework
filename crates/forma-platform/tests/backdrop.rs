@@ -83,10 +83,48 @@ mod imp {
         surface.close(id).expect("close");
     }
 
+    fn macos_backdrop_resize() {
+        use objc2_app_kit::NSAutoresizingMaskOptions;
+        use objc2_foundation::NSSize;
+
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+        let id = open_window(&mut surface, "bd-resize");
+        assert!(surface.apply_backdrop(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+            },
+            0.0,
+            NativeBackdrop::Mica,
+        ));
+        {
+            let w = surface.window_state(id).expect("window state");
+            w.window.setContentSize(NSSize::new(500.0, 400.0));
+        }
+        let _ = surface.poll();
+        let w = surface.window_state(id).expect("window state");
+        let effect = w.effect.as_ref().expect("effect view installed");
+        let mask = effect.autoresizingMask();
+        assert!(mask.contains(NSAutoresizingMaskOptions::ViewWidthSizable));
+        assert!(mask.contains(NSAutoresizingMaskOptions::ViewHeightSizable));
+        let f = effect.frame();
+        assert!(
+            (f.size.width - 500.0).abs() < 0.5 && (f.size.height - 400.0).abs() < 0.5,
+            "expected effect frame (500, 400), got ({}, {})",
+            f.size.width,
+            f.size.height
+        );
+        surface.close(id).expect("close");
+    }
+
     pub fn run() {
         acrylic_backdrop_installs_effect_view();
         none_backdrop_removes_effect_view();
-        println!("backdrop tests: 2/2 passed");
+        macos_backdrop_resize();
+        println!("backdrop tests: 3/3 passed");
     }
 }
 

@@ -126,7 +126,7 @@ pub use hybrid::{
 pub use shell::{
     GlobalHotkeyHandle, GlobalHotkeySpec, NativePopupHandle, NativePopupKind, NativePopupSpec,
     NotificationSpec, OsShell, PermissionKind, PermissionStatus, SaveFileDialogSpec, TrayHandle,
-    TraySpec,
+    TrayMenuItem, TraySpec,
 };
 
 /// 查询当前宿主系统区域（规范化非空 BCP 47 标签，如 `"en-US"`、`"zh-CN"`、`"ar-SA"`）。

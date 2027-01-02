@@ -6,10 +6,11 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use forma_platform::macos::{
-        MacSurface, ime_probe_character_index_for_point, ime_probe_conforms_to_client,
-        ime_probe_do_command_by_selector, ime_probe_first_rect, ime_probe_has_marked_text,
-        ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
-        ime_probe_set_marked_text, ime_probe_unmark_text,
+        MacSurface, ime_probe_attributed_substring, ime_probe_character_index_for_point,
+        ime_probe_conforms_to_client, ime_probe_do_command_by_selector, ime_probe_first_rect,
+        ime_probe_has_marked_text, ime_probe_insert_text, ime_probe_insert_text_with_range,
+        ime_probe_marked_range, ime_probe_selected_range, ime_probe_set_marked_text,
+        ime_probe_set_marked_text_with_range, ime_probe_unmark_text, ime_probe_valid_attributes,
     };
     use forma_runtime::native::NativeKey;
     use forma_runtime::{
@@ -382,12 +383,69 @@ mod imp {
         surface.close(id).expect("close window");
     }
 
+    fn macos_ime_substring_and_replacement() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+        let id = open_window(&mut surface, "mac-ime-sub");
+        let _ = surface.poll();
+        let container = surface
+            .window_state(id)
+            .expect("window state")
+            .container
+            .clone();
+
+        // validAttributesForMarkedText returns standard marked-text styling keys.
+        let attrs = ime_probe_valid_attributes(&container);
+        assert!(
+            !attrs.is_empty(),
+            "validAttributesForMarkedText must be non-empty"
+        );
+        assert!(attrs.iter().any(|k| k.contains("Underline")));
+        assert!(attrs.iter().any(|k| k.contains("MarkedClauseSegment")));
+
+        // attributedSubstringForProposedRange returns exact UTF-16 slice + actualRange.
+        ime_probe_set_marked_text(&container, "你好世界", 2, false);
+        let (sub, actual) = ime_probe_attributed_substring(&container, 1, 2)
+            .expect("attributedSubstring must return slice of marked text");
+        assert_eq!(sub, "好世");
+        assert_eq!(actual, (1, 2));
+
+        // Out-of-bounds range returns None.
+        assert!(ime_probe_attributed_substring(&container, 20, 4).is_none());
+
+        // setMarkedText with replacementRange replaces [1, 3) ("好世") -> "你啊界".
+        let _ = surface.poll();
+        ime_probe_set_marked_text_with_range(&container, "啊", 1, 1, 2);
+        let events = surface.poll();
+        assert!(
+            events.contains(&ShellEvent::CompositionUpdated {
+                id,
+                text: String::from("你啊界"),
+            }),
+            "expected replaced marked text 你啊界, got {events:?}"
+        );
+
+        // insertText with replacementRange replaces [1, 2) ("啊") -> "你呀界" and commits.
+        ime_probe_insert_text_with_range(&container, "呀", 1, 1);
+        let commit_events = surface.poll();
+        assert!(
+            commit_events.contains(&ShellEvent::CompositionEnded {
+                id,
+                text: String::from("你呀界"),
+            }),
+            "expected replaced commit 你呀界, got {commit_events:?}"
+        );
+
+        surface.close(id).expect("close window");
+    }
+
     pub fn run() {
         ime_nstextinputclient_roundtrip();
         multi_window_ids_and_caret_rect_are_isolated();
         pre_open_fallback_caret_rect_survives_first_window_close();
         macos_character_index_for_point_tracks_x();
-        println!("macos_ime tests: 4/4 passed");
+        macos_ime_substring_and_replacement();
+        println!("macos_ime tests: 5/5 passed");
     }
 }
 

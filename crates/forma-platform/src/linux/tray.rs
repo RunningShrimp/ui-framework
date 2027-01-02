@@ -986,6 +986,8 @@ mod tests {
         TraySpec {
             tooltip: "Forma App".to_owned(),
             title: Some("Forma".to_owned()),
+            icon: None,
+            menu: Vec::new(),
         }
     }
 
