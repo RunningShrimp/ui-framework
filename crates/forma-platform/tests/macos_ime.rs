@@ -435,6 +435,20 @@ mod imp {
             "out-of-bounds replacementRange must be ignored, got {oob_events:?}"
         );
 
+        // Out-of-bounds insertText:replacementRange: must NOT commit or clear active preedit.
+        ime_probe_insert_text_with_range(&container, "Z", 99, 2);
+        assert!(
+            ime_probe_has_marked_text(&container),
+            "out-of-bounds insertText:replacementRange: must keep active preedit"
+        );
+        let oob_insert_events = surface.poll();
+        assert!(
+            !oob_insert_events
+                .iter()
+                .any(|e| matches!(e, ShellEvent::CompositionEnded { .. })),
+            "out-of-bounds insertText:replacementRange: must emit no CompositionEnded, got {oob_insert_events:?}"
+        );
+
         // setMarkedText with replacementRange replaces [1, 3) ("X好") -> "你啊世界".
         let _ = surface.poll();
         ime_probe_set_marked_text_with_range(&container, "啊", 1, 1, 2);

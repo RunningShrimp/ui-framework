@@ -2750,6 +2750,19 @@ mod tests {
             (sample.to_owned(), 4)
         );
         assert_eq!(
+            ffi::utf16_range_to_utf8_bounds(sample, 99, 2),
+            None,
+            "OOB range must be rejected before committing active preedit"
+        );
+        // Handler-level regression check: OOB insertText:replacementRange: keeps preedit active.
+        assert!(ffi::probe_oob_insert_keeps_preedit(
+            9_999_001,
+            "你好世界",
+            "Z",
+            99,
+            2
+        ));
+        assert_eq!(
             ffi::apply_utf16_replacement(sample, NSRange::new(NSNotFound as usize, 0), "新"),
             ("新".to_owned(), 0)
         );

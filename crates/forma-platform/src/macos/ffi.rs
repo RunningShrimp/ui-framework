@@ -540,6 +540,15 @@ fn handle_insert_text_with_range(window_id: u64, text: &str, replacement_range: 
     });
     if let Some(preedit) = prev {
         let effective = if replacement_range.location != NSNotFound as usize {
+            if utf16_range_to_utf8_bounds(
+                &preedit,
+                replacement_range.location,
+                replacement_range.length,
+            )
+            .is_none()
+            {
+                return;
+            }
             apply_utf16_replacement(&preedit, replacement_range, text).0
         } else {
             text.to_owned()
@@ -2365,9 +2374,17 @@ define_class!(
                     ev.modifierFlags().contains(NSEventModifierFlags::Control),
                 )
             });
-            if popup
-                && let Some(menu) = ivars.menu.borrow().as_ref().and_then(objc2::rc::Weak::load)
-            {
+            // Bind before the `if` so the RefCell borrow drops before entering the modal menu loop.
+            let menu = if popup {
+                ivars
+                    .menu
+                    .try_borrow()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().and_then(objc2::rc::Weak::load))
+            } else {
+                None
+            };
+            if let Some(menu) = menu {
                 let view = sender.downcast_ref::<NSView>();
                 let _ = menu.popUpMenuPositioningItem_atLocation_inView(
                     None,
@@ -2418,7 +2435,9 @@ impl FormaTrayTarget {
 
     fn set_menu(&self, menu: Option<&NSMenu>) {
         let weak = menu.map(objc2::rc::Weak::new);
-        *self.ivars().menu.borrow_mut() = weak;
+        if let Ok(mut slot) = self.ivars().menu.try_borrow_mut() {
+            *slot = weak;
+        }
     }
 }
 
@@ -2451,6 +2470,25 @@ pub(crate) fn drain_tray_shell_events() -> Vec<crate::shell::ShellEvent> {
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+pub(crate) fn probe_oob_insert_keeps_preedit(
+    window_id: u64,
+    preedit: &str,
+    insert: &str,
+    rep_loc: usize,
+    rep_len: usize,
+) -> bool {
+    handle_set_marked_text(window_id, preedit, 0);
+    let _ = take_mac_ime_dispatches();
+    let _ = take_ime_events();
+    handle_insert_text_with_range(window_id, insert, NSRange::new(rep_loc, rep_len));
+    let still_composing = ime_has_marked_text(window_id);
+    let dispatches = take_mac_ime_dispatches();
+    let _ = take_ime_events();
+    clear_ime_state_for_window(window_id, false);
+    still_composing && dispatches.is_empty()
 }
 
 #[cfg(test)]
