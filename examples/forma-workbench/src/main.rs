@@ -616,6 +616,31 @@ mod host {
         }
     }
 
+    fn decode_fragment_key(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let hex = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    }
+
     /// Returns `(dirty, set_explicit_theme)`.
     fn apply_deep_link(app: &mut WorkbenchApp, uri: &str) -> Result<(bool, bool), FormaError> {
         let normalized = match forma_platform::parse_deep_link_uri(uri) {
@@ -638,9 +663,10 @@ mod host {
             }
         };
         let has_key = |key: &str| {
-            fragment
-                .split('&')
-                .any(|seg| seg.split_once('=').is_some_and(|(k, _)| k == key))
+            fragment.split('&').any(|seg| {
+                seg.split_once('=')
+                    .is_some_and(|(k, _)| decode_fragment_key(k) == key)
+            })
         };
         let set_explicit_theme = has_key("theme");
         app.select_case(&state.case_id)?;
@@ -1978,6 +2004,28 @@ mod host {
                         .unwrap()
                     );
                     assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+
+                    // Percent-encoded `%74heme=light` key must also set `explicit_theme`.
+                    let mut pct_explicit = false;
+                    let (pct_dirty, pct_set_theme) = apply_deep_link(
+                        &mut app,
+                        "formaui://workbench/#case=ts-counter&%74heme=light",
+                    )
+                    .unwrap();
+                    assert!(pct_dirty);
+                    assert!(pct_set_theme);
+                    pct_explicit |= pct_set_theme;
+                    assert!(pct_explicit);
+                    assert_eq!(app.preview().addons().theme, ThemeMode::Light);
+                    // Restore dark for the subsequent invalid-URI assertions.
+                    assert!(
+                        apply_deep_link(
+                            &mut app,
+                            "formaui://workbench/#case=ts-counter&theme=dark"
+                        )
+                        .unwrap()
+                        .0
+                    );
 
                     // Invalid or disallowed deep links are rejected without mutating router state.
                     let hash_before = app.router_hash().to_owned();

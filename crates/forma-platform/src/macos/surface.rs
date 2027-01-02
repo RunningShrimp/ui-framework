@@ -1430,7 +1430,7 @@ impl MacSurface {
             .unwrap_or_default();
         for id in ids {
             if let Some(tray) = self.tray_items.remove(&id) {
-                ffi::remove_status_item(mtm, id, &tray);
+                ffi::remove_status_item(mtm, self.surface_id, id, &tray);
             }
         }
         let hk_ids: Vec<u64> = self
@@ -1452,7 +1452,7 @@ impl Drop for MacSurface {
         self.drain_tray_removals();
         if let Some(mtm) = MainThreadMarker::new() {
             for (id, tray) in core::mem::take(&mut self.tray_items) {
-                ffi::remove_status_item(mtm, id, &tray);
+                ffi::remove_status_item(mtm, self.surface_id, id, &tray);
             }
             for (_id, (hk_ref, _carbon_id)) in core::mem::take(&mut self.hotkey_items) {
                 ffi::unregister_global_hotkey(mtm, hk_ref);
@@ -1821,7 +1821,7 @@ impl crate::shell::OsShell for MacSurface {
     fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
         let id = handle.id();
         if let Some(tray) = self.tray_items.remove(&id) {
-            ffi::remove_status_item(self.mtm, id, &tray);
+            ffi::remove_status_item(self.mtm, self.surface_id, id, &tray);
         }
         handle.mark_removed();
         Ok(())
@@ -2680,8 +2680,8 @@ mod tests {
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
         assert!(ffi::decode_tray_icon(valid_png).is_some());
-        let [t1, t2] = ffi::tray_menu_table_roundtrip_probe(100, 7, 200, 9);
-        assert_eq!(t1, Some((100, 7)));
+        let [t1, t2] = ffi::tray_menu_table_roundtrip_probe(1, 100, 7, 2, 100, 9);
+        assert_eq!(t1, Some((1, 100, 7)));
         assert_eq!(t2, None);
         assert!(!ffi::should_popup_tray_menu(false, false));
         assert!(ffi::should_popup_tray_menu(true, false));

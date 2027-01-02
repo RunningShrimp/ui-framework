@@ -1102,7 +1102,8 @@ mod imp {
         );
         surface.remove_tray(handle).expect("remove tray");
 
-        // Per-surface event isolation between two independent MacSurface instances.
+        // Per-surface event and menu-table isolation when two MacSurface instances share tray_id.
+        let mut surface_a = MacSurface::new(mtm);
         let mut surface_b = MacSurface::new(mtm);
         let title_only = TraySpec {
             tooltip: "Title Only".to_owned(),
@@ -1110,17 +1111,46 @@ mod imp {
             icon: None,
             menu: Vec::new(),
         };
-        let handle_a = surface.create_tray(&title_only).expect("create tray a");
-        let handle_b = surface_b.create_tray(&title_only).expect("create tray b");
+        let menu_spec_a = TraySpec {
+            tooltip: "Surface A".to_owned(),
+            title: Some("A".to_owned()),
+            icon: None,
+            menu: vec![TrayMenuItem {
+                id: 11,
+                label: "Action A".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: None,
+            }],
+        };
+        let menu_spec_b = TraySpec {
+            tooltip: "Surface B".to_owned(),
+            title: Some("B".to_owned()),
+            icon: None,
+            menu: vec![TrayMenuItem {
+                id: 22,
+                label: "Action B".to_owned(),
+                enabled: true,
+                separator: false,
+                shortcut: None,
+            }],
+        };
+        let handle_a = surface_a.create_tray(&menu_spec_a).expect("create tray a");
+        let handle_b = surface_b.create_tray(&menu_spec_b).expect("create tray b");
+        assert_eq!(handle_a.id(), handle_b.id());
+        let title_handle = surface.create_tray(&title_only).expect("create title tray");
         let title_state = surface
-            .tray_item_state_for_test(handle_a.id())
+            .tray_item_state_for_test(title_handle.id())
             .expect("title-only snapshot");
         assert!(!title_state.has_valid_image);
         assert_eq!(title_state.title, "T");
-        assert!(surface.trigger_tray_action_for_test(handle_a.id()));
+        surface
+            .remove_tray(title_handle)
+            .expect("remove title tray");
+        assert!(surface_a.trigger_tray_action_for_test(handle_a.id()));
         assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
         assert_eq!(
-            surface.drain_shell_events(),
+            surface_a.drain_shell_events(),
             vec![OsShellEvent::TrayActivated {
                 tray_id: handle_a.id()
             }]
@@ -1131,12 +1161,22 @@ mod imp {
                 tray_id: handle_b.id()
             }]
         );
-        // Queued event for a dropped surface must be discarded and never leak to another surface.
+        // Removing surface_b's tray (same tray_id) must NOT wipe surface_a's menu entry,
+        // and queued events for a dropped surface must never leak to another surface.
         assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
         surface_b.remove_tray(handle_b).expect("remove tray b");
         drop(surface_b);
+        assert!(surface_a.trigger_tray_menu_item_for_test(handle_a.id(), 0));
+        assert_eq!(
+            surface_a.drain_shell_events(),
+            vec![OsShellEvent::MenuItemTriggered {
+                tray_id: handle_a.id(),
+                item_id: 11,
+            }]
+        );
         assert!(surface.drain_shell_events().is_empty());
-        surface.remove_tray(handle_a).expect("remove tray a");
+        surface_a.remove_tray(handle_a).expect("remove tray a");
+        drop(surface_a);
 
         // Corrupt bytes must never panic and must safely fall back to title/no image.
         let corrupt = TraySpec {

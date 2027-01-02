@@ -587,18 +587,21 @@ pub(crate) use runtime::PortalAppearanceListener;
     not(target_env = "ohos"),
     feature = "linux-portal"
 ))]
-#[cfg_attr(not(feature = "linux-wayland"), allow(unused_imports))]
-pub(crate) use runtime::read_appearance_with_reduced_motion_until;
+pub(crate) use runtime::appearance_deadline;
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal",
+    feature = "linux-x11"
+))]
+pub(crate) use runtime::read_appearance_settings_until;
 #[cfg(all(
     target_os = "linux",
     not(target_env = "ohos"),
     feature = "linux-portal"
 ))]
-#[cfg_attr(
-    not(any(feature = "linux-wayland", feature = "linux-x11")),
-    allow(unused_imports)
-)]
-pub(crate) use runtime::{appearance_deadline, read_appearance_settings_until};
+#[cfg_attr(not(feature = "linux-wayland"), allow(unused_imports))]
+pub(crate) use runtime::read_appearance_with_reduced_motion_until;
 
 #[cfg(all(
     target_os = "linux",

@@ -2163,6 +2163,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnEditorAc
     });
 }
 
+// SAFETY: JNI entrypoint invoked by Android ART with a valid `JNIEnv*` and `jfloatArray` handle.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeReadImeCursorRect(
     env: *mut jni::JNIEnv,

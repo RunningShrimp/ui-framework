@@ -68,7 +68,7 @@ impl MenuTable {
 
 struct TrayMenuTable {
     next_tag: isize,
-    entries: BTreeMap<isize, (u64, u64)>,
+    entries: BTreeMap<isize, (u64, u64, u64)>,
 }
 
 impl TrayMenuTable {
@@ -79,22 +79,25 @@ impl TrayMenuTable {
         }
     }
 
-    fn insert(&mut self, tray_id: u64, item_id: u64) -> isize {
+    fn insert(&mut self, surface_id: u64, tray_id: u64, item_id: u64) -> isize {
         let mut candidate = self.next_tag;
         while self.entries.contains_key(&candidate) {
             candidate = candidate.checked_add(1).unwrap_or(0);
         }
         self.next_tag = candidate.checked_add(1).unwrap_or(0);
-        self.entries.insert(candidate, (tray_id, item_id));
+        self.entries
+            .insert(candidate, (surface_id, tray_id, item_id));
         candidate
     }
 
-    fn get(&self, tag: isize) -> Option<(u64, u64)> {
+    fn get(&self, tag: isize) -> Option<(u64, u64, u64)> {
         self.entries.get(&tag).copied()
     }
 
-    fn remove_tray(&mut self, tray_id: u64) {
-        self.entries.retain(|_, (owner, _)| *owner != tray_id);
+    fn remove_tray(&mut self, surface_id: u64, tray_id: u64) {
+        self.entries.retain(|_, (owner_surface, owner_tray, _)| {
+            *owner_surface != surface_id || *owner_tray != tray_id
+        });
     }
 }
 
@@ -2426,17 +2429,20 @@ define_class!(
             if tag < 0 {
                 return;
             }
+            let expected_surface = self.ivars().surface_id.get();
             let expected_tray = self.ivars().tray_id.get();
             let hit = TRAY_MENU_TABLE.with(|table| {
                 table
                     .try_borrow()
                     .ok()
                     .and_then(|t| t.get(tag))
-                    .filter(|(owner, _)| *owner == expected_tray)
+                    .filter(|(owner_surface, owner_tray, _)| {
+                        *owner_surface == expected_surface && *owner_tray == expected_tray
+                    })
             });
-            if let Some((tray_id, item_id)) = hit {
+            if let Some((surface_id, tray_id, item_id)) = hit {
                 push_tray_shell_event(
-                    self.ivars().surface_id.get(),
+                    surface_id,
                     crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id },
                 );
             }
@@ -2538,15 +2544,17 @@ pub(crate) fn probe_oob_insert_keeps_preedit(
 
 #[cfg(test)]
 pub(crate) fn tray_menu_table_roundtrip_probe(
+    surface_a: u64,
     tray_a: u64,
     item_a: u64,
+    surface_b: u64,
     tray_b: u64,
     item_b: u64,
-) -> [Option<(u64, u64)>; 2] {
+) -> [Option<(u64, u64, u64)>; 2] {
     let mut table = TrayMenuTable::new();
-    let tag_a = table.insert(tray_a, item_a);
-    let tag_b = table.insert(tray_b, item_b);
-    table.remove_tray(tray_b);
+    let tag_a = table.insert(surface_a, tray_a, item_a);
+    let tag_b = table.insert(surface_b, tray_b, item_b);
+    table.remove_tray(surface_b, tray_b);
     [table.get(tag_a), table.get(tag_b)]
 }
 
@@ -2613,7 +2621,7 @@ pub(crate) fn create_status_item(
         let alloc_res = TRAY_MENU_TABLE.with(|table| {
             table.try_borrow_mut().map(|mut t| {
                 for entry in spec.menu.iter().filter(|e| !e.separator) {
-                    allocated_tags.push(t.insert(tray_id, entry.id));
+                    allocated_tags.push(t.insert(surface_id, tray_id, entry.id));
                 }
             })
         });
@@ -2785,10 +2793,15 @@ pub(crate) fn trigger_status_item_menu_action(tray: &MacTrayItem, index: usize) 
 }
 
 /// Remove an `NSStatusItem` and detach all target/action references before drop.
-pub(crate) fn remove_status_item(mtm: MainThreadMarker, tray_id: u64, tray: &MacTrayItem) {
+pub(crate) fn remove_status_item(
+    mtm: MainThreadMarker,
+    surface_id: u64,
+    tray_id: u64,
+    tray: &MacTrayItem,
+) {
     TRAY_MENU_TABLE.with(|table| {
         if let Ok(mut t) = table.try_borrow_mut() {
-            t.remove_tray(tray_id);
+            t.remove_tray(surface_id, tray_id);
         }
     });
     tray._target.set_menu(None);

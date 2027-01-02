@@ -1183,6 +1183,8 @@ impl Win32Surface {
                 reason: format!("unknown Win32 tray handle {handle_id}"),
             });
         };
+        // Translate queued old-menu clicks before reclaiming command IDs to prevent aliasing.
+        self.drain_ffi_shell_events();
         self.reclaim_tray_cmd_ids(handle_id);
         let mut allocated_items = Vec::with_capacity(items.len());
         let mut allocated_ids = Vec::with_capacity(items.len());
