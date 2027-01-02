@@ -517,7 +517,9 @@ bool IsValidAsciiBcp47Fallback(const char* raw, size_t len) {
     return subtag_idx > 0;
 }
 
-int32_t NotifyImeCursorRectNative(const FormaOhosImeCursorRect& rect) {
+// Retained for native InputMethod_TextEditorProxy attachment (PENDING-HARDWARE-OHOS);
+// JsGetImeCursorRect stays pure read so @kit.IMEKit drives cursor anchoring until then.
+[[maybe_unused]] int32_t NotifyImeCursorRectNative(const FormaOhosImeCursorRect& rect) {
     EnsureImeA11yApisLoaded();
     void* proxy = nullptr;
     float scale = 1.0f;
