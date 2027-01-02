@@ -5,13 +5,16 @@
 //!   `dlopen`/`dlsym` 懒加载的 `libnative_window_manager.so` 与 `libudmf.so` 绑定，
 //!   避免 `COMPAT_API="12"` 下引入 API 13+/15+ 硬 `DT_NEEDED` 依赖；
 //! - 在非 OHOS 目标上诚实返回 [`FormaError::CapabilityDenied`]；
-//! - `set_window_decor_visible` 在全部目标上诚实返回 `CapabilityDenied`，因
-//!   `setWindowDecorVisible` 仅存在于 ArkTS `@ohos.window`，由宿主 `EntryAbility.ets` 调用。
+//! - `set_window_decor_visible` 在注册了 [`OhosPcWindowHooks`] 时委托原生回调，未注册时诚实返回
+//!   [`FormaError::CapabilityDenied`]（`setWindowDecorVisible` 仅存在于 ArkTS `@ohos.window`）。
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forma_kernel::FormaError;
 use forma_runtime::capability_denied;
 
-use crate::harmonyos::desktop_2in1::UdmfDropPayload;
+use crate::harmonyos::desktop_2in1::{OhosCreateWindowConfig, UdmfDropPayload};
+use crate::harmonyos::framebuffer::HarmonyFormFactor;
 use crate::harmonyos::stage::HarmonySafeInsets;
 
 /// `OH_WindowManager_*` 扩展标识（懒加载 `libnative_window_manager.so`，API 15+）。
@@ -314,19 +317,92 @@ pub fn query_window_avoid_area(
     }
 }
 
+/// HarmonyOS PC `2in1` 原生多窗口与标题栏装饰回调表（`SPEC-V6-03-R3`）。
+pub trait OhosPcWindowHooks: Send + Sync {
+    /// 创建原生 PC 子窗并返回正整数宿主窗口 ID。
+    ///
+    /// # Errors
+    /// 原生创建失败或被拒时返回 [`FormaError`]。
+    fn create_window(&self, config: &OhosCreateWindowConfig) -> Result<u64, FormaError>;
+
+    /// 销毁先前创建的原生 PC 子窗。
+    ///
+    /// # Errors
+    /// 原生销毁失败时返回 [`FormaError`]。
+    fn destroy_window(&self, window_id: u64, name: &str) -> Result<(), FormaError>;
+
+    /// 设置窗口标题栏装饰显隐（`setWindowDecorVisible`）。
+    ///
+    /// # Errors
+    /// 原生调用失败或不受支持时返回 [`FormaError`]。
+    fn set_window_decor_visible(&self, window_id: i32, visible: bool) -> Result<(), FormaError>;
+}
+
+static PC_WINDOW_HOOKS: Mutex<Option<Arc<dyn OhosPcWindowHooks>>> = Mutex::new(None);
+
+/// 注册进程级 HarmonyOS PC 原生多窗口与装饰回调表（替换先前注册）。
+pub fn register_pc_window_hooks(hooks: Arc<dyn OhosPcWindowHooks>) {
+    let mut guard = PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(hooks);
+}
+
+/// 清除已注册的进程级 HarmonyOS PC 原生多窗口与装饰回调表。
+pub fn clear_pc_window_hooks() {
+    let mut guard = PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = None;
+}
+
+/// 读取当前回调表副本（在锁外调用以避免重入死锁）。
+pub(crate) fn pc_window_hooks() -> Option<Arc<dyn OhosPcWindowHooks>> {
+    PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn lock_pc_window_hooks_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 设置窗口装饰显隐。
 ///
-/// OpenHarmony C NDK `libnative_window_manager.so` 未提供 `setWindowDecorVisible` C 符号；
-/// 该能力仅存在于 ArkTS `@ohos.window`，故在全部目标（含 OHOS C-only）上诚实返回
-/// [`FormaError::CapabilityDenied`]。
+/// 若已通过 [`register_pc_window_hooks`] 注入 ArkTS `@ohos.window` 回调则委托原生路径；
+/// 未注册回调时诚实返回 [`FormaError::CapabilityDenied`]。
 ///
 /// # Errors
-/// 恒返回 [`FormaError::CapabilityDenied`]。
-pub fn set_window_decor_visible(_window_id: i32, _visible: bool) -> Result<(), FormaError> {
+/// 未注册原生回调时返回 [`FormaError::CapabilityDenied`]；回调失败时透传错误。
+pub fn set_window_decor_visible(window_id: i32, visible: bool) -> Result<(), FormaError> {
+    if let Some(hooks) = pc_window_hooks() {
+        return hooks.set_window_decor_visible(window_id, visible);
+    }
     Err(capability_denied(
         OHOS_WINDOW_DECOR_EXT,
-        "setWindowDecorVisible 仅存在于 ArkTS @ohos.window，请由 EntryAbility.ets 调用",
+        "setWindowDecorVisible 仅存在于 ArkTS @ohos.window，请注册原生回调或由 EntryAbility.ets 调用",
     ))
+}
+
+/// 按设备形态设置窗口装饰显隐（`Mobile` 形态即使已注册回调也显式拒绝）。
+///
+/// # Errors
+/// 非 `Pc2In1` 形态或未注册回调时返回 [`FormaError::CapabilityDenied`]；回调失败时透传错误。
+pub fn set_window_decor_visible_for_form_factor(
+    form_factor: HarmonyFormFactor,
+    window_id: i32,
+    visible: bool,
+) -> Result<(), FormaError> {
+    if form_factor != HarmonyFormFactor::Pc2In1 {
+        return Err(capability_denied(
+            OHOS_WINDOW_DECOR_EXT,
+            "setWindowDecorVisible is only supported on HarmonyOS PC 2in1",
+        ));
+    }
+    set_window_decor_visible(window_id, visible)
 }
 
 /// 通过原生 UDMF（`libudmf.so`）对 [`UdmfDropPayload`] 执行往返校验探测。

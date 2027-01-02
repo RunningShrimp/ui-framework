@@ -31,10 +31,14 @@ constexpr size_t kMaxFoldCreasesJsonLen = 2048;
 constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxLocaleTagLen = 64;
 constexpr size_t kMaxPendingA11yActions = 16;
+constexpr size_t kMaxHostWindows = 16;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
 constexpr size_t kMaxAxSnapshotBytes = 1024 * 1024;
 constexpr int kFenceTimeoutMs = 1000;
 constexpr int32_t kErrAbiMismatch = -10;
+constexpr int32_t kErrNodeContentNullHandle = -1;
+constexpr int32_t kErrNodeContentInvalidArg = -2;
+constexpr int32_t kErrNodeContentUnavailable = -4;
 // Disjoint from Rust C-ABI error codes (-1..-10) so callers can distinguish JS glue failures.
 constexpr int32_t kErrJsInvalidArg = -101;
 constexpr int32_t kErrJsUnavailable = -102;
@@ -128,6 +132,12 @@ struct OhosA11yNativeApi {
     int32_t (*get_native_provider)(OH_NativeXComponent* component, void** provider) = nullptr;
     int32_t (*register_callback)(void* provider, OhosA11yProviderCallbacks* callbacks) = nullptr;
     int32_t (*find_action_arg_by_key)(void* action_arguments, const char* key, char** value) = nullptr;
+};
+
+struct OhosNodeContentNativeApi {
+    void* handle = nullptr;
+    int32_t (*add_node)(void* content, void* child) = nullptr;
+    int32_t (*remove_node)(void* content, void* child) = nullptr;
 };
 
 struct PendingA11yAction {
@@ -294,11 +304,27 @@ struct HostState {
     size_t pending_a11y_count = 0;
 };
 
+struct HostWindowSlot {
+    bool in_use = false;
+    uint64_t window_id = 0;
+    OH_NativeXComponent* component = nullptr;
+    HostState state = {};
+};
+
+struct HostWindowTable {
+    HostWindowSlot slots[kMaxHostWindows] = {};
+    uint64_t primary_window_id = 0;
+    uint64_t next_window_id = 1;
+    bool rust_so_loaded = false;
+};
+
 pthread_once_t g_rust_init_once = PTHREAD_ONCE_INIT;
 pthread_once_t g_ime_a11y_init_once = PTHREAD_ONCE_INIT;
+pthread_once_t g_node_content_init_once = PTHREAD_ONCE_INIT;
 RustOhosApi g_rust_api;
 OhosImeNativeApi g_ime_api;
 OhosA11yNativeApi g_a11y_api;
+OhosNodeContentNativeApi g_node_content_api;
 napi_threadsafe_function g_a11y_tsfn = nullptr;
 bool g_rust_api_ready = false;
 
@@ -308,7 +334,153 @@ bool g_rust_api_ready = false;
 // use-after-close of session_id) while keeping g_mutex free during rendering/poll.
 pthread_mutex_t g_draw_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
-HostState g_state;
+HostWindowTable g_windows;
+
+void ClearPendingA11yActionsLocked(HostState& state) {
+    // Caller must hold g_mutex.
+    for (size_t i = 0; i < state.pending_a11y_count; ++i) {
+        free(state.pending_a11y_actions[i].text);
+        state.pending_a11y_actions[i] = {};
+    }
+    state.pending_a11y_count = 0;
+}
+
+HostWindowSlot* FindSlotByWindowIdLocked(uint64_t window_id) {
+    // Caller must hold g_mutex.
+    if (window_id == 0) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        if (g_windows.slots[i].in_use && g_windows.slots[i].window_id == window_id) {
+            return &g_windows.slots[i];
+        }
+    }
+    return nullptr;
+}
+
+HostWindowSlot* FindSlotByComponentLocked(OH_NativeXComponent* component) {
+    // Caller must hold g_mutex.
+    if (component == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        if (g_windows.slots[i].in_use && g_windows.slots[i].component == component) {
+            return &g_windows.slots[i];
+        }
+    }
+    return nullptr;
+}
+
+HostWindowSlot* FindSlotByWindowPtrLocked(void* window) {
+    // Caller must hold g_mutex.
+    if (window == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        if (g_windows.slots[i].in_use && g_windows.slots[i].state.window == window) {
+            return &g_windows.slots[i];
+        }
+    }
+    return nullptr;
+}
+
+HostWindowSlot* FindSlotForEventLocked(OH_NativeXComponent* component, void* window) {
+    // Caller must hold g_mutex.
+    if (component != nullptr) {
+        return FindSlotByComponentLocked(component);
+    }
+    return FindSlotByWindowPtrLocked(window);
+}
+
+HostWindowSlot* FindSlotForDestroyLocked(OH_NativeXComponent* component, void* window) {
+    // Caller must hold g_mutex.
+    if (component != nullptr) {
+        return FindSlotByComponentLocked(component);
+    }
+    return FindSlotByWindowPtrLocked(window);
+}
+
+size_t CountActiveWindowsLocked() {
+    // Caller must hold g_mutex.
+    size_t count = 0;
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        if (g_windows.slots[i].in_use) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+HostWindowSlot* AllocSlotLocked(OH_NativeXComponent* component) {
+    // Caller must hold g_mutex.
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        HostWindowSlot& slot = g_windows.slots[i];
+        if (!slot.in_use) {
+            const uint64_t wid = g_windows.next_window_id;
+            if (wid == 0 || wid == UINT64_MAX) {
+                FORMA_LOGE("HostWindowTable window_id exhausted");
+                return nullptr;
+            }
+            g_windows.next_window_id = wid + 1;
+            slot = {};
+            slot.in_use = true;
+            slot.window_id = wid;
+            slot.component = component;
+            slot.state.rust_so_loaded = g_windows.rust_so_loaded;
+            if (g_windows.primary_window_id == 0) {
+                g_windows.primary_window_id = wid;
+            }
+            return &slot;
+        }
+    }
+    FORMA_LOGE("HostWindowTable full max=%{public}zu", kMaxHostWindows);
+    return nullptr;
+}
+
+HostWindowSlot* GetOrAllocPrimarySlotLocked() {
+    // Caller must hold g_mutex.
+    HostWindowSlot* primary = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+    if (primary != nullptr) {
+        return primary;
+    }
+    for (size_t i = 0; i < kMaxHostWindows; ++i) {
+        if (g_windows.slots[i].in_use) {
+            g_windows.primary_window_id = g_windows.slots[i].window_id;
+            return &g_windows.slots[i];
+        }
+    }
+    return AllocSlotLocked(nullptr);
+}
+
+HostWindowSlot* FindOrAllocSlotByComponentLocked(OH_NativeXComponent* component, void* window) {
+    // Caller must hold g_mutex.
+    if (component != nullptr) {
+        HostWindowSlot* by_comp = FindSlotByComponentLocked(component);
+        if (by_comp != nullptr) {
+            return by_comp;
+        }
+    }
+    if (window != nullptr) {
+        HostWindowSlot* by_win = FindSlotByWindowPtrLocked(window);
+        if (by_win != nullptr && (by_win->component == nullptr || by_win->component == component)) {
+            if (component != nullptr && by_win->component == nullptr) {
+                by_win->component = component;
+            }
+            return by_win;
+        }
+    }
+    if (component != nullptr) {
+        HostWindowSlot* primary = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        if (primary != nullptr &&
+            primary->component == nullptr &&
+            primary->state.window == nullptr &&
+            primary->state.session_id == 0) {
+            primary->component = component;
+            return primary;
+        }
+    }
+    return AllocSlotLocked(component);
+}
 
 template <typename Fn>
 bool LoadSym(void* handle, const char* name, Fn* out) {
@@ -333,6 +505,100 @@ void OptionalSym(void* handle, const char* name, Fn* out) {
         memcpy(out, &sym, sizeof(Fn));
     }
 }
+
+static void InitNodeContentApiOnce() {
+    dlerror();
+    void* ace_handle = dlopen("libace_ndk.z.so", RTLD_LAZY);
+    if (ace_handle != nullptr) {
+        g_node_content_api.handle = ace_handle;
+        OptionalSym(ace_handle, "OH_ArkUI_NodeContent_AddNode", &g_node_content_api.add_node);
+        OptionalSym(ace_handle, "OH_ArkUI_NodeContent_RemoveNode", &g_node_content_api.remove_node);
+    }
+}
+
+void EnsureNodeContentApiLoaded() {
+    (void)pthread_once(&g_node_content_init_once, InitNodeContentApiOnce);
+}
+
+int32_t MountNodeContentHook(uint64_t content_handle,
+                             uint64_t window_id,
+                             uint64_t view_id,
+                             float x,
+                             float y,
+                             float width,
+                             float height,
+                             float clip_radius,
+                             int32_t z_order,
+                             uint8_t hidden) {
+    (void)z_order;
+    if (content_handle == 0) {
+        return kErrNodeContentNullHandle;
+    }
+    if (view_id == 0 ||
+        !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+        !isfinite(clip_radius) || width < 0.0f || height < 0.0f || clip_radius < 0.0f ||
+        hidden > 1) {
+        return kErrNodeContentInvalidArg;
+    }
+    EnsureNodeContentApiLoaded();
+    FORMA_LOGW("FORMA_OHOS_NODE_CONTENT_MOUNT_PENDING win=%{public}llu view=%{public}llu add_sym=%{public}d",
+               static_cast<unsigned long long>(window_id),
+               static_cast<unsigned long long>(view_id),
+               g_node_content_api.add_node != nullptr ? 1 : 0);
+    // Live ArkUI_NodeHandle registry is PENDING-HARDWARE-OHOS; never fake success.
+    return kErrNodeContentUnavailable;
+}
+
+int32_t SyncNodeContentHook(uint64_t content_handle,
+                            uint64_t window_id,
+                            uint64_t view_id,
+                            float x,
+                            float y,
+                            float width,
+                            float height,
+                            float clip_radius,
+                            int32_t z_order,
+                            uint8_t hidden) {
+    (void)z_order;
+    if (content_handle == 0) {
+        return kErrNodeContentNullHandle;
+    }
+    if (view_id == 0 ||
+        !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+        !isfinite(clip_radius) || width < 0.0f || height < 0.0f || clip_radius < 0.0f ||
+        hidden > 1) {
+        return kErrNodeContentInvalidArg;
+    }
+    EnsureNodeContentApiLoaded();
+    FORMA_LOGW("FORMA_OHOS_NODE_CONTENT_SYNC_PENDING win=%{public}llu view=%{public}llu add_sym=%{public}d",
+               static_cast<unsigned long long>(window_id),
+               static_cast<unsigned long long>(view_id),
+               g_node_content_api.add_node != nullptr ? 1 : 0);
+    return kErrNodeContentUnavailable;
+}
+
+int32_t UnmountNodeContentHook(uint64_t content_handle,
+                               uint64_t window_id,
+                               uint64_t view_id) {
+    if (content_handle == 0) {
+        return kErrNodeContentNullHandle;
+    }
+    if (view_id == 0) {
+        return kErrNodeContentInvalidArg;
+    }
+    EnsureNodeContentApiLoaded();
+    FORMA_LOGW("FORMA_OHOS_NODE_CONTENT_UNMOUNT_PENDING win=%{public}llu view=%{public}llu remove_sym=%{public}d",
+               static_cast<unsigned long long>(window_id),
+               static_cast<unsigned long long>(view_id),
+               g_node_content_api.remove_node != nullptr ? 1 : 0);
+    return kErrNodeContentUnavailable;
+}
+
+const FormaOhosNodeContentHooks kNodeContentHooks = {
+    MountNodeContentHook,
+    SyncNodeContentHook,
+    UnmountNodeContentHook,
+};
 
 static void InitRustApiOnce() {
     constexpr uint32_t kExpectedRustAbiVersion = 3;
@@ -403,11 +669,21 @@ static void InitRustApiOnce() {
         OptionalSym(handle, "forma_ohos_session_ax_perform_action", &api.ax_perform_action);
         const int32_t hs = api.abi_handshake(kExpectedRustAbiVersion);
         if (hs == 0) {
+            // Register ArkUI_NodeContent hooks outside g_mutex before exposing g_rust_api_ready.
+            const int32_t nc_rc = api.node_content_register(&kNodeContentHooks);
+            if (nc_rc != 0) {
+                FORMA_LOGW("forma_ohos_node_content_register failed rc=%{public}d", nc_rc);
+            }
             ok = true;
             MutexGuard lock(g_mutex);
             g_rust_api = api;
             g_rust_api_ready = true;
-            g_state.rust_so_loaded = true;
+            g_windows.rust_so_loaded = true;
+            for (size_t i = 0; i < kMaxHostWindows; ++i) {
+                if (g_windows.slots[i].in_use) {
+                    g_windows.slots[i].state.rust_so_loaded = true;
+                }
+            }
         } else {
             FORMA_LOGE("forma_ohos_abi_handshake failed rc=%{public}d expected=%{public}u",
                        hs,
@@ -446,15 +722,6 @@ static void InitImeA11yApisOnce() {
 
 void EnsureImeA11yApisLoaded() {
     (void)pthread_once(&g_ime_a11y_init_once, InitImeA11yApisOnce);
-}
-
-void ClearPendingA11yActionsLocked() {
-    // Caller must hold g_mutex.
-    for (size_t i = 0; i < g_state.pending_a11y_count; ++i) {
-        free(g_state.pending_a11y_actions[i].text);
-        g_state.pending_a11y_actions[i] = {};
-    }
-    g_state.pending_a11y_count = 0;
 }
 
 bool IsSupportedA11yAction(uint32_t action) {
@@ -519,14 +786,18 @@ bool IsValidAsciiBcp47Fallback(const char* raw, size_t len) {
 
 // Retained for native InputMethod_TextEditorProxy attachment (PENDING-HARDWARE-OHOS);
 // JsGetImeCursorRect stays pure read so @kit.IMEKit drives cursor anchoring until then.
-[[maybe_unused]] int32_t NotifyImeCursorRectNative(const FormaOhosImeCursorRect& rect) {
+[[maybe_unused]] int32_t NotifyImeCursorRectNative(uint64_t window_id, const FormaOhosImeCursorRect& rect) {
     EnsureImeA11yApisLoaded();
     void* proxy = nullptr;
     float scale = 1.0f;
     {
         MutexGuard lock(g_mutex);
-        proxy = g_state.ime_proxy;
-        scale = g_state.display_scale;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr) {
+            return kErrJsUnavailable;
+        }
+        proxy = slot->state.ime_proxy;
+        scale = slot->state.display_scale;
     }
     if (!isfinite(scale) || scale <= 0.0f) {
         scale = 1.0f;
@@ -615,23 +886,41 @@ int32_t A11yExecuteActionCB(int64_t element_id, uint32_t action, void* action_ar
     }
 
     // IPC thread only enqueues under g_mutex; never acquires g_draw_mutex or touches thread_local HOST.
+    // OpenHarmony API 13+ callback ABI carries no provider/window user-data, so target the
+    // active primary slot (or first registered live slot) until per-provider dispatch exists.
     napi_threadsafe_function tsfn = nullptr;
     {
         MutexGuard lock(g_mutex);
+        HostWindowSlot* target_slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        if (target_slot == nullptr ||
+            !target_slot->state.a11y_callbacks_registered ||
+            target_slot->state.session_id == 0) {
+            target_slot = nullptr;
+            for (size_t i = 0; i < kMaxHostWindows; ++i) {
+                HostWindowSlot& candidate = g_windows.slots[i];
+                if (candidate.in_use &&
+                    candidate.state.a11y_callbacks_registered &&
+                    candidate.state.session_id != 0) {
+                    target_slot = &candidate;
+                    break;
+                }
+            }
+        }
         if (!g_rust_api_ready ||
             g_rust_api.ax_perform_action == nullptr ||
-            g_state.session_id == 0 ||
-            g_state.pending_a11y_count >= kMaxPendingA11yActions) {
+            target_slot == nullptr ||
+            target_slot->state.session_id == 0 ||
+            target_slot->state.pending_a11y_count >= kMaxPendingA11yActions) {
             free(copied_text);
             return kA11yResultFailed;
         }
-        PendingA11yAction slot = {};
-        slot.element_id = static_cast<uint64_t>(element_id);
-        slot.action = action;
-        slot.text = copied_text;
-        slot.text_len = copied_len;
-        g_state.pending_a11y_actions[g_state.pending_a11y_count] = slot;
-        g_state.pending_a11y_count += 1;
+        PendingA11yAction item = {};
+        item.element_id = static_cast<uint64_t>(element_id);
+        item.action = action;
+        item.text = copied_text;
+        item.text_len = copied_len;
+        target_slot->state.pending_a11y_actions[target_slot->state.pending_a11y_count] = item;
+        target_slot->state.pending_a11y_count += 1;
         tsfn = g_a11y_tsfn;
     }
     if (tsfn != nullptr) {
@@ -663,51 +952,79 @@ OhosA11yProviderCallbacks g_a11y_callbacks = {
 
 void BindAccessibilityProviderForXComponent(OH_NativeXComponent* native_xc) {
     EnsureImeA11yApisLoaded();
-    if (native_xc == nullptr ||
-        g_a11y_api.get_native_provider == nullptr ||
+    if (native_xc == nullptr) {
+        FORMA_LOGW("AccessibilityProvider received null XComponent");
+        return;
+    }
+    uint64_t window_id = 0;
+    {
+        MutexGuard lock(g_mutex);
+        HostWindowSlot* slot = FindOrAllocSlotByComponentLocked(native_xc, nullptr);
+        if (slot == nullptr) {
+            return;
+        }
+        window_id = slot->window_id;
+    }
+    if (g_a11y_api.get_native_provider == nullptr ||
         g_a11y_api.register_callback == nullptr) {
         MutexGuard lock(g_mutex);
-        g_state.a11y_callbacks_registered = false;
-        g_state.a11y_bound = false;
-        g_state.a11y_provider = nullptr;
-        g_state.a11y_provider_rc = kErrJsUnavailable;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr) {
+            slot->state.a11y_callbacks_registered = false;
+            slot->state.a11y_bound = false;
+            slot->state.a11y_provider = nullptr;
+            slot->state.a11y_provider_rc = kErrJsUnavailable;
+        }
         FORMA_LOGW("AccessibilityProvider symbols unavailable; rc=%{public}d", kErrJsUnavailable);
         return;
     }
     void* provider = nullptr;
     const int32_t get_rc = g_a11y_api.get_native_provider(native_xc, &provider);
     if (get_rc != 0 || provider == nullptr) {
+        const int32_t err_rc = (get_rc != 0) ? get_rc : kErrJsUnavailable;
         MutexGuard lock(g_mutex);
-        g_state.a11y_callbacks_registered = false;
-        g_state.a11y_bound = false;
-        g_state.a11y_provider = nullptr;
-        g_state.a11y_provider_rc = (get_rc != 0) ? get_rc : kErrJsUnavailable;
-        FORMA_LOGW("GetNativeAccessibilityProvider failed rc=%{public}d", g_state.a11y_provider_rc);
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr) {
+            slot->state.a11y_callbacks_registered = false;
+            slot->state.a11y_bound = false;
+            slot->state.a11y_provider = nullptr;
+            slot->state.a11y_provider_rc = err_rc;
+        }
+        FORMA_LOGW("GetNativeAccessibilityProvider failed rc=%{public}d", err_rc);
         return;
     }
     const int32_t reg_rc = g_a11y_api.register_callback(provider, &g_a11y_callbacks);
     MutexGuard lock(g_mutex);
-    g_state.a11y_provider = provider;
-    g_state.a11y_callbacks_registered = (reg_rc == 0);
+    HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+    if (slot == nullptr) {
+        return;
+    }
+    slot->state.a11y_provider = provider;
+    slot->state.a11y_callbacks_registered = (reg_rc == 0);
     // Keep a11y_bound false honestly until the 6 virtual node-discovery callbacks are verified
     // on API 13+ SDK hardware (PENDING-HARDWARE-OHOS).
-    g_state.a11y_bound = false;
-    g_state.a11y_provider_rc = reg_rc;
-    FORMA_LOGW("FORMA_OHOS_A11Y_PROVIDER callbacks_registered=%{public}d bound=0 rc=%{public}d",
-               g_state.a11y_callbacks_registered ? 1 : 0,
+    slot->state.a11y_bound = false;
+    slot->state.a11y_provider_rc = reg_rc;
+    FORMA_LOGW("FORMA_OHOS_A11Y_PROVIDER win=%{public}llu callbacks_registered=%{public}d bound=0 rc=%{public}d",
+               static_cast<unsigned long long>(window_id),
+               slot->state.a11y_callbacks_registered ? 1 : 0,
                reg_rc);
 }
 
 void ProbeImeNativeControllerStatus() {
     EnsureImeA11yApisLoaded();
     MutexGuard lock(g_mutex);
+    HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+    if (slot == nullptr) {
+        return;
+    }
     if (g_ime_api.controller_attach == nullptr || g_ime_api.cursor_info_create == nullptr) {
-        g_state.ime_bound = false;
-        g_state.ime_attach_rc = kErrJsUnavailable;
-    } else if (g_state.ime_proxy == nullptr) {
+        slot->state.ime_bound = false;
+        slot->state.ime_attach_rc = kErrJsUnavailable;
+    } else if (slot->state.ime_proxy == nullptr) {
         // Native attach requires a live InputMethod_TextEditorProxy bound to an active text editor.
-        g_state.ime_bound = false;
-        g_state.ime_attach_rc = kErrJsUnavailable;
+        slot->state.ime_bound = false;
+        slot->state.ime_attach_rc = kErrJsUnavailable;
     }
 }
 
@@ -718,13 +1035,13 @@ bool AppearanceEqual(const FormaOhosAppearance& a, const FormaOhosAppearance& b)
            a.reduced_motion == b.reduced_motion;
 }
 
-FormaOhosAppearance CurrentAppearanceLocked() {
+FormaOhosAppearance CurrentAppearanceLocked(const HostState& state) {
     // Caller must hold g_mutex.
     FormaOhosAppearance app = {};
-    app.form_factor = g_state.is_pc_form_factor ? 1u : 0u;
-    app.dark = g_state.dark_mode ? 1u : 0u;
-    app.contrast_mode = g_state.contrast_mode;
-    app.reduced_motion = g_state.reduced_motion ? 1u : 0u;
+    app.form_factor = state.is_pc_form_factor ? 1u : 0u;
+    app.dark = state.dark_mode ? 1u : 0u;
+    app.contrast_mode = state.contrast_mode;
+    app.reduced_motion = state.reduced_motion ? 1u : 0u;
     return app;
 }
 
@@ -734,66 +1051,84 @@ const RustOhosApi* EnsureRustApiLoaded() {
     return g_rust_api_ready ? &g_rust_api : nullptr;
 }
 
+bool PresentRustFrame(OHNativeWindow* window,
+                      uint64_t width,
+                      uint64_t height,
+                      uint32_t session_id,
+                      uint32_t render_w,
+                      uint32_t render_h,
+                      bool dark_mode,
+                      int64_t* out_ax_count);
+
 void DrainPendingA11yActionsOnUiThread() {
     const RustOhosApi* api = EnsureRustApiLoaded();
     if (api == nullptr || api->ax_perform_action == nullptr) {
         return;
     }
     PendingA11yAction batch[kMaxPendingA11yActions] = {};
-    size_t count = 0;
-    {
-        MutexGuard draw_lock(g_draw_mutex);
-        uint32_t sid = 0;
-        OHNativeWindow* target = nullptr;
-        uint64_t width = 0;
-        uint64_t height = 0;
-        uint32_t rw = 0;
-        uint32_t rh = 0;
-        bool dark_mode = false;
+    for (size_t slot_idx = 0; slot_idx < kMaxHostWindows; ++slot_idx) {
+        size_t count = 0;
         {
-            MutexGuard lock(g_mutex);
-            count = g_state.pending_a11y_count;
-            if (count == 0) {
-                return;
+            MutexGuard draw_lock(g_draw_mutex);
+            uint64_t window_id = 0;
+            uint32_t sid = 0;
+            OHNativeWindow* target = nullptr;
+            uint64_t width = 0;
+            uint64_t height = 0;
+            uint32_t rw = 0;
+            uint32_t rh = 0;
+            bool dark_mode = false;
+            {
+                MutexGuard lock(g_mutex);
+                HostWindowSlot& slot = g_windows.slots[slot_idx];
+                if (!slot.in_use || slot.state.pending_a11y_count == 0) {
+                    continue;
+                }
+                count = slot.state.pending_a11y_count;
+                for (size_t i = 0; i < count; ++i) {
+                    batch[i] = slot.state.pending_a11y_actions[i];
+                    slot.state.pending_a11y_actions[i] = {};
+                }
+                slot.state.pending_a11y_count = 0;
+                window_id = slot.window_id;
+                sid = slot.state.session_id;
+                target = slot.state.window;
+                width = slot.state.width;
+                height = slot.state.height;
+                rw = slot.state.render_w;
+                rh = slot.state.render_h;
+                dark_mode = slot.state.dark_mode;
             }
-            for (size_t i = 0; i < count; ++i) {
-                batch[i] = g_state.pending_a11y_actions[i];
-                g_state.pending_a11y_actions[i] = {};
-            }
-            g_state.pending_a11y_count = 0;
-            sid = g_state.session_id;
-            target = g_state.window;
-            width = g_state.width;
-            height = g_state.height;
-            rw = g_state.render_w;
-            rh = g_state.render_h;
-            dark_mode = g_state.dark_mode;
-        }
-        bool any_handled = false;
-        if (sid != 0) {
-            for (size_t i = 0; i < count; ++i) {
-                const uint8_t* ptr =
-                    batch[i].text != nullptr ? reinterpret_cast<const uint8_t*>(batch[i].text) : nullptr;
-                const int32_t rc = api->ax_perform_action(
-                    sid, batch[i].element_id, batch[i].action, ptr, batch[i].text_len);
-                if (rc == 1) {
-                    any_handled = true;
+            bool any_handled = false;
+            if (sid != 0) {
+                for (size_t i = 0; i < count; ++i) {
+                    const uint8_t* ptr =
+                        batch[i].text != nullptr ? reinterpret_cast<const uint8_t*>(batch[i].text) : nullptr;
+                    const int32_t rc = api->ax_perform_action(
+                        sid, batch[i].element_id, batch[i].action, ptr, batch[i].text_len);
+                    if (rc == 1) {
+                        any_handled = true;
+                    }
+                }
+                if (any_handled) {
+                    (void)api->tick(sid);
+                    int64_t ax_count = 0;
+                    if (target != nullptr && width > 0 && height > 0 &&
+                        PresentRustFrame(target, width, height, sid, rw, rh, dark_mode, &ax_count)) {
+                        MutexGuard lock(g_mutex);
+                        HostWindowSlot* live = FindSlotByWindowIdLocked(window_id);
+                        if (live != nullptr && live->state.session_id == sid) {
+                            live->state.frames_presented += 1;
+                            live->state.last_ax_count = ax_count;
+                        }
+                    }
                 }
             }
-            if (any_handled) {
-                (void)api->tick(sid);
-                int64_t ax_count = 0;
-                if (target != nullptr && width > 0 && height > 0 &&
-                    PresentRustFrame(target, width, height, sid, rw, rh, dark_mode, &ax_count)) {
-                    MutexGuard lock(g_mutex);
-                    g_state.frames_presented += 1;
-                    g_state.last_ax_count = ax_count;
-                }
-            }
         }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        free(batch[i].text);
+        for (size_t i = 0; i < count; ++i) {
+            free(batch[i].text);
+            batch[i] = {};
+        }
     }
 }
 
@@ -814,9 +1149,9 @@ void ComputeRenderSize(uint64_t surface_w, uint64_t surface_h, uint32_t* out_w, 
     *out_h = static_cast<uint32_t>(rh);
 }
 
-void SaveFhmcSnapshotLocked(const RustOhosApi* api, uint32_t sid) {
+void SaveFhmcSnapshotLocked(const RustOhosApi* api, uint64_t window_id, uint32_t sid) {
     // Caller must hold g_draw_mutex (and NOT g_mutex).
-    if (api == nullptr || sid == 0) {
+    if (api == nullptr || window_id == 0 || sid == 0) {
         return;
     }
     OwnedArray<uint8_t> packet;
@@ -841,14 +1176,20 @@ void SaveFhmcSnapshotLocked(const RustOhosApi* api, uint32_t sid) {
     uint64_t seq = 0;
     {
         MutexGuard lock(g_mutex);
-        old_buf = g_state.saved_fhmc;
-        g_state.saved_fhmc = raw;
-        g_state.saved_fhmc_len = len;
-        g_state.saved_fhmc_seq += 1;
-        seq = g_state.saved_fhmc_seq;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr) {
+            free(raw);
+            return;
+        }
+        old_buf = slot->state.saved_fhmc;
+        slot->state.saved_fhmc = raw;
+        slot->state.saved_fhmc_len = len;
+        slot->state.saved_fhmc_seq += 1;
+        seq = slot->state.saved_fhmc_seq;
     }
     free(old_buf);
-    FORMA_LOGW("FORMA_OHOS_SNAPSHOT_SAVED len=%{public}zu seq=%{public}llu",
+    FORMA_LOGW("FORMA_OHOS_SNAPSHOT_SAVED win=%{public}llu len=%{public}zu seq=%{public}llu",
+               static_cast<unsigned long long>(window_id),
                len,
                static_cast<unsigned long long>(seq));
 }
@@ -1091,6 +1432,7 @@ bool PresentRustFrame(OHNativeWindow* window,
 
 bool ApplyAppearanceLocked(const RustOhosApi* api, const FormaOhosAppearance& desired) {
     // Caller must hold g_draw_mutex (and NOT g_mutex).
+    uint64_t window_id = 0;
     OHNativeWindow* target = nullptr;
     uint32_t sid = 0;
     uint64_t width = 0;
@@ -1100,23 +1442,29 @@ bool ApplyAppearanceLocked(const RustOhosApi* api, const FormaOhosAppearance& de
     bool needs_present = false;
     {
         MutexGuard lock(g_mutex);
-        target = g_state.window;
-        sid = g_state.session_id;
-        width = g_state.width;
-        height = g_state.height;
-        rw = g_state.render_w;
-        rh = g_state.render_h;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return false;
+        }
+        window_id = slot->window_id;
+        target = slot->state.window;
+        sid = slot->state.session_id;
+        width = slot->state.width;
+        height = slot->state.height;
+        rw = slot->state.render_w;
+        rh = slot->state.render_h;
         if (api == nullptr || sid == 0) {
             // Queue desired appearance for session creation without marking it applied.
-            g_state.is_pc_form_factor = (desired.form_factor != 0);
-            g_state.dark_mode = (desired.dark != 0);
-            g_state.contrast_mode = desired.contrast_mode;
-            g_state.reduced_motion = (desired.reduced_motion != 0);
+            slot->state.is_pc_form_factor = (desired.form_factor != 0);
+            slot->state.dark_mode = (desired.dark != 0);
+            slot->state.contrast_mode = desired.contrast_mode;
+            slot->state.reduced_motion = (desired.reduced_motion != 0);
             return true;
         }
         const bool changed =
-            !g_state.has_applied_appearance || !AppearanceEqual(g_state.applied_appearance, desired);
-        needs_present = changed || (g_state.frames_presented == 0);
+            !slot->state.has_applied_appearance ||
+            !AppearanceEqual(slot->state.applied_appearance, desired);
+        needs_present = changed || (slot->state.frames_presented == 0);
     }
     if (!needs_present) {
         return true;
@@ -1126,24 +1474,32 @@ bool ApplyAppearanceLocked(const RustOhosApi* api, const FormaOhosAppearance& de
     }
     {
         MutexGuard lock(g_mutex);
-        g_state.is_pc_form_factor = (desired.form_factor != 0);
-        g_state.dark_mode = (desired.dark != 0);
-        g_state.contrast_mode = desired.contrast_mode;
-        g_state.reduced_motion = (desired.reduced_motion != 0);
-        g_state.applied_appearance = desired;
-        g_state.has_applied_appearance = true;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr || slot->state.session_id != sid) {
+            return false;
+        }
+        slot->state.is_pc_form_factor = (desired.form_factor != 0);
+        slot->state.dark_mode = (desired.dark != 0);
+        slot->state.contrast_mode = desired.contrast_mode;
+        slot->state.reduced_motion = (desired.reduced_motion != 0);
+        slot->state.applied_appearance = desired;
+        slot->state.has_applied_appearance = true;
     }
     int64_t ax_count = 0;
     if (target != nullptr && width > 0 && height > 0 &&
         PresentRustFrame(target, width, height, sid, rw, rh, desired.dark != 0, &ax_count)) {
         MutexGuard lock(g_mutex);
-        g_state.frames_presented += 1;
-        g_state.last_ax_count = ax_count;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.session_id == sid) {
+            slot->state.frames_presented += 1;
+            slot->state.last_ax_count = ax_count;
+        }
     }
     return true;
 }
 
 uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
+                                    uint64_t window_id,
                                     OHNativeWindow* window,
                                     uint64_t width,
                                     uint64_t height,
@@ -1181,66 +1537,70 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     uint64_t copied_locale_seq = 0;
     {
         MutexGuard lock(g_mutex);
-        old_sid = g_state.session_id;
-        was_attached = g_state.surface_attached;
-        g_state.surface_attached = false;
-        g_state.session_id = 0;
-        if (old_sid != 0) {
-            g_state.window = nullptr;
-            g_state.width = 0;
-            g_state.height = 0;
-            g_state.render_w = 0;
-            g_state.render_h = 0;
-            g_state.last_ax_count = 0;
-            ClearPendingA11yActionsLocked();
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr) {
+            return 0;
         }
-        if (g_state.pending_avoid_len > 0 && pending_buf_ok) {
-            const size_t copy_len = g_state.pending_avoid_len <= kMaxAvoidAreaJsonLen
-                ? g_state.pending_avoid_len
+        old_sid = slot->state.session_id;
+        was_attached = slot->state.surface_attached;
+        slot->state.surface_attached = false;
+        slot->state.session_id = 0;
+        if (old_sid != 0) {
+            slot->state.window = nullptr;
+            slot->state.width = 0;
+            slot->state.height = 0;
+            slot->state.render_w = 0;
+            slot->state.render_h = 0;
+            slot->state.last_ax_count = 0;
+            ClearPendingA11yActionsLocked(slot->state);
+        }
+        if (slot->state.pending_avoid_len > 0 && pending_buf_ok) {
+            const size_t copy_len = slot->state.pending_avoid_len <= kMaxAvoidAreaJsonLen
+                ? slot->state.pending_avoid_len
                 : kMaxAvoidAreaJsonLen;
-            memcpy(pending_avoid.data(), g_state.pending_avoid_area, copy_len);
+            memcpy(pending_avoid.data(), slot->state.pending_avoid_area, copy_len);
             pending_avoid.data()[copy_len] = '\0';
             pending_avoid_len = copy_len;
-            copied_avoid_seq = g_state.pending_avoid_seq;
+            copied_avoid_seq = slot->state.pending_avoid_seq;
         }
-        if (g_state.has_pending_fold_posture) {
+        if (slot->state.has_pending_fold_posture) {
             has_pending_fold = true;
-            pending_fold_is_foldable = g_state.pending_fold_is_foldable;
-            pending_fold_state = g_state.pending_fold_state;
-            pending_fold_x = g_state.pending_fold_x;
-            pending_fold_y = g_state.pending_fold_y;
-            pending_fold_w = g_state.pending_fold_w;
-            pending_fold_h = g_state.pending_fold_h;
-            copied_fold_seq = g_state.pending_fold_seq;
+            pending_fold_is_foldable = slot->state.pending_fold_is_foldable;
+            pending_fold_state = slot->state.pending_fold_state;
+            pending_fold_x = slot->state.pending_fold_x;
+            pending_fold_y = slot->state.pending_fold_y;
+            pending_fold_w = slot->state.pending_fold_w;
+            pending_fold_h = slot->state.pending_fold_h;
+            copied_fold_seq = slot->state.pending_fold_seq;
         }
-        if (g_state.has_pending_fold_creases && pending_creases_buf_ok) {
+        if (slot->state.has_pending_fold_creases && pending_creases_buf_ok) {
             has_pending_creases = true;
-            pending_creases_is_foldable = g_state.pending_creases_is_foldable;
-            pending_creases_state = g_state.pending_creases_state;
-            const size_t copy_len = g_state.pending_fold_creases_len <= kMaxFoldCreasesJsonLen
-                ? g_state.pending_fold_creases_len
+            pending_creases_is_foldable = slot->state.pending_creases_is_foldable;
+            pending_creases_state = slot->state.pending_creases_state;
+            const size_t copy_len = slot->state.pending_fold_creases_len <= kMaxFoldCreasesJsonLen
+                ? slot->state.pending_fold_creases_len
                 : kMaxFoldCreasesJsonLen;
             if (copy_len > 0) {
-                memcpy(pending_creases.data(), g_state.pending_fold_creases, copy_len);
+                memcpy(pending_creases.data(), slot->state.pending_fold_creases, copy_len);
             }
             pending_creases.data()[copy_len] = '\0';
             pending_creases_len = copy_len;
-            copied_creases_seq = g_state.pending_fold_creases_seq;
+            copied_creases_seq = slot->state.pending_fold_creases_seq;
         }
-        if (g_state.has_pending_scale_factor) {
+        if (slot->state.has_pending_scale_factor) {
             has_pending_scale = true;
-            pending_scale = g_state.pending_scale_factor;
-            copied_scale_seq = g_state.pending_scale_seq;
+            pending_scale = slot->state.pending_scale_factor;
+            copied_scale_seq = slot->state.pending_scale_seq;
         }
-        if (g_state.has_pending_locale && g_state.pending_locale_len > 0) {
+        if (slot->state.has_pending_locale && slot->state.pending_locale_len > 0) {
             has_pending_locale = true;
-            const size_t copy_len = g_state.pending_locale_len <= kMaxLocaleTagLen
-                ? g_state.pending_locale_len
+            const size_t copy_len = slot->state.pending_locale_len <= kMaxLocaleTagLen
+                ? slot->state.pending_locale_len
                 : kMaxLocaleTagLen;
-            memcpy(pending_locale, g_state.pending_locale, copy_len);
+            memcpy(pending_locale, slot->state.pending_locale, copy_len);
             pending_locale[copy_len] = '\0';
             pending_locale_len = copy_len;
-            copied_locale_seq = g_state.pending_locale_seq;
+            copied_locale_seq = slot->state.pending_locale_seq;
         }
     }
     if (!pending_buf_ok) {
@@ -1248,7 +1608,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     }
     if (old_sid != 0) {
         if (was_attached) {
-            SaveFhmcSnapshotLocked(api, old_sid);
+            SaveFhmcSnapshotLocked(api, window_id, old_sid);
         }
         (void)api->close(old_sid);
     }
@@ -1258,21 +1618,22 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     uint64_t copied_fhmc_seq = 0;
     {
         MutexGuard lock(g_mutex);
-        if (g_state.saved_fhmc != nullptr && g_state.saved_fhmc_len > 0) {
-            fhmc_ptr = g_state.saved_fhmc;
-            fhmc_len = g_state.saved_fhmc_len;
-            copied_fhmc_seq = g_state.saved_fhmc_seq;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.saved_fhmc != nullptr && slot->state.saved_fhmc_len > 0) {
+            fhmc_ptr = slot->state.saved_fhmc;
+            fhmc_len = slot->state.saved_fhmc_len;
+            copied_fhmc_seq = slot->state.saved_fhmc_seq;
         }
     }
     OwnedArray<uint8_t> pending_fhmc;
     size_t pending_fhmc_len = 0;
     if (fhmc_len > 0) {
         if (!pending_fhmc.alloc(fhmc_len)) {
-            // Preserve g_state.saved_fhmc untouched so a later recreate can retry restore.
+            // Preserve slot->state.saved_fhmc untouched so a later recreate can retry restore.
             FORMA_LOGW("EnsureSessionCreatedLocked pending FHMC buffer OOM");
         } else {
             // Safe outside g_mutex: caller holds g_draw_mutex, which exclusively serializes
-            // every writer/freer of g_state.saved_fhmc (SaveFhmcSnapshotLocked and this function).
+            // every writer/freer of saved_fhmc (SaveFhmcSnapshotLocked, OnSurfaceDestroyedCB, and this function).
             memcpy(pending_fhmc.data(), fhmc_ptr, fhmc_len);
             pending_fhmc_len = fhmc_len;
         }
@@ -1297,7 +1658,12 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     FormaOhosAppearance desired_app = {};
     {
         MutexGuard lock(g_mutex);
-        desired_app = CurrentAppearanceLocked();
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr) {
+            (void)api->close(sid);
+            return 0;
+        }
+        desired_app = CurrentAppearanceLocked(slot->state);
         desired_app.dark = dark_mode ? 1u : 0u;
     }
     const int32_t app_rc = api->set_appearance(sid, &desired_app);
@@ -1311,10 +1677,11 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             uint8_t* old_buf = nullptr;
             {
                 MutexGuard lock(g_mutex);
-                if (g_state.saved_fhmc_seq == copied_fhmc_seq) {
-                    old_buf = g_state.saved_fhmc;
-                    g_state.saved_fhmc = nullptr;
-                    g_state.saved_fhmc_len = 0;
+                HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+                if (slot != nullptr && slot->state.saved_fhmc_seq == copied_fhmc_seq) {
+                    old_buf = slot->state.saved_fhmc;
+                    slot->state.saved_fhmc = nullptr;
+                    slot->state.saved_fhmc_len = 0;
                 }
             }
             free(old_buf);
@@ -1367,38 +1734,43 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
 
     {
         MutexGuard lock(g_mutex);
-        g_state.window = window;
-        g_state.width = width;
-        g_state.height = height;
-        g_state.session_id = sid;
-        g_state.surface_attached = true;
-        g_state.render_w = rw;
-        g_state.render_h = rh;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr) {
+            (void)api->close(sid);
+            return 0;
+        }
+        slot->state.window = window;
+        slot->state.width = width;
+        slot->state.height = height;
+        slot->state.session_id = sid;
+        slot->state.surface_attached = true;
+        slot->state.render_w = rw;
+        slot->state.render_h = rh;
         if (applied_ok) {
-            g_state.applied_appearance = desired_app;
-            g_state.has_applied_appearance = true;
+            slot->state.applied_appearance = desired_app;
+            slot->state.has_applied_appearance = true;
         } else {
-            g_state.has_applied_appearance = false;
+            slot->state.has_applied_appearance = false;
         }
-        if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
-            g_state.pending_avoid_area[0] = '\0';
-            g_state.pending_avoid_len = 0;
+        if (pending_buf_ok && pending_avoid_len > 0 && slot->state.pending_avoid_seq == copied_avoid_seq) {
+            slot->state.pending_avoid_area[0] = '\0';
+            slot->state.pending_avoid_len = 0;
         }
-        if (has_pending_fold && g_state.pending_fold_seq == copied_fold_seq) {
-            g_state.has_pending_fold_posture = false;
+        if (has_pending_fold && slot->state.pending_fold_seq == copied_fold_seq) {
+            slot->state.has_pending_fold_posture = false;
         }
-        if (has_pending_creases && g_state.pending_fold_creases_seq == copied_creases_seq) {
-            g_state.has_pending_fold_creases = false;
-            g_state.pending_fold_creases[0] = '\0';
-            g_state.pending_fold_creases_len = 0;
+        if (has_pending_creases && slot->state.pending_fold_creases_seq == copied_creases_seq) {
+            slot->state.has_pending_fold_creases = false;
+            slot->state.pending_fold_creases[0] = '\0';
+            slot->state.pending_fold_creases_len = 0;
         }
-        if (has_pending_scale && g_state.pending_scale_seq == copied_scale_seq) {
-            g_state.has_pending_scale_factor = false;
+        if (has_pending_scale && slot->state.pending_scale_seq == copied_scale_seq) {
+            slot->state.has_pending_scale_factor = false;
         }
-        if (has_pending_locale && g_state.pending_locale_seq == copied_locale_seq) {
-            g_state.has_pending_locale = false;
-            g_state.pending_locale[0] = '\0';
-            g_state.pending_locale_len = 0;
+        if (has_pending_locale && slot->state.pending_locale_seq == copied_locale_seq) {
+            slot->state.has_pending_locale = false;
+            slot->state.pending_locale[0] = '\0';
+            slot->state.pending_locale_len = 0;
         }
     }
     *out_rw = rw;
@@ -1427,18 +1799,25 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     DrainPendingA11yActionsOnUiThread();
     auto* native_window = static_cast<OHNativeWindow*>(window);
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     bool dark_mode = false;
     {
         MutexGuard lock(g_mutex);
-        dark_mode = g_state.dark_mode;
+        HostWindowSlot* slot = FindOrAllocSlotByComponentLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        window_id = slot->window_id;
+        dark_mode = slot->state.dark_mode;
         if (api == nullptr) {
-            g_state.window = native_window;
-            g_state.width = width;
-            g_state.height = height;
-            g_state.surface_attached = true;
+            slot->state.window = native_window;
+            slot->state.width = width;
+            slot->state.height = height;
+            slot->state.surface_attached = true;
         }
     }
-    FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED w=%{public}llu h=%{public}llu",
+    FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED win=%{public}llu w=%{public}llu h=%{public}llu",
+               static_cast<unsigned long long>(window_id),
                static_cast<unsigned long long>(width),
                static_cast<unsigned long long>(height));
     if (api == nullptr) {
@@ -1447,12 +1826,16 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
 
     uint32_t rw = 0;
     uint32_t rh = 0;
-    const uint32_t sid = EnsureSessionCreatedLocked(api, native_window, width, height, dark_mode, &rw, &rh);
+    const uint32_t sid =
+        EnsureSessionCreatedLocked(api, window_id, native_window, width, height, dark_mode, &rw, &rh);
     int64_t ax_count = 0;
     if (sid != 0 && PresentRustFrame(native_window, width, height, sid, rw, rh, dark_mode, &ax_count)) {
         MutexGuard lock(g_mutex);
-        g_state.frames_presented += 1;
-        g_state.last_ax_count = ax_count;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.session_id == sid) {
+            slot->state.frames_presented += 1;
+            slot->state.last_ax_count = ax_count;
+        }
     }
 }
 
@@ -1472,16 +1855,22 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
     DrainPendingA11yActionsOnUiThread();
     auto* native_window = static_cast<OHNativeWindow*>(window);
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     uint32_t sid = 0;
     bool dark_mode = false;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
-        dark_mode = g_state.dark_mode;
+        HostWindowSlot* slot = FindOrAllocSlotByComponentLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        window_id = slot->window_id;
+        sid = slot->state.session_id;
+        dark_mode = slot->state.dark_mode;
         if (api == nullptr && sid == 0) {
-            g_state.window = native_window;
-            g_state.width = width;
-            g_state.height = height;
+            slot->state.window = native_window;
+            slot->state.width = width;
+            slot->state.height = height;
         }
     }
     if (api == nullptr) {
@@ -1491,7 +1880,7 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
     uint32_t rw = 0;
     uint32_t rh = 0;
     if (sid == 0) {
-        sid = EnsureSessionCreatedLocked(api, native_window, width, height, dark_mode, &rw, &rh);
+        sid = EnsureSessionCreatedLocked(api, window_id, native_window, width, height, dark_mode, &rw, &rh);
         if (sid == 0) {
             return;
         }
@@ -1503,44 +1892,70 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
             return;
         }
         MutexGuard lock(g_mutex);
-        g_state.window = native_window;
-        g_state.width = width;
-        g_state.height = height;
-        g_state.render_w = rw;
-        g_state.render_h = rh;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot == nullptr || slot->state.session_id != sid) {
+            return;
+        }
+        slot->state.window = native_window;
+        slot->state.width = width;
+        slot->state.height = height;
+        slot->state.render_w = rw;
+        slot->state.render_h = rh;
     }
 
     int64_t ax_count = 0;
     if (sid != 0 && PresentRustFrame(native_window, width, height, sid, rw, rh, dark_mode, &ax_count)) {
         MutexGuard lock(g_mutex);
-        g_state.frames_presented += 1;
-        g_state.last_ax_count = ax_count;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.session_id == sid) {
+            slot->state.frames_presented += 1;
+            slot->state.last_ax_count = ax_count;
+        }
     }
 }
 
 void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
-    (void)component;
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     uint32_t sid = 0;
+    uint8_t* old_fhmc = nullptr;
+    bool is_secondary = false;
     bool already_detached = false;
     bool matched = false;
     {
         MutexGuard lock(g_mutex);
-        if (!g_state.surface_attached) {
+        HostWindowSlot* slot = FindSlotForDestroyLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        if (!slot->state.surface_attached) {
             already_detached = true;
-        } else if (g_state.window == window || window == nullptr) {
+        } else if (slot->state.window == window || window == nullptr) {
             matched = true;
-            sid = g_state.session_id;
-            g_state.surface_attached = false;
-            g_state.session_id = 0;
-            g_state.window = nullptr;
-            g_state.width = 0;
-            g_state.height = 0;
-            g_state.render_w = 0;
-            g_state.render_h = 0;
-            g_state.last_ax_count = 0;
-            ClearPendingA11yActionsLocked();
+            window_id = slot->window_id;
+            sid = slot->state.session_id;
+            old_fhmc = slot->state.saved_fhmc;
+            slot->state.saved_fhmc = nullptr;
+            slot->state.saved_fhmc_len = 0;
+            ClearPendingA11yActionsLocked(slot->state);
+            is_secondary = (window_id != g_windows.primary_window_id);
+            if (is_secondary) {
+                // Release secondary PC window slot completely; sibling windows remain untouched.
+                slot->in_use = false;
+                slot->window_id = 0;
+                slot->component = nullptr;
+                slot->state = {};
+            } else {
+                slot->state.surface_attached = false;
+                slot->state.session_id = 0;
+                slot->state.window = nullptr;
+                slot->state.width = 0;
+                slot->state.height = 0;
+                slot->state.render_w = 0;
+                slot->state.render_h = 0;
+                slot->state.last_ax_count = 0;
+            }
         }
     }
     if (already_detached) {
@@ -1550,11 +1965,16 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     if (!matched) {
         return;
     }
+    free(old_fhmc);
     if (api != nullptr && sid != 0) {
-        SaveFhmcSnapshotLocked(api, sid);
+        if (!is_secondary) {
+            SaveFhmcSnapshotLocked(api, window_id, sid);
+        }
         (void)api->close(sid);
     }
-    FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED");
+    FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED win=%{public}llu secondary=%{public}d",
+               static_cast<unsigned long long>(window_id),
+               is_secondary ? 1 : 0);
 }
 
 bool MapTouchType(OH_NativeXComponent_TouchEventType type, uint8_t* out_kind, bool* out_should_tick) {
@@ -1615,12 +2035,16 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
     uint32_t rh = 0;
     {
         MutexGuard lock(g_mutex);
-        g_state.touch_events += 1;
-        sid = g_state.session_id;
-        surf_w = g_state.width;
-        surf_h = g_state.height;
-        rw = g_state.render_w;
-        rh = g_state.render_h;
+        HostWindowSlot* slot = FindSlotForEventLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        slot->state.touch_events += 1;
+        sid = slot->state.session_id;
+        surf_w = slot->state.width;
+        surf_h = slot->state.height;
+        rw = slot->state.render_w;
+        rh = slot->state.render_h;
     }
 
     const float scale_x = (surf_w > 0 && rw > 0) ? (static_cast<float>(rw) / static_cast<float>(surf_w)) : 1.0f;
@@ -1773,10 +2197,14 @@ void OnKeyEventCB(OH_NativeXComponent* component, void* window) {
     uint32_t mods = 0;
     {
         MutexGuard lock(g_mutex);
-        UpdateModifierState(&g_state.modifier_state, static_cast<int32_t>(code), pressed != 0);
-        mods = g_state.modifier_state;
-        g_state.key_events += 1;
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotForEventLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        UpdateModifierState(&slot->state.modifier_state, static_cast<int32_t>(code), pressed != 0);
+        mods = slot->state.modifier_state;
+        slot->state.key_events += 1;
+        sid = slot->state.session_id;
     }
     if (api != nullptr && sid != 0) {
         (void)api->on_key(sid, static_cast<int32_t>(code), mods, pressed);
@@ -1825,6 +2253,7 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
 
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     uint32_t sid = 0;
     uint64_t surf_w = 0;
     uint64_t surf_h = 0;
@@ -1832,12 +2261,17 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
     uint32_t rh = 0;
     {
         MutexGuard lock(g_mutex);
-        g_state.mouse_events += 1;
-        sid = g_state.session_id;
-        surf_w = g_state.width;
-        surf_h = g_state.height;
-        rw = g_state.render_w;
-        rh = g_state.render_h;
+        HostWindowSlot* slot = FindSlotForEventLocked(component, window);
+        if (slot == nullptr) {
+            return;
+        }
+        window_id = slot->window_id;
+        slot->state.mouse_events += 1;
+        sid = slot->state.session_id;
+        surf_w = slot->state.width;
+        surf_h = slot->state.height;
+        rw = slot->state.render_w;
+        rh = slot->state.render_h;
     }
     float sx = mouse.x;
     float sy = mouse.y;
@@ -1847,8 +2281,11 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
     }
     {
         MutexGuard lock(g_mutex);
-        g_state.last_mouse_x = sx;
-        g_state.last_mouse_y = sy;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr) {
+            slot->state.last_mouse_x = sx;
+            slot->state.last_mouse_y = sy;
+        }
     }
     if (api != nullptr && sid != 0) {
         (void)api->pointer(sid, kind, sx, sy, button);
@@ -1859,7 +2296,6 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
 }
 
 void DispatchHoverEventCB(OH_NativeXComponent* component, bool is_hover) {
-    (void)component;
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
     uint32_t sid = 0;
@@ -1867,9 +2303,13 @@ void DispatchHoverEventCB(OH_NativeXComponent* component, bool is_hover) {
     float hy = 0.0f;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
-        hx = g_state.last_mouse_x;
-        hy = g_state.last_mouse_y;
+        HostWindowSlot* slot = FindSlotForEventLocked(component, nullptr);
+        if (slot == nullptr) {
+            return;
+        }
+        sid = slot->state.session_id;
+        hx = slot->state.last_mouse_x;
+        hy = slot->state.last_mouse_y;
     }
     if (api != nullptr && api->on_hover != nullptr && sid != 0) {
         (void)api->on_hover(sid, is_hover ? 1 : 0, hx, hy);
@@ -1902,8 +2342,12 @@ void DispatchAxisEventCB(OH_NativeXComponent* component,
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        g_state.axis_events += 1;
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotForEventLocked(component, nullptr);
+        if (slot == nullptr) {
+            return;
+        }
+        slot->state.axis_events += 1;
+        sid = slot->state.session_id;
     }
     if (api != nullptr && api->on_axis != nullptr && sid != 0) {
         const int32_t rc = api->on_axis(sid, static_cast<float>(vx), static_cast<float>(vy));
@@ -1965,12 +2409,16 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        sid = slot->state.session_id;
         if (sid == 0) {
-            memcpy(g_state.pending_avoid_area, buf.data(), written);
-            g_state.pending_avoid_area[written] = '\0';
-            g_state.pending_avoid_len = written;
-            g_state.pending_avoid_seq += 1;
+            memcpy(slot->state.pending_avoid_area, buf.data(), written);
+            slot->state.pending_avoid_area[written] = '\0';
+            slot->state.pending_avoid_len = written;
+            slot->state.pending_avoid_seq += 1;
             return MakeBool(env, true);
         }
     }
@@ -2024,16 +2472,20 @@ napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        sid = slot->state.session_id;
         if (sid == 0) {
-            g_state.has_pending_fold_posture = true;
-            g_state.pending_fold_is_foldable = foldable;
-            g_state.pending_fold_state = state;
-            g_state.pending_fold_x = x;
-            g_state.pending_fold_y = y;
-            g_state.pending_fold_w = w;
-            g_state.pending_fold_h = h;
-            g_state.pending_fold_seq += 1;
+            slot->state.has_pending_fold_posture = true;
+            slot->state.pending_fold_is_foldable = foldable;
+            slot->state.pending_fold_state = state;
+            slot->state.pending_fold_x = x;
+            slot->state.pending_fold_y = y;
+            slot->state.pending_fold_w = w;
+            slot->state.pending_fold_h = h;
+            slot->state.pending_fold_seq += 1;
             return MakeBool(env, true);
         }
     }
@@ -2082,15 +2534,19 @@ napi_value JsOnFoldCreases(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        sid = slot->state.session_id;
         if (sid == 0) {
-            g_state.has_pending_fold_creases = true;
-            g_state.pending_creases_is_foldable = foldable;
-            g_state.pending_creases_state = state;
-            memcpy(g_state.pending_fold_creases, buf.data(), written);
-            g_state.pending_fold_creases[written] = '\0';
-            g_state.pending_fold_creases_len = written;
-            g_state.pending_fold_creases_seq += 1;
+            slot->state.has_pending_fold_creases = true;
+            slot->state.pending_creases_is_foldable = foldable;
+            slot->state.pending_creases_state = state;
+            memcpy(slot->state.pending_fold_creases, buf.data(), written);
+            slot->state.pending_fold_creases[written] = '\0';
+            slot->state.pending_fold_creases_len = written;
+            slot->state.pending_fold_creases_seq += 1;
             return MakeBool(env, true);
         }
     }
@@ -2116,15 +2572,21 @@ napi_value JsOnDisplayScale(napi_env env, napi_callback_info info) {
     const float scale = static_cast<float>(raw_scale);
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        window_id = slot->window_id;
+        sid = slot->state.session_id;
         if (sid == 0) {
-            g_state.display_scale = scale;
-            g_state.has_pending_scale_factor = true;
-            g_state.pending_scale_factor = scale;
-            g_state.pending_scale_seq += 1;
+            slot->state.display_scale = scale;
+            slot->state.has_pending_scale_factor = true;
+            slot->state.pending_scale_factor = scale;
+            slot->state.pending_scale_seq += 1;
             return MakeBool(env, true);
         }
     }
@@ -2134,7 +2596,10 @@ napi_value JsOnDisplayScale(napi_env env, napi_callback_info info) {
     const int32_t rc = api->set_scale_factor(sid, scale);
     if (rc == 0) {
         MutexGuard lock(g_mutex);
-        g_state.display_scale = scale;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.session_id == sid) {
+            slot->state.display_scale = scale;
+        }
     }
     return MakeBool(env, rc == 0);
 }
@@ -2175,13 +2640,17 @@ napi_value JsSetLocale(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        sid = slot->state.session_id;
         if (sid == 0) {
-            memcpy(g_state.pending_locale, buf, written);
-            g_state.pending_locale[written] = '\0';
-            g_state.pending_locale_len = written;
-            g_state.has_pending_locale = true;
-            g_state.pending_locale_seq += 1;
+            memcpy(slot->state.pending_locale, buf, written);
+            slot->state.pending_locale[written] = '\0';
+            slot->state.pending_locale_len = written;
+            slot->state.has_pending_locale = true;
+            slot->state.pending_locale_seq += 1;
             return MakeBool(env, true);
         }
     }
@@ -2202,7 +2671,8 @@ napi_value JsGetImeCursorRect(napi_env env, napi_callback_info info) {
         uint32_t sid = 0;
         {
             MutexGuard lock(g_mutex);
-            sid = g_state.session_id;
+            HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+            sid = slot != nullptr ? slot->state.session_id : 0;
         }
         if (api != nullptr && api->get_ime_cursor_rect != nullptr && sid != 0) {
             rc = api->get_ime_cursor_rect(sid, &rect);
@@ -2321,7 +2791,8 @@ napi_value JsPerformAxAction(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || api->ax_perform_action == nullptr || sid == 0) {
         return MakeInt32(env, kErrJsUnavailable);
@@ -2339,11 +2810,14 @@ napi_value JsGetImeA11yBridgeStatus(napi_env env, napi_callback_info info) {
     int32_t a11y_rc = kErrJsUnavailable;
     {
         MutexGuard lock(g_mutex);
-        ime_bound = g_state.ime_bound;
-        ime_rc = g_state.ime_attach_rc;
-        a11y_bound = g_state.a11y_bound;
-        a11y_cb_registered = g_state.a11y_callbacks_registered;
-        a11y_rc = g_state.a11y_provider_rc;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        if (slot != nullptr) {
+            ime_bound = slot->state.ime_bound;
+            ime_rc = slot->state.ime_attach_rc;
+            a11y_bound = slot->state.a11y_bound;
+            a11y_cb_registered = slot->state.a11y_callbacks_registered;
+            a11y_rc = slot->state.a11y_provider_rc;
+        }
     }
     napi_value obj = nullptr;
     if (napi_create_object(env, &obj) != napi_ok) {
@@ -2365,7 +2839,8 @@ napi_value JsOnBackPress(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || api->on_back_press == nullptr || sid == 0) {
         return MakeBool(env, false);
@@ -2413,7 +2888,8 @@ napi_value JsOnKey(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         return MakeInt32(env, kErrJsUnavailable);
@@ -2488,7 +2964,8 @@ napi_value JsOnComposition(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         return MakeInt32(env, kErrJsUnavailable);
@@ -2528,7 +3005,8 @@ napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         return MakeInt32(env, kErrJsUnavailable);
@@ -2562,14 +3040,20 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
     const uint64_t height = static_cast<uint64_t>(h_raw);
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
+    uint64_t window_id = 0;
     OHNativeWindow* target = nullptr;
     uint32_t sid = 0;
     bool dark_mode = false;
     {
         MutexGuard lock(g_mutex);
-        target = g_state.window;
-        sid = g_state.session_id;
-        dark_mode = g_state.dark_mode;
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        window_id = slot->window_id;
+        target = slot->state.window;
+        sid = slot->state.session_id;
+        dark_mode = slot->state.dark_mode;
     }
     if (api != nullptr && sid != 0) {
         uint32_t rw = 0;
@@ -2580,21 +3064,31 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
         }
         {
             MutexGuard lock(g_mutex);
-            g_state.width = width;
-            g_state.height = height;
-            g_state.render_w = rw;
-            g_state.render_h = rh;
+            HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+            if (slot == nullptr || slot->state.session_id != sid) {
+                return MakeBool(env, false);
+            }
+            slot->state.width = width;
+            slot->state.height = height;
+            slot->state.render_w = rw;
+            slot->state.render_h = rh;
         }
         int64_t ax_count = 0;
         if (target != nullptr && PresentRustFrame(target, width, height, sid, rw, rh, dark_mode, &ax_count)) {
             MutexGuard lock(g_mutex);
-            g_state.frames_presented += 1;
-            g_state.last_ax_count = ax_count;
+            HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+            if (slot != nullptr && slot->state.session_id == sid) {
+                slot->state.frames_presented += 1;
+                slot->state.last_ax_count = ax_count;
+            }
         }
     } else if (sid == 0) {
         MutexGuard lock(g_mutex);
-        g_state.width = width;
-        g_state.height = height;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(window_id);
+        if (slot != nullptr && slot->state.session_id == 0) {
+            slot->state.width = width;
+            slot->state.height = height;
+        }
     } else {
         return MakeBool(env, false);
     }
@@ -2663,7 +3157,8 @@ napi_value JsOnImeCommitV3(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         return MakeInt32(env, kErrJsUnavailable);
@@ -2684,7 +3179,8 @@ napi_value JsGetAxSnapshotV3(napi_env env, napi_callback_info info) {
         uint32_t sid = 0;
         {
             MutexGuard lock(g_mutex);
-            sid = g_state.session_id;
+            HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+            sid = slot != nullptr ? slot->state.session_id : 0;
         }
         if (api != nullptr && sid != 0) {
             const int32_t req = api->get_ax_snapshot_v3(sid, nullptr, 0);
@@ -2775,7 +3271,11 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     FormaOhosAppearance desired = {};
     {
         MutexGuard lock(g_mutex);
-        desired = CurrentAppearanceLocked();
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        desired = CurrentAppearanceLocked(slot->state);
     }
     desired.dark = dark ? 1u : 0u;
     return MakeBool(env, ApplyAppearanceLocked(api, desired));
@@ -2788,7 +3288,8 @@ napi_value JsExportContinuity(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         napi_value undef = nullptr;
@@ -2842,7 +3343,8 @@ napi_value JsRestoreContinuity(napi_env env, napi_callback_info info) {
     uint32_t sid = 0;
     {
         MutexGuard lock(g_mutex);
-        sid = g_state.session_id;
+        HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        sid = slot != nullptr ? slot->state.session_id : 0;
     }
     if (api == nullptr || sid == 0) {
         return MakeBool(env, false);
@@ -2870,7 +3372,11 @@ napi_value JsSetFormFactor(napi_env env, napi_callback_info info) {
     FormaOhosAppearance desired = {};
     {
         MutexGuard lock(g_mutex);
-        desired = CurrentAppearanceLocked();
+        HostWindowSlot* slot = GetOrAllocPrimarySlotLocked();
+        if (slot == nullptr) {
+            return MakeBool(env, false);
+        }
+        desired = CurrentAppearanceLocked(slot->state);
     }
     desired.form_factor = is_pc ? 1u : 0u;
     const bool ok = ApplyAppearanceLocked(api, desired);
@@ -2882,23 +3388,30 @@ napi_value JsSetFormFactor(napi_env env, napi_callback_info info) {
 
 napi_value JsGetStatus(napi_env env, napi_callback_info info) {
     (void)info;
-    char buf[384] = {};
+    char buf[448] = {};
     {
         MutexGuard lock(g_mutex);
+        const HostWindowSlot* slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
+        const size_t active_windows = CountActiveWindowsLocked();
+        const HostState empty = {};
+        const HostState& state = slot != nullptr ? slot->state : empty;
+        const uint64_t wid = slot != nullptr ? slot->window_id : 0;
         snprintf(buf,
                  sizeof(buf),
-                 "{\"w\":%llu,\"h\":%llu,\"dark\":%s,\"formFactor\":\"%s\",\"frames\":%llu,\"touches\":%llu,\"keys\":%llu,\"mice\":%llu,\"axes\":%llu,\"ax\":%lld,\"rustSo\":%s}",
-                 static_cast<unsigned long long>(g_state.width),
-                 static_cast<unsigned long long>(g_state.height),
-                 g_state.dark_mode ? "true" : "false",
-                 g_state.is_pc_form_factor ? "pc" : "mobile",
-                 static_cast<unsigned long long>(g_state.frames_presented),
-                 static_cast<unsigned long long>(g_state.touch_events),
-                 static_cast<unsigned long long>(g_state.key_events),
-                 static_cast<unsigned long long>(g_state.mouse_events),
-                 static_cast<unsigned long long>(g_state.axis_events),
-                 static_cast<long long>(g_state.last_ax_count),
-                 g_state.rust_so_loaded ? "true" : "false");
+                 "{\"windowId\":%llu,\"windows\":%zu,\"w\":%llu,\"h\":%llu,\"dark\":%s,\"formFactor\":\"%s\",\"frames\":%llu,\"touches\":%llu,\"keys\":%llu,\"mice\":%llu,\"axes\":%llu,\"ax\":%lld,\"rustSo\":%s}",
+                 static_cast<unsigned long long>(wid),
+                 active_windows,
+                 static_cast<unsigned long long>(state.width),
+                 static_cast<unsigned long long>(state.height),
+                 state.dark_mode ? "true" : "false",
+                 state.is_pc_form_factor ? "pc" : "mobile",
+                 static_cast<unsigned long long>(state.frames_presented),
+                 static_cast<unsigned long long>(state.touch_events),
+                 static_cast<unsigned long long>(state.key_events),
+                 static_cast<unsigned long long>(state.mouse_events),
+                 static_cast<unsigned long long>(state.axis_events),
+                 static_cast<long long>(state.last_ax_count),
+                 g_windows.rust_so_loaded ? "true" : "false");
     }
     napi_value out = nullptr;
     if (napi_create_string_utf8(env, buf, NAPI_AUTO_LENGTH, &out) != napi_ok) {
@@ -2948,6 +3461,10 @@ napi_value Init(napi_env env, napi_value exports) {
         const napi_status unwrap_rc =
             napi_unwrap(env, export_instance, reinterpret_cast<void**>(&native_xc));
         if (unwrap_rc == napi_ok && native_xc != nullptr) {
+            {
+                MutexGuard lock(g_mutex);
+                (void)FindOrAllocSlotByComponentLocked(native_xc, nullptr);
+            }
             const int32_t reg_rc = OH_NativeXComponent_RegisterCallback(native_xc, &g_xc_callback);
             if (reg_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
                 FORMA_LOGE("OH_NativeXComponent_RegisterCallback failed rc=%{public}d", reg_rc);

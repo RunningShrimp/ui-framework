@@ -16,11 +16,15 @@
 
 use std::ptr;
 use std::slice;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forma_kernel::{
-    ColorScheme, ContrastMode, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    ColorScheme, ContrastMode, FormaError, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
     MAX_CLIPBOARD_URI_BYTES, MAX_TOUCH_POINTS,
+};
+use forma_platform::harmonyos::desktop_2in1::OhosCreateWindowConfig;
+use forma_platform::harmonyos::pc_ffi::{
+    OhosPcWindowHooks, clear_pc_window_hooks, register_pc_window_hooks,
 };
 use forma_platform::harmonyos::{
     HarmonyFormFactor, MAX_CONTINUITY_BYTES, MAX_LOCALE_TAG_LEN, OhosTouchPoint,
@@ -149,6 +153,109 @@ pub struct FormaOhosNodeContentHooks {
     pub sync: Option<FormaOhosNodeContentSyncFn>,
     /// Unmount hook.
     pub unmount: Option<FormaOhosNodeContentUnmountFn>,
+}
+
+/// Host callback creating a native HarmonyOS PC `2in1` child window (`> 0` window ID, `<= 0` error).
+///
+/// `parent_id` and `display_id` use `-1` to represent `None`, or `0..=u32::MAX` when present.
+pub type FormaOhosPcCreateWindowFn = unsafe extern "C" fn(
+    name_ptr: *const u8,
+    name_len: usize,
+    window_type: i32,
+    parent_id: i64,
+    display_id: i64,
+    decor_enabled: u8,
+    title_ptr: *const u8,
+    title_len: usize,
+    width_px: u32,
+    height_px: u32,
+) -> i64;
+
+/// Host callback destroying a previously created native HarmonyOS PC child window (`0` on success).
+pub type FormaOhosPcDestroyWindowFn =
+    unsafe extern "C" fn(window_id: u64, name_ptr: *const u8, name_len: usize) -> i32;
+
+/// Host callback toggling native window decor visibility (`0` on success, `< 0` error).
+pub type FormaOhosPcSetWindowDecorVisibleFn =
+    unsafe extern "C" fn(window_id: i32, visible: u8) -> i32;
+
+/// `3 * sizeof(usize)`, zero implicit padding. All 3 slots must be non-null to register.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FormaOhosPcWindowHooks {
+    /// Create-window hook.
+    pub create_window: Option<FormaOhosPcCreateWindowFn>,
+    /// Destroy-window hook.
+    pub destroy_window: Option<FormaOhosPcDestroyWindowFn>,
+    /// Set-window-decor-visible hook.
+    pub set_window_decor_visible: Option<FormaOhosPcSetWindowDecorVisibleFn>,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FormaOhosPcWindowHooks>() == 3 * core::mem::size_of::<usize>());
+    assert!(core::mem::align_of::<FormaOhosPcWindowHooks>() == core::mem::align_of::<usize>());
+};
+
+struct CapiPcWindowHooksBridge {
+    create_window: FormaOhosPcCreateWindowFn,
+    destroy_window: FormaOhosPcDestroyWindowFn,
+    set_window_decor_visible: FormaOhosPcSetWindowDecorVisibleFn,
+}
+
+impl OhosPcWindowHooks for CapiPcWindowHooksBridge {
+    fn create_window(&self, config: &OhosCreateWindowConfig) -> Result<u64, FormaError> {
+        let parent_id = config.parent_id.map_or(-1i64, i64::from);
+        let display_id = config.display_id.map_or(-1i64, i64::from);
+        let (title_ptr, title_len) = match config.title.as_deref() {
+            Some(title) if !title.is_empty() => (title.as_ptr(), title.len()),
+            _ => (ptr::null(), 0),
+        };
+        // SAFETY: Callback was validated non-null during registration and all slices remain live
+        // for this synchronous C call; `create_window` must not retain borrowed pointers.
+        let rc = unsafe {
+            (self.create_window)(
+                config.name.as_ptr(),
+                config.name.len(),
+                config.window_type as i32,
+                parent_id,
+                display_id,
+                u8::from(config.decor_enabled),
+                title_ptr,
+                title_len,
+                config.width_px,
+                config.height_px,
+            )
+        };
+        if rc <= 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("PC native create_window hook failed rc={rc}"),
+            });
+        }
+        Ok(rc as u64)
+    }
+
+    fn destroy_window(&self, window_id: u64, name: &str) -> Result<(), FormaError> {
+        // SAFETY: Callback was validated non-null during registration and `name` stays live
+        // for this synchronous C call.
+        let rc = unsafe { (self.destroy_window)(window_id, name.as_ptr(), name.len()) };
+        if rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("PC native destroy_window hook failed rc={rc}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_window_decor_visible(&self, window_id: i32, visible: bool) -> Result<(), FormaError> {
+        // SAFETY: Callback was validated non-null during registration and accepts scalar args only.
+        let rc = unsafe { (self.set_window_decor_visible)(window_id, u8::from(visible)) };
+        if rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("PC native set_window_decor_visible hook failed rc={rc}"),
+            });
+        }
+        Ok(())
+    }
 }
 
 static NODE_CONTENT_HOOKS: Mutex<Option<FormaOhosNodeContentHooks>> = Mutex::new(None);
@@ -849,6 +956,43 @@ pub unsafe extern "C" fn forma_ohos_node_content_register(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     *guard = Some(table);
+    0
+}
+
+/// Register (or clear when `hooks` is null) the process-level HarmonyOS PC multi-window hook table.
+///
+/// Partial-null hook tables return `-1` without overwriting previously registered hooks;
+/// unaligned pointers return `-2`.
+///
+/// # Safety
+/// When `hooks` is non-null, it must point to a valid, aligned [`FormaOhosPcWindowHooks`]
+/// whose non-null function pointers remain valid until replaced or cleared.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_pc_window_hooks_register(
+    hooks: *const FormaOhosPcWindowHooks,
+) -> i32 {
+    if hooks.is_null() {
+        clear_pc_window_hooks();
+        return 0;
+    }
+    if !hooks.is_aligned() {
+        return ERR_INVALID_ARG;
+    }
+    // SAFETY: `hooks` was checked non-null and aligned, and caller guarantees it points to
+    // an initialized `FormaOhosPcWindowHooks`.
+    let table = unsafe { ptr::read(hooks) };
+    let (Some(create_window), Some(destroy_window), Some(set_window_decor_visible)) = (
+        table.create_window,
+        table.destroy_window,
+        table.set_window_decor_visible,
+    ) else {
+        return ERR_NULL_PTR;
+    };
+    register_pc_window_hooks(Arc::new(CapiPcWindowHooksBridge {
+        create_window,
+        destroy_window,
+        set_window_decor_visible,
+    }));
     0
 }
 
@@ -3003,6 +3147,136 @@ mod tests {
                 forma_ohos_validate_locale(valid_en.as_ptr(), valid_en.len()),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn capi_pc_window_hooks_register_validates_and_routes_through_pc_ffi() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+        use forma_kernel::FormaError;
+        use forma_platform::harmonyos::HarmonyFormFactor;
+        use forma_platform::harmonyos::desktop_2in1::{
+            OhosCreateWindowConfig, PcMultiWindowManager,
+        };
+        use forma_platform::harmonyos::pc_ffi::{
+            set_window_decor_visible, set_window_decor_visible_for_form_factor,
+        };
+        use forma_runtime::WindowId;
+
+        static PC_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+        static NEXT_WIN_ID: AtomicU64 = AtomicU64::new(50);
+        static LAST_DESTROYED: AtomicU64 = AtomicU64::new(0);
+        static LAST_DECOR_WIN: AtomicI32 = AtomicI32::new(0);
+        static LAST_DECOR_VISIBLE: AtomicI32 = AtomicI32::new(-1);
+
+        struct ResetPcHooksGuard;
+        impl Drop for ResetPcHooksGuard {
+            fn drop(&mut self) {
+                // SAFETY: Null clears the hook table without dereferencing.
+                unsafe {
+                    let _ = forma_ohos_pc_window_hooks_register(ptr::null());
+                }
+            }
+        }
+
+        unsafe extern "C" fn mock_create(
+            name_ptr: *const u8,
+            name_len: usize,
+            _window_type: i32,
+            parent_id: i64,
+            display_id: i64,
+            decor_enabled: u8,
+            title_ptr: *const u8,
+            title_len: usize,
+            width_px: u32,
+            height_px: u32,
+        ) -> i64 {
+            assert!(!name_ptr.is_null() && name_len > 0);
+            assert_eq!((parent_id, display_id, decor_enabled), (1, 0, 1));
+            assert!(!title_ptr.is_null() && title_len > 0);
+            assert_eq!((width_px, height_px), (640, 480));
+            NEXT_WIN_ID.fetch_add(1, Ordering::SeqCst) as i64
+        }
+
+        unsafe extern "C" fn mock_destroy(
+            window_id: u64,
+            name_ptr: *const u8,
+            name_len: usize,
+        ) -> i32 {
+            assert!(!name_ptr.is_null() && name_len > 0);
+            LAST_DESTROYED.store(window_id, Ordering::SeqCst);
+            0
+        }
+
+        unsafe extern "C" fn mock_decor(window_id: i32, visible: u8) -> i32 {
+            LAST_DECOR_WIN.store(window_id, Ordering::SeqCst);
+            LAST_DECOR_VISIBLE.store(i32::from(visible), Ordering::SeqCst);
+            0
+        }
+
+        let _lock = PC_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetPcHooksGuard;
+
+        // SAFETY: All pointers reference valid stack storage or explicit null/unaligned guards.
+        unsafe {
+            assert_eq!(forma_ohos_pc_window_hooks_register(ptr::null()), 0);
+            assert!(matches!(
+                set_window_decor_visible(1, false),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+
+            let mut align_buf = [0usize; 8];
+            let unaligned =
+                align_buf.as_mut_ptr().cast::<u8>().add(1) as *const FormaOhosPcWindowHooks;
+            assert_eq!(
+                forma_ohos_pc_window_hooks_register(unaligned),
+                ERR_INVALID_ARG
+            );
+
+            let valid = FormaOhosPcWindowHooks {
+                create_window: Some(mock_create),
+                destroy_window: Some(mock_destroy),
+                set_window_decor_visible: Some(mock_decor),
+            };
+            assert_eq!(forma_ohos_pc_window_hooks_register(&valid), 0);
+
+            // Partial-null table returns ERR_NULL_PTR and does not clobber existing hooks.
+            let partial = FormaOhosPcWindowHooks {
+                create_window: Some(mock_create),
+                destroy_window: None,
+                set_window_decor_visible: Some(mock_decor),
+            };
+            assert_eq!(forma_ohos_pc_window_hooks_register(&partial), ERR_NULL_PTR);
+
+            let mut cfg = OhosCreateWindowConfig::dialog("inspector", 640, 480);
+            cfg.parent_id = Some(1);
+            cfg.display_id = Some(0);
+            cfg.decor_enabled = true;
+            cfg.title = Some("Inspector".to_owned());
+
+            let mut pc = PcMultiWindowManager::new(HarmonyFormFactor::Pc2In1);
+            let wid = pc.create_window_native(cfg).unwrap();
+            assert_eq!(wid, WindowId(50));
+            set_window_decor_visible(50, false).unwrap();
+            assert_eq!(LAST_DECOR_WIN.load(Ordering::SeqCst), 50);
+            assert_eq!(LAST_DECOR_VISIBLE.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                set_window_decor_visible_for_form_factor(HarmonyFormFactor::Mobile, 50, true),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            pc.close_window_native(wid).unwrap();
+            assert_eq!(LAST_DESTROYED.load(Ordering::SeqCst), 50);
+
+            // Null clears hooks again.
+            assert_eq!(forma_ohos_pc_window_hooks_register(ptr::null()), 0);
+            assert!(matches!(
+                set_window_decor_visible(50, false),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
         }
     }
 }
