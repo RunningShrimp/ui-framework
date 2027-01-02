@@ -21,7 +21,10 @@ mod tests;
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 mod wire;
 
-pub use state::{WaylandPopupAnchor, WaylandPopupGravity, WaylandPopupSpec, WaylandResizeEdge};
+pub use state::{
+    WaylandDeleteSurrounding, WaylandPopupAnchor, WaylandPopupGravity, WaylandPopupSpec,
+    WaylandResizeEdge,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -356,6 +359,9 @@ pub struct WaylandWindowSurface {
     file_dialog_authorized: bool,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     pending_ime_events: Vec<ImeEvent>,
+    pending_delete_surrounding: Vec<(WindowId, WaylandDeleteSurrounding)>,
+    pending_preedit_cursor_updates: Vec<(WindowId, Option<(u32, u32)>)>,
+    preedit_cursor_range: Option<(u32, u32)>,
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
     #[cfg(feature = "linux-atspi")]
     atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
@@ -450,6 +456,9 @@ impl WaylandWindowSurface {
             file_dialog_authorized: false,
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            pending_delete_surrounding: Vec::new(),
+            pending_preedit_cursor_updates: Vec::new(),
+            preedit_cursor_range: None,
             chrome_specs: BTreeMap::new(),
             #[cfg(feature = "linux-atspi")]
             atspi_bridge: None,
@@ -531,6 +540,7 @@ impl WaylandWindowSurface {
             let mut surface = Self::new();
             surface.protocol = proto;
             surface.wire = Some(wire);
+            surface.sync_vsync_from_wire();
             surface.init_appearance_portal();
             Ok(surface)
         }
@@ -874,12 +884,30 @@ impl WaylandWindowSurface {
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn sync_vsync_from_wire(&mut self) {
+        if let Some(wire) = self.wire.as_ref() {
+            let hz = wire
+                .state
+                .output_tracker
+                .effective_refresh_hz()
+                .unwrap_or(60);
+            self.vsync.set_refresh_hz(hz);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     fn pump_wire_events(&mut self) {
         let Some(wire) = self.wire.as_mut() else {
             return;
         };
         let dispatch_res = wire.dispatch_nonblocking();
         self.protocol.decoration_mode = wire.state.decoration_mode;
+        let hz = wire
+            .state
+            .output_tracker
+            .effective_refresh_hz()
+            .unwrap_or(60);
+        self.vsync.set_refresh_hz(hz);
         for (win_id, callback_ms) in wire.state.frame_done_events.drain(..) {
             Self::record_frame_done(&mut self.frame_pacers, win_id, callback_ms);
         }
@@ -941,6 +969,12 @@ impl WaylandWindowSurface {
         }
         self.pending_ime_events
             .extend(wire.state.ime_events.drain(..));
+        self.pending_delete_surrounding
+            .extend(wire.state.delete_surrounding_events.drain(..));
+        for update in wire.state.preedit_cursor_updates.drain(..) {
+            self.preedit_cursor_range = update.1;
+            self.pending_preedit_cursor_updates.push(update);
+        }
         wire.complete_pending_dnd_drop();
         if dispatch_res.is_err() {
             self.disconnect_wire();
@@ -950,12 +984,14 @@ impl WaylandWindowSurface {
     /// 更新 `zwp_text_input_v3` 预编辑文本（空串取消组合并保持 Undo 干净）。
     pub fn push_ime_preedit(&mut self, text: &str, cursor_utf16: u32) {
         let ev = self.ime.set_preedit(text, cursor_utf16);
+        self.preedit_cursor_range = (!text.is_empty()).then_some((cursor_utf16, cursor_utf16));
         self.pending_ime_events.push(ev);
     }
 
     /// 提交 `zwp_text_input_v3` 最终文本。
     pub fn push_ime_commit(&mut self, text: &str) {
         let ev = self.ime.commit(text);
+        self.preedit_cursor_range = None;
         self.pending_ime_events.push(ev);
     }
 
@@ -974,6 +1010,28 @@ impl WaylandWindowSurface {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         self.pump_wire_events();
         core::mem::take(&mut self.pending_ime_events)
+    }
+
+    /// 排空 `zwp_text_input_v3::delete_surrounding_text` 事件队列（UTF-8 字节计数）。
+    #[must_use]
+    pub fn take_delete_surrounding_events(&mut self) -> Vec<(WindowId, WaylandDeleteSurrounding)> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
+        core::mem::take(&mut self.pending_delete_surrounding)
+    }
+
+    /// 当前预编辑光标区间（UTF-16 码元偏移 `[begin, end]`；`None` 表示隐藏或无活跃预编辑）。
+    #[must_use]
+    pub const fn preedit_cursor_range(&self) -> Option<(u32, u32)> {
+        self.preedit_cursor_range
+    }
+
+    /// 排空预编辑光标区间更新队列。
+    #[must_use]
+    pub fn take_preedit_cursor_updates(&mut self) -> Vec<(WindowId, Option<(u32, u32)>)> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
+        core::mem::take(&mut self.pending_preedit_cursor_updates)
     }
 
     /// 注入键盘修饰键快照。

@@ -2184,3 +2184,698 @@ fn wayland_outbound_drag_state_isolates_clipboard_and_tracks_serial() {
         Err(FormaError::CapabilityDenied { .. })
     ));
 }
+
+#[test]
+fn wayland_subsurface_viewporter_crop() {
+    use crate::linux::wayland::hybrid::{WaylandHybridSurfaceHost, plan_wayland_subsurfaces};
+    use forma_kernel::{HybridSurfaceHost, NativeViewId, NativeViewSlot};
+
+    let cropped_no_radius = NativeViewSlot {
+        view_id: NativeViewId {
+            index: 1,
+            generation: 1,
+        },
+        rect: Rect {
+            x: 20.0,
+            y: 40.0,
+            width: 120.0,
+            height: 80.0,
+        },
+        clip_radius: 0.0,
+        clip_rect: Some(Rect {
+            x: 20.0,
+            y: 60.0,
+            width: 120.0,
+            height: 60.0,
+        }),
+        z_order: 1,
+        occluding_rects: Vec::new(),
+    };
+    let plans = plan_wayland_subsurfaces(std::slice::from_ref(&cropped_no_radius));
+    assert_eq!(
+        plans[0].crop_rect,
+        Some(Rect {
+            x: 0.0,
+            y: 20.0,
+            width: 120.0,
+            height: 60.0,
+        })
+    );
+    let mut detached = WaylandHybridSurfaceHost::new();
+    let mut detached_rounded = cropped_no_radius.clone();
+    detached_rounded.clip_radius = 8.0;
+    assert!(matches!(
+        detached.mount(&detached_rounded),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wayland_client::protocol::wl_compositor::WlCompositor;
+        use wayland_client::protocol::wl_registry::WlRegistry;
+        use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+        use wayland_client::protocol::wl_surface::WlSurface;
+        use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop, globals};
+        use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Pkt {
+            object_id: u32,
+            opcode: u16,
+            args: Vec<u32>,
+        }
+
+        struct VpState;
+        impl Dispatch<WlRegistry, globals::GlobalListContents> for VpState {
+            fn event(
+                _state: &mut Self,
+                _proxy: &WlRegistry,
+                _event: wayland_client::protocol::wl_registry::Event,
+                _data: &globals::GlobalListContents,
+                _conn: &Connection,
+                _qh: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        delegate_noop!(VpState: ignore WlCompositor);
+        delegate_noop!(VpState: ignore WlSubcompositor);
+        delegate_noop!(VpState: ignore WlSurface);
+        delegate_noop!(VpState: ignore WpViewporter);
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            buf.extend_from_slice(&((b.len() + 1) as u32).to_ne_bytes());
+            buf.extend_from_slice(b);
+            buf.push(0);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        }
+        fn send(sock: &mut UnixStream, oid: u32, op: u16, payload: &[u8]) {
+            let size = (8 + payload.len()) as u32;
+            let mut m = Vec::with_capacity(8 + payload.len());
+            m.extend_from_slice(&oid.to_ne_bytes());
+            m.extend_from_slice(&((size << 16) | u32::from(op)).to_ne_bytes());
+            m.extend_from_slice(payload);
+            let _ = sock.write_all(&m);
+        }
+
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let packets = Arc::new(Mutex::new(Vec::<Pkt>::new()));
+        let packets_bg = Arc::clone(&packets);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let _ = server_sock.set_read_timeout(Some(Duration::from_millis(50)));
+        let server = std::thread::spawn(move || {
+            let mut hdr = [0u8; 8];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let mut n = 0;
+                let mut dead = false;
+                while n < 8 {
+                    match server_sock.read(&mut hdr[n..]) {
+                        Ok(0) => {
+                            dead = true;
+                            break;
+                        }
+                        Ok(k) => n += k,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                dead = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                if dead {
+                    break;
+                }
+                let oid = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let sop = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let plen = (sop >> 16) as usize - 8;
+                let op = (sop & 0xFFFF) as u16;
+                let mut payload = vec![0u8; plen];
+                if plen > 0 && server_sock.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let args: Vec<u32> = payload
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if oid == 1 && op == 1 {
+                    let reg = args[0];
+                    for (name, iface, ver) in [
+                        (1u32, "wl_compositor", 4u32),
+                        (2, "wl_subcompositor", 1),
+                        (3, "wp_viewporter", 1),
+                    ] {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&name.to_ne_bytes());
+                        push_str(&mut p, iface);
+                        p.extend_from_slice(&ver.to_ne_bytes());
+                        send(&mut server_sock, reg, 0, &p);
+                    }
+                } else if oid == 1 && op == 0 {
+                    let cb = args[0];
+                    send(&mut server_sock, cb, 0, &0u32.to_ne_bytes());
+                    send(&mut server_sock, 1, 1, &cb.to_ne_bytes());
+                }
+                packets_bg.lock().unwrap().push(Pkt {
+                    object_id: oid,
+                    opcode: op,
+                    args,
+                });
+            }
+        });
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let (globals, mut queue) = globals::registry_queue_init::<VpState>(&conn).unwrap();
+        let qh = queue.handle();
+        let comp: WlCompositor = globals.bind(&qh, 1..=4, ()).unwrap();
+        let subcomp: WlSubcompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).unwrap();
+        let parent: WlSurface = comp.create_surface(&qh, ());
+        let mut st = VpState;
+        queue.roundtrip(&mut st).unwrap();
+
+        let comp_id = comp.id().protocol_id();
+        let subcomp_id = subcomp.id().protocol_id();
+        let vp_mgr_id = viewporter.id().protocol_id();
+
+        let mut host = WaylandHybridSurfaceHost::new();
+        host.attach_compositor(comp.clone(), Some(subcomp.clone()), parent.clone());
+
+        // Without wp_viewporter, mounting a cropped slot MUST return CapabilityDenied.
+        packets.lock().unwrap().clear();
+        assert!(matches!(
+            host.mount(&cropped_no_radius),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        queue.roundtrip(&mut st).unwrap();
+        assert!(
+            !packets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.object_id == subcomp_id && p.opcode == 1)
+        );
+
+        // Attach wp_viewporter; rounded clip_radius > 0 MUST still be refused honestly.
+        host.attach_viewporter(Some(viewporter.clone()));
+        let mut rounded = cropped_no_radius.clone();
+        rounded.clip_radius = 8.0;
+        packets.lock().unwrap().clear();
+        assert!(matches!(
+            host.mount(&rounded),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        queue.roundtrip(&mut st).unwrap();
+        assert!(
+            !packets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.object_id == comp_id && p.opcode == 0)
+        );
+
+        // Happy path: mount cropped slot binds wp_viewport and sends set_source + set_destination.
+        packets.lock().unwrap().clear();
+        host.mount(&cropped_no_radius).unwrap();
+        queue.roundtrip(&mut st).unwrap();
+        let p_mount = packets.lock().unwrap().clone();
+        let surf_id = p_mount
+            .iter()
+            .find(|p| p.object_id == comp_id && p.opcode == 0)
+            .expect("create_surface")
+            .args[0];
+        let sub_id = p_mount
+            .iter()
+            .find(|p| p.object_id == subcomp_id && p.opcode == 1)
+            .expect("get_subsurface")
+            .args[0];
+        let vp_id = p_mount
+            .iter()
+            .find(|p| p.object_id == vp_mgr_id && p.opcode == 1)
+            .expect("wp_viewporter::get_viewport")
+            .args[0];
+        assert!(p_mount.iter().any(|p| {
+            p.object_id == vp_id
+                && p.opcode == 1
+                && p.args == vec![0, (20 * 256) as u32, (120 * 256) as u32, (60 * 256) as u32]
+        }));
+        assert!(
+            p_mount
+                .iter()
+                .any(|p| { p.object_id == vp_id && p.opcode == 2 && p.args == vec![120, 60] })
+        );
+
+        // sync_geometry with clip_radius > 0 MUST refuse without mutating.
+        packets.lock().unwrap().clear();
+        assert!(matches!(
+            host.sync_geometry(&rounded),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        queue.roundtrip(&mut st).unwrap();
+        assert!(!packets.lock().unwrap().iter().any(|p| p.object_id == vp_id));
+
+        // sync_geometry removing crop_rect unsets source and destination to -1.
+        let mut uncropped = cropped_no_radius.clone();
+        uncropped.clip_rect = None;
+        packets.lock().unwrap().clear();
+        host.sync_geometry(&uncropped).unwrap();
+        queue.roundtrip(&mut st).unwrap();
+        let p_uncrop = packets.lock().unwrap().clone();
+        let neg_fixed = (-256i32) as u32;
+        assert!(p_uncrop.iter().any(|p| {
+            p.object_id == vp_id
+                && p.opcode == 1
+                && p.args == vec![neg_fixed, neg_fixed, neg_fixed, neg_fixed]
+        }));
+        assert!(p_uncrop.iter().any(|p| {
+            p.object_id == vp_id && p.opcode == 2 && p.args == vec![(-1i32) as u32, (-1i32) as u32]
+        }));
+
+        // unmount destroys wp_viewport < wl_subsurface < wl_surface.
+        packets.lock().unwrap().clear();
+        host.unmount(cropped_no_radius.view_id).unwrap();
+        queue.roundtrip(&mut st).unwrap();
+        let p_del = packets.lock().unwrap().clone();
+        let vp_del = p_del
+            .iter()
+            .position(|p| p.object_id == vp_id && p.opcode == 0)
+            .expect("wp_viewport::destroy");
+        let sub_del = p_del
+            .iter()
+            .position(|p| p.object_id == sub_id && p.opcode == 0)
+            .expect("wl_subsurface::destroy");
+        let surf_del = p_del
+            .iter()
+            .position(|p| p.object_id == surf_id && p.opcode == 0)
+            .expect("wl_surface::destroy");
+        assert!(vp_del < sub_del && sub_del < surf_del);
+
+        drop(host);
+        drop(parent);
+        drop(viewporter);
+        drop(subcomp);
+        drop(comp);
+        drop(queue);
+        drop(conn);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn wayland_output_hz_vsync() {
+    let win = WindowId(9);
+    let mut tracker = WaylandOutputTracker::new();
+    tracker.register_output(1, 1);
+    tracker.register_output(2, 1);
+    tracker.register_window(win, 1);
+    // Fallback before any mode event arrives.
+    assert_eq!(tracker.effective_refresh_hz(), None);
+
+    // Ignore non-current mode and non-positive refresh.
+    assert_eq!(tracker.set_output_mode_refresh_mhz(1, false, 144_000), None);
+    assert_eq!(tracker.set_output_mode_refresh_mhz(1, true, 0), None);
+    assert_eq!(tracker.set_output_mode_refresh_mhz(1, true, -60_000), None);
+    assert_eq!(tracker.effective_refresh_hz(), None);
+
+    // 59.94 Hz rounds to 60 Hz; 120 Hz wins on multi-output.
+    assert_eq!(
+        tracker.set_output_mode_refresh_mhz(1, true, 59_940),
+        Some(60)
+    );
+    assert_eq!(
+        tracker.set_output_mode_refresh_mhz(2, true, 120_000),
+        Some(120)
+    );
+    assert_eq!(tracker.on_surface_enter(win, 1), None);
+    assert_eq!(tracker.effective_refresh_hz(), Some(60));
+    assert_eq!(tracker.on_surface_enter(win, 2), None);
+    assert_eq!(tracker.effective_refresh_hz(), Some(120));
+    // Leaving 120 Hz monitor drops back to 60 Hz.
+    assert_eq!(tracker.on_surface_leave(win, 2), None);
+    assert_eq!(tracker.effective_refresh_hz(), Some(60));
+    // Late event after unplug is ignored.
+    let _ = tracker.unregister_output(2);
+    assert_eq!(tracker.set_output_mode_refresh_mhz(2, true, 240_000), None);
+    assert_eq!(tracker.effective_refresh_hz(), Some(60));
+
+    let mut surface = WaylandWindowSurface::new();
+    assert_eq!(surface.vsync.interval_ns(), 1_000_000_000 / 60);
+    assert_eq!(surface.mark_presented(10_000), 10_000 + 1_000_000_000 / 60);
+    surface.vsync.set_refresh_hz(120);
+    assert_eq!(surface.vsync.interval_ns(), 1_000_000_000 / 120);
+    // Changing Hz preserves last_present_ns instead of firing immediately.
+    assert!(!surface.should_present(10_000 + 1_000_000));
+    assert!(surface.should_present(10_000 + 1_000_000_000 / 120));
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let sock_path =
+            std::env::temp_dir().join(format!("forma-wl-hz-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                let b = s.as_bytes();
+                buf.extend_from_slice(&((b.len() + 1) as u32).to_ne_bytes());
+                buf.extend_from_slice(b);
+                buf.push(0);
+                while !buf.len().is_multiple_of(4) {
+                    buf.push(0);
+                }
+            }
+            fn send(sock: &mut UnixStream, oid: u32, op: u16, payload: &[u8]) {
+                let size = (8 + payload.len()) as u32;
+                let mut m = Vec::with_capacity(8 + payload.len());
+                m.extend_from_slice(&oid.to_ne_bytes());
+                m.extend_from_slice(&((size << 16) | u32::from(op)).to_ne_bytes());
+                m.extend_from_slice(payload);
+                let _ = sock.write_all(&m);
+            }
+            let mut reg_id = 0u32;
+            let mut hdr = [0u8; 8];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let mut n = 0;
+                let mut dead = false;
+                while n < 8 {
+                    match sock.read(&mut hdr[n..]) {
+                        Ok(0) => {
+                            dead = true;
+                            break;
+                        }
+                        Ok(k) => n += k,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                dead = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                if dead {
+                    break;
+                }
+                let oid = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let sop = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let plen = (sop >> 16) as usize - 8;
+                let op = (sop & 0xFFFF) as u16;
+                let mut payload = vec![0u8; plen];
+                if plen > 0 && sock.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let args: Vec<u32> = payload
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if oid == 1 && op == 1 {
+                    reg_id = args[0];
+                    for (name, iface, ver) in [
+                        (1u32, "wl_compositor", 4u32),
+                        (2, "wl_shm", 1),
+                        (3, "xdg_wm_base", 5),
+                        (4, "wl_output", 4),
+                    ] {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&name.to_ne_bytes());
+                        push_str(&mut p, iface);
+                        p.extend_from_slice(&ver.to_ne_bytes());
+                        send(&mut sock, reg_id, 0, &p);
+                    }
+                } else if oid == reg_id && op == 0 && args[0] == 4 {
+                    let out_id = *args.last().unwrap();
+                    let mut mode = Vec::with_capacity(16);
+                    mode.extend_from_slice(&1u32.to_ne_bytes()); // WL_OUTPUT_MODE_CURRENT
+                    mode.extend_from_slice(&1920i32.to_ne_bytes());
+                    mode.extend_from_slice(&1080i32.to_ne_bytes());
+                    mode.extend_from_slice(&120_000i32.to_ne_bytes()); // 120 Hz in mHz
+                    send(&mut sock, out_id, 1, &mode);
+                } else if oid == 1 && op == 0 {
+                    let cb = args[0];
+                    send(&mut sock, cb, 0, &0u32.to_ne_bytes());
+                    send(&mut sock, 1, 1, &cb.to_ne_bytes());
+                }
+            }
+        });
+
+        let connected =
+            WaylandWindowSurface::connect_display_with(Some(sock_path.to_str().unwrap()), None)
+                .unwrap();
+        assert_eq!(connected.vsync.interval_ns(), 1_000_000_000 / 120);
+        drop(connected);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}
+
+#[test]
+fn wayland_text_input_delete_and_cursor() {
+    let win = WindowId(5);
+    let mut ime = WaylandTextInputState::new();
+    ime.on_enter(win);
+
+    // Zero-length delete is ignored; non-zero delete is double-buffered until done().
+    ime.on_delete_surrounding(0, 0);
+    ime.on_delete_surrounding(3, 6);
+    assert!(ime.take_delete_surrounding_events().is_empty());
+
+    // Reversed cursor range (9, 3) on "你好世界" normalizes to UTF-16 (1, 3).
+    ime.on_preedit(Some("你好世界".to_owned()), 9, 3);
+    assert_eq!(ime.preedit_cursor_range(), None);
+    let (shell, ime_evs) = ime.on_done(1);
+    assert_eq!(shell.len(), 2);
+    assert_eq!(
+        ime_evs,
+        vec![ImeEvent::Begin, ImeEvent::Preedit("你好世界".to_owned())]
+    );
+    assert_eq!(
+        ime.take_delete_surrounding_events(),
+        vec![(
+            win,
+            WaylandDeleteSurrounding {
+                before_bytes: 3,
+                after_bytes: 6,
+            }
+        )]
+    );
+    assert_eq!(ime.preedit_cursor_range(), Some((1, 3)));
+    assert_eq!(ime.take_preedit_cursor_updates(), vec![(win, Some((1, 3)))]);
+
+    // UTF-8 boundary clamping never splits multi-byte code points or overflows.
+    assert_eq!(clamp_delete_surrounding_utf8("你好", 3, 2, 2), (3, 3));
+    assert_eq!(clamp_delete_surrounding_utf8("你好", 3, 3, 3), (0, 6));
+    assert_eq!(
+        clamp_delete_surrounding_utf8("a😀b", 5, u32::MAX, u32::MAX),
+        (0, 6)
+    );
+
+    // Commit clears preedit cursor range and forwards None.
+    ime.on_commit(Some("你好".to_owned()));
+    let _ = ime.on_done(2);
+    assert_eq!(ime.preedit_cursor_range(), None);
+    assert_eq!(ime.take_preedit_cursor_updates(), vec![(win, None)]);
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let sock_path =
+            std::env::temp_dir().join(format!("forma-wl-ime-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                let b = s.as_bytes();
+                buf.extend_from_slice(&((b.len() + 1) as u32).to_ne_bytes());
+                buf.extend_from_slice(b);
+                buf.push(0);
+                while !buf.len().is_multiple_of(4) {
+                    buf.push(0);
+                }
+            }
+            fn send(sock: &mut UnixStream, oid: u32, op: u16, payload: &[u8]) {
+                let size = (8 + payload.len()) as u32;
+                let mut m = Vec::with_capacity(8 + payload.len());
+                m.extend_from_slice(&oid.to_ne_bytes());
+                m.extend_from_slice(&((size << 16) | u32::from(op)).to_ne_bytes());
+                m.extend_from_slice(payload);
+                let _ = sock.write_all(&m);
+            }
+            let mut reg_id = 0u32;
+            let mut comp_id = 0u32;
+            let mut wm_id = 0u32;
+            let mut ti_mgr_id = 0u32;
+            let mut ti_id = 0u32;
+            let mut surf_id = 0u32;
+            let mut xdg_surf_id = 0u32;
+            let mut sent_ime = false;
+            let mut hdr = [0u8; 8];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let mut n = 0;
+                let mut dead = false;
+                while n < 8 {
+                    match sock.read(&mut hdr[n..]) {
+                        Ok(0) => {
+                            dead = true;
+                            break;
+                        }
+                        Ok(k) => n += k,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                dead = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                if dead {
+                    break;
+                }
+                let oid = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let sop = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let plen = (sop >> 16) as usize - 8;
+                let op = (sop & 0xFFFF) as u16;
+                let mut payload = vec![0u8; plen];
+                if plen > 0 && sock.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let args: Vec<u32> = payload
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if oid == 1 && op == 1 {
+                    reg_id = args[0];
+                    for (name, iface, ver) in [
+                        (1u32, "wl_compositor", 4u32),
+                        (2, "wl_shm", 1),
+                        (3, "xdg_wm_base", 5),
+                        (4, "wl_seat", 7),
+                        (5, "zwp_text_input_manager_v3", 1),
+                    ] {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&name.to_ne_bytes());
+                        push_str(&mut p, iface);
+                        p.extend_from_slice(&ver.to_ne_bytes());
+                        send(&mut sock, reg_id, 0, &p);
+                    }
+                } else if oid == reg_id && op == 0 {
+                    let bound = *args.last().unwrap();
+                    match args[0] {
+                        1 => comp_id = bound,
+                        3 => wm_id = bound,
+                        5 => ti_mgr_id = bound,
+                        _ => {}
+                    }
+                } else if oid == ti_mgr_id && op == 1 {
+                    ti_id = args[0];
+                } else if oid == comp_id && op == 0 {
+                    surf_id = args[0];
+                } else if oid == wm_id && op == 2 {
+                    xdg_surf_id = args[0];
+                } else if oid == surf_id && op == 6 && !sent_ime {
+                    sent_ime = true;
+                    send(&mut sock, xdg_surf_id, 0, &10u32.to_ne_bytes());
+                    send(&mut sock, ti_id, 0, &surf_id.to_ne_bytes()); // enter
+                    let mut del = Vec::with_capacity(8);
+                    del.extend_from_slice(&3u32.to_ne_bytes());
+                    del.extend_from_slice(&2u32.to_ne_bytes());
+                    send(&mut sock, ti_id, 4, &del); // delete_surrounding_text
+                    let mut pre = Vec::new();
+                    push_str(&mut pre, "你好");
+                    pre.extend_from_slice(&3i32.to_ne_bytes());
+                    pre.extend_from_slice(&6i32.to_ne_bytes());
+                    send(&mut sock, ti_id, 2, &pre); // preedit_string
+                    send(&mut sock, ti_id, 5, &1u32.to_ne_bytes()); // done
+                } else if oid == 1 && op == 0 {
+                    let cb = args[0];
+                    send(&mut sock, cb, 0, &0u32.to_ne_bytes());
+                    send(&mut sock, 1, 1, &cb.to_ne_bytes());
+                }
+            }
+        });
+
+        let mut surface =
+            WaylandWindowSurface::connect_display_with(Some(sock_path.to_str().unwrap()), None)
+                .unwrap();
+        let win_id = surface
+            .open(&WindowSpec::new("ime-test", 320, 240))
+            .unwrap();
+        let _ = surface.take_ime_events();
+        assert_eq!(
+            surface.take_delete_surrounding_events(),
+            vec![(
+                win_id,
+                WaylandDeleteSurrounding {
+                    before_bytes: 3,
+                    after_bytes: 2,
+                }
+            )]
+        );
+        assert_eq!(surface.preedit_cursor_range(), Some((1, 2)));
+        assert_eq!(
+            surface.take_preedit_cursor_updates(),
+            vec![(win_id, Some((1, 2)))]
+        );
+        drop(surface);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}

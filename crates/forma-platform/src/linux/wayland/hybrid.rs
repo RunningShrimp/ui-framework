@@ -129,6 +129,8 @@ impl wayland_client::backend::ObjectData for SubsurfaceNoopData {
     feature = "linux-wayland"
 ))]
 struct LiveWaylandSubsurface {
+    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
+    viewport_configured: bool,
     subsurface: wayland_client::protocol::wl_subsurface::WlSubsurface,
     surface: wayland_client::protocol::wl_surface::WlSurface,
     z_order: i32,
@@ -147,12 +149,106 @@ impl Drop for LiveWaylandSubsurface {
         if !self.destroyed {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
-            // Per Wayland wl_subsurface spec, destroy subsurface strictly before its wl_surface.
+            // Destroy wp_viewport before wl_subsurface, and wl_subsurface strictly before wl_surface.
+            if let Some(vp) = self.viewport.take() {
+                vp.destroy();
+            }
             self.subsurface.destroy();
             self.surface.destroy();
             self.destroyed = true;
         }
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-wayland"
+))]
+fn reject_unsupported_rounded_clip(clip_radius: f32) -> Result<(), FormaError> {
+    if clip_radius > 0.0 {
+        return Err(capability_denied(
+            EXT,
+            "Wayland wl_subsurface visual rounded clip (clip_radius > 0) is unsupported",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-wayland"
+))]
+fn checked_viewport_source(crop: Rect) -> Result<(f64, f64, f64, f64), FormaError> {
+    let x = f64::from(crop.x).max(0.0);
+    let y = f64::from(crop.y).max(0.0);
+    let w = f64::from(crop.width);
+    let h = f64::from(crop.height);
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w * 256.0 < 1.0
+        || h * 256.0 < 1.0
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland wp_viewport crop_rect must be finite and positive".to_owned(),
+        });
+    }
+    Ok((x, y, w, h))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-wayland"
+))]
+fn apply_viewport(
+    viewporter: Option<&wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+    viewport: &mut Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
+    viewport_configured: &mut bool,
+    plan: &WaylandSubsurfacePlan,
+) -> Result<(), FormaError> {
+    use wayland_client::Proxy;
+    use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter};
+
+    if plan.visible
+        && plan.width > 0
+        && plan.height > 0
+        && let Some(crop) = plan.crop_rect
+    {
+        let (sx, sy, sw, sh) = checked_viewport_source(crop)?;
+        let Some(vp_mgr) = viewporter else {
+            return Err(capability_denied(
+                EXT,
+                "compositor did not advertise wp_viewporter for crop_rect",
+            ));
+        };
+        if viewport.is_none() {
+            let vp: WpViewport = vp_mgr
+                .send_constructor(
+                    wp_viewporter::Request::GetViewport {
+                        surface: surface.clone(),
+                    },
+                    std::sync::Arc::new(SubsurfaceNoopData),
+                )
+                .map_err(|_| capability_denied(EXT, "failed to create wp_viewport"))?;
+            *viewport = Some(vp);
+        }
+        if let Some(vp) = viewport.as_ref() {
+            vp.set_source(sx, sy, sw, sh);
+            vp.set_destination(plan.width, plan.height);
+            *viewport_configured = true;
+        }
+    } else if *viewport_configured && let Some(vp) = viewport.as_ref() {
+        // Per viewporter.xml, all -1 unsets source/destination crop.
+        vp.set_source(-1.0, -1.0, -1.0, -1.0);
+        vp.set_destination(-1, -1);
+        *viewport_configured = false;
+    }
+    Ok(())
 }
 
 #[cfg(all(
@@ -260,6 +356,12 @@ pub struct WaylandHybridSurfaceHost {
         not(target_env = "ohos"),
         feature = "linux-wayland"
     ))]
+    viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-wayland"
+    ))]
     parent_surface: Option<wayland_client::protocol::wl_surface::WlSurface>,
     #[cfg(all(
         target_os = "linux",
@@ -304,6 +406,12 @@ impl WaylandHybridSurfaceHost {
                 not(target_env = "ohos"),
                 feature = "linux-wayland"
             ))]
+            viewporter: None,
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-wayland"
+            ))]
             parent_surface: None,
             #[cfg(all(
                 target_os = "linux",
@@ -336,6 +444,19 @@ impl WaylandHybridSurfaceHost {
         self.compositor = Some(compositor);
         self.subcompositor = subcompositor;
         self.parent_surface = Some(parent_surface);
+    }
+
+    /// Attach an optional live `wp_viewporter` global proxy used to enforce `crop_rect`.
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-wayland"
+    ))]
+    pub fn attach_viewporter(
+        &mut self,
+        viewporter: Option<wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter>,
+    ) {
+        self.viewporter = viewporter;
     }
 
     /// Owned snapshot of currently planned subsurfaces.
@@ -381,6 +502,20 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                 .into_iter()
                 .next()
                 .ok_or_else(|| capability_denied(EXT, "empty subsurface plan"))?;
+            reject_unsupported_rounded_clip(resolved.clip_radius)?;
+            if plan.visible && plan.crop_rect.is_some() && self.viewporter.is_none() {
+                return Err(capability_denied(
+                    EXT,
+                    "compositor did not advertise wp_viewporter for crop_rect",
+                ));
+            }
+            if let Some(crop) = plan.crop_rect
+                && plan.visible
+                && plan.width > 0
+                && plan.height > 0
+            {
+                let _ = checked_viewport_source(crop)?;
+            }
             let child_surface: WlSurface = compositor
                 .send_constructor(
                     wl_compositor::Request::CreateSurface {},
@@ -400,6 +535,22 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                     return Err(capability_denied(EXT, "failed to create wl_subsurface"));
                 }
             };
+            let mut viewport = None;
+            let mut viewport_configured = false;
+            if let Err(err) = apply_viewport(
+                self.viewporter.as_ref(),
+                &child_surface,
+                &mut viewport,
+                &mut viewport_configured,
+                &plan,
+            ) {
+                if let Some(vp) = viewport.take() {
+                    vp.destroy();
+                }
+                subsurface.destroy();
+                child_surface.destroy();
+                return Err(err);
+            }
             subsurface.set_desync();
             if plan.visible {
                 subsurface.set_position(plan.x, plan.y);
@@ -407,6 +558,9 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                 child_surface.attach(None, 0, 0);
             }
             if let Err(err) = apply_input_region(compositor, &child_surface, &resolved, &plan) {
+                if let Some(vp) = viewport.take() {
+                    vp.destroy();
+                }
                 subsurface.destroy();
                 child_surface.destroy();
                 return Err(err);
@@ -419,6 +573,8 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
             self.subsurfaces.insert(
                 slot.view_id,
                 LiveWaylandSubsurface {
+                    viewport,
+                    viewport_configured,
                     subsurface,
                     surface: child_surface,
                     z_order,
@@ -471,9 +627,24 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
             else {
                 return Err(FormaError::StaleNode);
             };
+            reject_unsupported_rounded_clip(resolved.clip_radius)?;
+            if plan.visible && plan.crop_rect.is_some() && self.viewporter.is_none() {
+                return Err(capability_denied(
+                    EXT,
+                    "compositor did not advertise wp_viewporter for crop_rect",
+                ));
+            }
+            let viewporter = self.viewporter.as_ref();
             let Some(live) = self.subsurfaces.get_mut(&slot.view_id) else {
                 return Err(FormaError::StaleNode);
             };
+            apply_viewport(
+                viewporter,
+                &live.surface,
+                &mut live.viewport,
+                &mut live.viewport_configured,
+                &plan,
+            )?;
             let old_z = live.z_order;
             let old_visible = live.visible;
             if plan.visible {
@@ -523,7 +694,10 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
             };
             live.surface.attach(None, 0, 0);
             live.surface.commit();
-            // Per Wayland wl_subsurface spec, destroy subsurface strictly before its wl_surface.
+            // Destroy wp_viewport before wl_subsurface, and wl_subsurface strictly before wl_surface.
+            if let Some(vp) = live.viewport.take() {
+                vp.destroy();
+            }
             live.subsurface.destroy();
             live.surface.destroy();
             live.destroyed = true;
@@ -775,6 +949,7 @@ mod tests {
                         send_global(&mut server_sock, reg_id, 1, "wl_compositor", 4);
                         if advertise_subcompositor {
                             send_global(&mut server_sock, reg_id, 2, "wl_subcompositor", 1);
+                            send_global(&mut server_sock, reg_id, 3, "wp_viewporter", 1);
                         }
                     } else if object_id == 1 && opcode == 0 && !args.is_empty() {
                         // wl_display::sync -> wl_callback::done + wl_display::delete_id
@@ -817,6 +992,7 @@ mod tests {
         delegate_noop!(ClientState: ignore WlCompositor);
         delegate_noop!(ClientState: ignore WlSubcompositor);
         delegate_noop!(ClientState: ignore WlSurface);
+        delegate_noop!(ClientState: ignore wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter);
 
         #[test]
         fn wayland_hybrid_wire_subsurface_lifecycle_and_missing_global() {
@@ -827,6 +1003,8 @@ mod tests {
             let qh = queue.handle();
             let comp: WlCompositor = globals.bind(&qh, 1..=4, ()).unwrap();
             let subcomp: WlSubcompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+            let viewporter: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter =
+                globals.bind(&qh, 1..=1, ()).unwrap();
             let parent: WlSurface = comp.create_surface(&qh, ());
             let mut state = ClientState;
             queue.roundtrip(&mut state).unwrap();
@@ -847,7 +1025,7 @@ mod tests {
                     width: 120.0,
                     height: 80.0,
                 },
-                clip_radius: 8.0,
+                clip_radius: 0.0,
                 clip_rect: Some(Rect {
                     x: 20.0,
                     y: 60.0,
@@ -896,10 +1074,11 @@ mod tests {
                     .any(|p| p.object_id == subcomp_id && p.opcode == 1)
             );
 
-            // Full lifecycle with wl_subcompositor attached.
+            // Full lifecycle with wl_subcompositor and wp_viewporter attached.
             packets.lock().unwrap().clear();
             let mut host = WaylandHybridSurfaceHost::new();
             host.attach_compositor(comp.clone(), Some(subcomp.clone()), parent.clone());
+            host.attach_viewporter(Some(viewporter.clone()));
             host.mount(&slot_a).unwrap();
             queue.roundtrip(&mut state).unwrap();
 
@@ -1085,6 +1264,7 @@ mod tests {
 
             drop(host);
             drop(parent);
+            drop(viewporter);
             drop(subcomp);
             drop(comp);
             drop(queue);
@@ -1101,6 +1281,8 @@ mod tests {
             let qh = queue.handle();
             let comp: WlCompositor = globals.bind(&qh, 1..=4, ()).unwrap();
             let subcomp: WlSubcompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+            let viewporter: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter =
+                globals.bind(&qh, 1..=1, ()).unwrap();
             let parent: WlSurface = comp.create_surface(&qh, ());
             let mut state = ClientState;
             queue.roundtrip(&mut state).unwrap();
@@ -1116,7 +1298,7 @@ mod tests {
                     width: 120.0,
                     height: 80.0,
                 },
-                clip_radius: 6.0,
+                clip_radius: 0.0,
                 clip_rect: Some(Rect {
                     x: 16.0,
                     y: 34.0,
@@ -1150,6 +1332,14 @@ mod tests {
             ));
 
             host.attach_compositor(comp, Some(subcomp), parent);
+            host.attach_viewporter(Some(viewporter));
+            // Rounded visual clip_radius > 0 must be refused honestly on Weston too.
+            let mut rounded = slot_a.clone();
+            rounded.clip_radius = 6.0;
+            assert!(matches!(
+                host.mount(&rounded),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
             host.mount(&slot_a).unwrap();
             host.mount(&slot_b).unwrap();
             slot_a.z_order = 20;

@@ -1274,8 +1274,8 @@ pub(super) fn validate_wayland_interactive_move(
     Ok(grab.serial)
 }
 
-/// Tracks bound `wl_output` integer scales and per-window output membership to compute
-/// effective HiDPI scale transitions.
+/// Tracks bound `wl_output` integer scales, `wl_output.mode` refresh rates (mHz), and
+/// per-window output membership to compute effective HiDPI scale transitions and VSync Hz.
 #[cfg_attr(
     not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
     allow(dead_code)
@@ -1283,8 +1283,29 @@ pub(super) fn validate_wayland_interactive_move(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WaylandOutputTracker {
     outputs: BTreeMap<u32, u32>,
+    output_refresh_mhz: BTreeMap<u32, u32>,
     surface_outputs: BTreeMap<u64, Vec<u32>>,
     window_scales: BTreeMap<u64, u32>,
+}
+
+/// Converts a `wl_output.mode` refresh rate in millihertz to clamped integer Hz (`1..=1000`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn refresh_mhz_to_hz(refresh_mhz: u32) -> Option<u32> {
+    if refresh_mhz == 0 {
+        return None;
+    }
+    let hz = (refresh_mhz as u64 + 500) / 1000;
+    Some(if hz == 0 {
+        1
+    } else if hz > 1000 {
+        1000
+    } else {
+        hz as u32
+    })
 }
 
 #[cfg_attr(
@@ -1296,6 +1317,7 @@ impl WaylandOutputTracker {
     pub(super) const fn new() -> Self {
         Self {
             outputs: BTreeMap::new(),
+            output_refresh_mhz: BTreeMap::new(),
             surface_outputs: BTreeMap::new(),
             window_scales: BTreeMap::new(),
         }
@@ -1303,6 +1325,35 @@ impl WaylandOutputTracker {
 
     pub(super) fn register_output(&mut self, name: u32, scale: u32) {
         self.outputs.insert(name, scale.max(1));
+    }
+
+    /// Records a `wl_output.mode` refresh rate (mHz) when `is_current` is `true` and returns the
+    /// updated effective refresh rate (Hz), if any.
+    pub(super) fn set_output_mode_refresh_mhz(
+        &mut self,
+        name: u32,
+        is_current: bool,
+        refresh_mhz: i32,
+    ) -> Option<u32> {
+        if !self.outputs.contains_key(&name) || !is_current || refresh_mhz <= 0 {
+            return None;
+        }
+        self.output_refresh_mhz.insert(name, refresh_mhz as u32);
+        self.effective_refresh_hz()
+    }
+
+    /// Returns the max current refresh rate (Hz) across inhabited outputs, or across all known
+    /// outputs before any `wl_surface.enter` arrives (`None` when no mode event has arrived).
+    #[must_use]
+    pub(super) fn effective_refresh_hz(&self) -> Option<u32> {
+        let inhabited_max = self
+            .surface_outputs
+            .values()
+            .flat_map(|outs| outs.iter())
+            .filter_map(|name| self.output_refresh_mhz.get(name).copied())
+            .max();
+        let best_mhz = inhabited_max.or_else(|| self.output_refresh_mhz.values().copied().max())?;
+        refresh_mhz_to_hz(best_mhz)
     }
 
     pub(super) fn register_window(&mut self, window: WindowId, initial_scale: u32) {
@@ -1319,6 +1370,7 @@ impl WaylandOutputTracker {
     /// falling back to `1` when no active outputs remain.
     pub(super) fn unregister_output(&mut self, output_name: u32) -> Vec<(WindowId, u32)> {
         self.outputs.remove(&output_name);
+        self.output_refresh_mhz.remove(&output_name);
         let mut affected = Vec::new();
         for (&win_id, outs) in &mut self.surface_outputs {
             let before = outs.len();
@@ -1480,6 +1532,26 @@ impl WaylandFramePacer {
     }
 }
 
+/// UTF-8 byte deletion counts from `zwp_text_input_v3::delete_surrounding_text`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaylandDeleteSurrounding {
+    /// Bytes to delete immediately before the caret.
+    pub before_bytes: u32,
+    /// Bytes to delete immediately after the caret.
+    pub after_bytes: u32,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+const MAX_PENDING_IME_EXT_EVENTS: usize = 256;
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn push_bounded_ime<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_PENDING_IME_EXT_EVENTS {
+        let _ = queue.remove(0);
+    }
+    queue.push(item);
+}
+
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
 fn floor_char_boundary(text: &str, byte_offset: usize) -> usize {
     let mut boundary = byte_offset.min(text.len());
@@ -1489,8 +1561,41 @@ fn floor_char_boundary(text: &str, byte_offset: usize) -> usize {
     boundary
 }
 
+#[cfg(test)]
+fn ceil_char_boundary_up_to(text: &str, byte_offset: usize, limit: usize) -> usize {
+    let mut boundary = byte_offset.min(limit).min(text.len());
+    let cap = limit.min(text.len());
+    while boundary < cap && !text.is_char_boundary(boundary) {
+        boundary += 1;
+    }
+    boundary
+}
+
+/// Computes a UTF-8 char-boundary-safe byte slice range `[start, end)` for
+/// `zwp_text_input_v3::delete_surrounding_text`, never splitting multi-byte code points or
+/// deleting more bytes than requested.
+#[cfg(test)]
+#[must_use]
+pub(super) fn clamp_delete_surrounding_utf8(
+    text: &str,
+    cursor_byte: usize,
+    before_bytes: u32,
+    after_bytes: u32,
+) -> (usize, usize) {
+    let cur = floor_char_boundary(text, cursor_byte);
+    let raw_start = cur.saturating_sub(before_bytes as usize);
+    let start = ceil_char_boundary_up_to(text, raw_start, cur);
+    let raw_end = cur.saturating_add(after_bytes as usize).min(text.len());
+    let end = floor_char_boundary(text, raw_end).max(cur);
+    (start, end)
+}
+
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-fn preedit_cursor_utf16(text: &str, cursor_begin: i32, cursor_end: i32) -> Option<u32> {
+fn preedit_cursor_range_utf16(
+    text: &str,
+    cursor_begin: i32,
+    cursor_end: i32,
+) -> Option<(u32, u32)> {
     // Per zwp_text_input_v3, cursor_begin == -1 && cursor_end == -1 hides the caret.
     if cursor_begin < 0 && cursor_end < 0 {
         return None;
@@ -1505,8 +1610,11 @@ fn preedit_cursor_utf16(text: &str, cursor_begin: i32, cursor_end: i32) -> Optio
     } else {
         floor_char_boundary(text, usize::try_from(cursor_end).unwrap_or(0))
     };
-    let offset = begin.min(end);
-    u32::try_from(text[..offset].encode_utf16().count()).ok()
+    let lo = begin.min(end);
+    let hi = begin.max(end);
+    let lo_u16 = u32::try_from(text[..lo].encode_utf16().count()).ok()?;
+    let hi_u16 = u32::try_from(text[..hi].encode_utf16().count()).ok()?;
+    Some((lo_u16, hi_u16))
 }
 
 /// Double-buffered `zwp_text_input_v3` state machine translating compositor IME events
@@ -1518,6 +1626,11 @@ pub(super) struct WaylandTextInputState {
     composing: bool,
     pending_preedit: Option<String>,
     pending_preedit_cursor: Option<u32>,
+    pending_preedit_cursor_range: Option<(u32, u32)>,
+    last_preedit_cursor_range: Option<(u32, u32)>,
+    pending_delete_surrounding: Option<WaylandDeleteSurrounding>,
+    delete_surrounding_events: Vec<(WindowId, WaylandDeleteSurrounding)>,
+    preedit_cursor_updates: Vec<(WindowId, Option<(u32, u32)>)>,
     pending_commit: Option<String>,
     cursor_rect: Option<ImeCursorRect>,
     last_serial: u32,
@@ -1532,6 +1645,11 @@ impl WaylandTextInputState {
             composing: false,
             pending_preedit: None,
             pending_preedit_cursor: None,
+            pending_preedit_cursor_range: None,
+            last_preedit_cursor_range: None,
+            pending_delete_surrounding: None,
+            delete_surrounding_events: Vec::new(),
+            preedit_cursor_updates: Vec::new(),
             pending_commit: None,
             cursor_rect: None,
             last_serial: 0,
@@ -1542,6 +1660,8 @@ impl WaylandTextInputState {
         self.focused_window = Some(win);
         self.pending_preedit = None;
         self.pending_preedit_cursor = None;
+        self.pending_preedit_cursor_range = None;
+        self.pending_delete_surrounding = None;
         self.pending_commit = None;
     }
 
@@ -1552,26 +1672,45 @@ impl WaylandTextInputState {
         self.focused_window = None;
         self.pending_preedit = None;
         self.pending_preedit_cursor = None;
+        self.pending_preedit_cursor_range = None;
+        self.pending_delete_surrounding = None;
         self.pending_commit = None;
         if self.composing {
             self.composing = false;
+            self.last_preedit_cursor_range = None;
+            push_bounded_ime(&mut self.preedit_cursor_updates, (win, None));
             (
                 vec![ShellEvent::CompositionCancelled { id: win }],
                 vec![ImeEvent::Cancel],
             )
         } else {
+            self.last_preedit_cursor_range = None;
             (Vec::new(), Vec::new())
         }
+    }
+
+    pub(super) fn on_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        if before_length == 0 && after_length == 0 {
+            self.pending_delete_surrounding = None;
+            return;
+        }
+        self.pending_delete_surrounding = Some(WaylandDeleteSurrounding {
+            before_bytes: before_length,
+            after_bytes: after_length,
+        });
     }
 
     pub(super) fn on_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
         match text {
             Some(s) if !s.is_empty() => {
-                self.pending_preedit_cursor = preedit_cursor_utf16(&s, cursor_begin, cursor_end);
+                let range = preedit_cursor_range_utf16(&s, cursor_begin, cursor_end);
+                self.pending_preedit_cursor = range.map(|(lo, _)| lo);
+                self.pending_preedit_cursor_range = range;
                 self.pending_preedit = Some(s);
             }
             Some(_) | None => {
                 self.pending_preedit_cursor = None;
+                self.pending_preedit_cursor_range = None;
                 self.pending_preedit = Some(String::new());
             }
         }
@@ -1583,20 +1722,29 @@ impl WaylandTextInputState {
 
     pub(super) fn on_done(&mut self, serial: u32) -> (Vec<ShellEvent>, Vec<ImeEvent>) {
         self.last_serial = serial;
+        let delete_surrounding = self.pending_delete_surrounding.take();
         let commit = self.pending_commit.take();
         let preedit = self.pending_preedit.take();
         let _cursor = self.pending_preedit_cursor.take();
+        let cursor_range = self.pending_preedit_cursor_range.take();
         let Some(id) = self.focused_window else {
             return (Vec::new(), Vec::new());
         };
         let mut shell = Vec::new();
         let mut ime = Vec::new();
 
+        // Per text-input-unstable-v3, apply delete_surrounding_text before commit and preedit.
+        if let Some(del) = delete_surrounding {
+            push_bounded_ime(&mut self.delete_surrounding_events, (id, del));
+        }
+
         // Apply commit before preedit per text-input-unstable-v3 double-buffered ordering
         // so committing closes an active composition without emitting a spurious cancel.
         if let Some(text) = commit.filter(|s| !s.is_empty()) {
             if self.composing {
                 self.composing = false;
+                self.last_preedit_cursor_range = None;
+                push_bounded_ime(&mut self.preedit_cursor_updates, (id, None));
                 shell.push(ShellEvent::CompositionEnded {
                     id,
                     text: text.clone(),
@@ -1617,6 +1765,8 @@ impl WaylandTextInputState {
                     shell.push(ShellEvent::CompositionBegan { id });
                     ime.push(ImeEvent::Begin);
                 }
+                self.last_preedit_cursor_range = cursor_range;
+                push_bounded_ime(&mut self.preedit_cursor_updates, (id, cursor_range));
                 shell.push(ShellEvent::CompositionUpdated {
                     id,
                     text: text.clone(),
@@ -1624,12 +1774,30 @@ impl WaylandTextInputState {
                 ime.push(ImeEvent::Preedit(text));
             } else if self.composing {
                 self.composing = false;
+                self.last_preedit_cursor_range = None;
+                push_bounded_ime(&mut self.preedit_cursor_updates, (id, None));
                 shell.push(ShellEvent::CompositionCancelled { id });
                 ime.push(ImeEvent::Cancel);
             }
         }
 
         (shell, ime)
+    }
+
+    pub(super) fn take_delete_surrounding_events(
+        &mut self,
+    ) -> Vec<(WindowId, WaylandDeleteSurrounding)> {
+        core::mem::take(&mut self.delete_surrounding_events)
+    }
+
+    pub(super) fn take_preedit_cursor_updates(&mut self) -> Vec<(WindowId, Option<(u32, u32)>)> {
+        core::mem::take(&mut self.preedit_cursor_updates)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn preedit_cursor_range(&self) -> Option<(u32, u32)> {
+        self.last_preedit_cursor_range
     }
 
     pub(super) fn set_cursor_rect(&mut self, rect: ImeCursorRect) {

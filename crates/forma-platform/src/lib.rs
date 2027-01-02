@@ -471,6 +471,12 @@ impl VsyncScheduler {
         now_ns.saturating_add(self.interval_ns)
     }
 
+    /// 更新目标刷新率（Hz）并保留 `last_present_ns`；非法值 `0` 钳制为 `60 Hz`。
+    pub fn set_refresh_hz(&mut self, refresh_hz: u32) {
+        let hz = if refresh_hz == 0 { 60 } else { refresh_hz };
+        self.interval_ns = 1_000_000_000 / hz as u64;
+    }
+
     /// 以显式纳秒间隔构造调度器，并钳制为 `>= 1 ns`（`SPEC-V4-01-R4`）。
     #[must_use]
     pub const fn with_interval_ns(interval_ns: u64) -> Self {

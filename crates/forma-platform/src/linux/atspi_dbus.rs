@@ -31,6 +31,8 @@ pub const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 pub const ATSPI_NODE_PREFIX: &str = "/org/a11y/atspi/accessible/";
 /// Standard AT-SPI2 null object path used for root `Parent` and out-of-range children.
 pub const ATSPI_NULL_PATH: &str = "/org/a11y/atspi/null";
+/// Well-known bus name of the AT-SPI2 desktop registry daemon (`org.a11y.atspi.Registry`).
+pub const ATSPI_REGISTRY_BUS_NAME: &str = "org.a11y.atspi.Registry";
 
 /// Default well-known bus name requested by [`AtSpiBridgeConfig::new`].
 pub const DEFAULT_ATSPI_BUS_NAME: &str = "org.formaui.AtSpiBridge";
@@ -45,6 +47,8 @@ const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const IFACE_ACTION: &str = "org.a11y.atspi.Action";
 const IFACE_COMPONENT: &str = "org.a11y.atspi.Component";
+#[cfg(all(unix, not(target_env = "ohos"), feature = "linux-atspi"))]
+const IFACE_SOCKET: &str = "org.a11y.atspi.Socket";
 
 const ERR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const ERR_UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
@@ -336,6 +340,10 @@ pub struct AtSpiBridgeConfig {
     /// Optional well-known bus name requested via `org.freedesktop.DBus::RequestName`.
     /// `None` registers only the bus-assigned unique name (e.g. `:1.42`).
     pub bus_name: Option<String>,
+    /// When `true`, fail connection if `org.a11y.atspi.Socket.Embed` cannot register with
+    /// `org.a11y.atspi.Registry`; when `false`, attempt registration opportunistically and
+    /// leave [`AtSpiDbusBridge::embedded_parent`] as `None` when the registry daemon is absent.
+    pub require_registry_embed: bool,
 }
 
 impl Default for AtSpiBridgeConfig {
@@ -351,6 +359,7 @@ impl AtSpiBridgeConfig {
         Self {
             app_name: DEFAULT_ATSPI_APP_NAME.to_owned(),
             bus_name: Some(DEFAULT_ATSPI_BUS_NAME.to_owned()),
+            require_registry_embed: false,
         }
     }
 
@@ -365,6 +374,13 @@ impl AtSpiBridgeConfig {
     #[must_use]
     pub fn with_bus_name(mut self, name: Option<String>) -> Self {
         self.bus_name = name;
+        self
+    }
+
+    /// Requires `org.a11y.atspi.Socket.Embed` registration with `org.a11y.atspi.Registry`.
+    #[must_use]
+    pub fn with_require_registry_embed(mut self, require: bool) -> Self {
+        self.require_registry_embed = require;
         self
     }
 }
@@ -438,6 +454,7 @@ enum DispatchTarget {
 pub struct AtSpiTreeState {
     app_name: String,
     unique_name: String,
+    parent_ref: Option<(String, String)>,
     elements: Vec<AtSpiAxElement>,
     focus: Option<u64>,
     pending_actions: VecDeque<(NodeId, AxAction)>,
@@ -457,6 +474,7 @@ impl AtSpiTreeState {
         Self {
             app_name: app_name.into(),
             unique_name: String::new(),
+            parent_ref: None,
             elements: Vec::new(),
             focus: None,
             pending_actions: VecDeque::new(),
@@ -725,10 +743,16 @@ impl AtSpiTreeState {
                 .get(*idx)
                 .map(|e| DbusValue::String(e.name.clone())),
             (_, "Description") | (_, "Locale") => Some(DbusValue::String(String::new())),
-            (DispatchTarget::Root, "Parent") => Some(DbusValue::Struct(vec![
-                DbusValue::String(String::new()),
-                DbusValue::ObjectPath(ATSPI_NULL_PATH.to_owned()),
-            ])),
+            (DispatchTarget::Root, "Parent") => {
+                let (bus, path) = self
+                    .parent_ref
+                    .clone()
+                    .unwrap_or_else(|| (String::new(), ATSPI_NULL_PATH.to_owned()));
+                Some(DbusValue::Struct(vec![
+                    DbusValue::String(bus),
+                    DbusValue::ObjectPath(path),
+                ]))
+            }
             (DispatchTarget::Node { .. }, "Parent") => Some(DbusValue::Struct(vec![
                 DbusValue::String(self.unique_name.clone()),
                 DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
@@ -1541,10 +1565,52 @@ mod transport {
     };
 
     use super::{
-        AtSpiBridgeConfig, AtSpiTreeState, DBUS_NAME_FLAG_DO_NOT_QUEUE,
-        DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER, DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER, DbusMessage,
-        DbusMessageType, DbusValue, EXT, invalid_op, is_valid_bus_name, parse_dbus_unix_path,
+        ATSPI_REGISTRY_BUS_NAME, ATSPI_ROOT_PATH, AtSpiBridgeConfig, AtSpiTreeState,
+        DBUS_NAME_FLAG_DO_NOT_QUEUE, DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER,
+        DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER, DbusMessage, DbusMessageType, DbusValue, EXT,
+        IFACE_SOCKET, invalid_op, is_valid_bus_name, parse_dbus_unix_path,
     };
+    use crate::linux::dbus_wire::is_valid_object_path;
+
+    fn is_registry_absent_error(error_name: &str) -> bool {
+        matches!(
+            error_name,
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
+    }
+
+    fn parse_socket_embed_reply(msg: &DbusMessage) -> Result<(String, String), FormaError> {
+        if msg.msg_type == DbusMessageType::Error {
+            return Err(capability_denied(
+                EXT,
+                format!(
+                    "AT-SPI2 Socket.Embed returned error: {}",
+                    msg.error_name.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        match msg.body.as_slice() {
+            [DbusValue::Struct(fields)] => match fields.as_slice() {
+                [DbusValue::String(bus), DbusValue::ObjectPath(path)]
+                    if !bus.is_empty() && is_valid_object_path(path) =>
+                {
+                    Ok((bus.clone(), path.clone()))
+                }
+                _ => Err(capability_denied(
+                    EXT,
+                    "AT-SPI2 Socket.Embed reply has invalid (so) fields",
+                )),
+            },
+            _ => Err(capability_denied(
+                EXT,
+                "AT-SPI2 Socket.Embed reply missing (so) struct",
+            )),
+        }
+    }
 
     struct AtSpiInner {
         state: Mutex<AtSpiTreeState>,
@@ -1552,6 +1618,7 @@ mod transport {
         shutdown: AtomicBool,
         unique_name: String,
         bus_name: Option<String>,
+        embedded_parent: Option<(String, String)>,
     }
 
     /// Live AT-SPI2 D-Bus bridge backed by a pure-Rust D-Bus 1.0 `UnixStream` worker thread.
@@ -1713,6 +1780,35 @@ mod transport {
                 None
             };
 
+            let embed_serial = if acquired_bus_name.is_some() { 3 } else { 2 };
+            let embed_call = DbusMessage::method_call(
+                embed_serial,
+                Some(ATSPI_REGISTRY_BUS_NAME.to_owned()),
+                ATSPI_ROOT_PATH,
+                Some(IFACE_SOCKET.to_owned()),
+                "Embed",
+                "(so)",
+                vec![DbusValue::Struct(vec![
+                    DbusValue::String(unique_name.clone()),
+                    DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                ])],
+            );
+            let embed_bytes = embed_call.encode()?;
+            write_all_until(&mut stream, &embed_bytes, deadline, EXT)?;
+            let embed_reply =
+                read_reply_for_serial(&mut reader, &mut stream, embed_serial, deadline, EXT)?;
+            let embedded_parent = if embed_reply.msg_type == DbusMessageType::Error
+                && !config.require_registry_embed
+                && embed_reply
+                    .error_name
+                    .as_deref()
+                    .is_some_and(is_registry_absent_error)
+            {
+                None
+            } else {
+                Some(parse_socket_embed_reply(&embed_reply)?)
+            };
+
             stream
                 .set_read_timeout(Some(WORKER_READ_TIMEOUT))
                 .map_err(|e| capability_denied(EXT, format!("failed to set read timeout: {e}")))?;
@@ -1725,7 +1821,8 @@ mod transport {
 
             let mut tree = AtSpiTreeState::new(config.app_name);
             tree.unique_name = unique_name.clone();
-            tree.next_serial = if acquired_bus_name.is_some() { 3 } else { 2 };
+            tree.parent_ref = embedded_parent.clone();
+            tree.next_serial = embed_serial + 1;
 
             let inner = Arc::new(AtSpiInner {
                 state: Mutex::new(tree),
@@ -1733,6 +1830,7 @@ mod transport {
                 shutdown: AtomicBool::new(false),
                 unique_name,
                 bus_name: acquired_bus_name,
+                embedded_parent,
             });
             let worker_inner = Arc::clone(&inner);
             let worker = thread::Builder::new()
@@ -1790,6 +1888,15 @@ mod transport {
         pub fn bus_name(&self) -> Option<String> {
             self.is_connected()
                 .then(|| self.inner.bus_name.clone())
+                .flatten()
+        }
+
+        /// Returns the `(registry_bus_name, registry_object_path)` returned by
+        /// `org.a11y.atspi.Socket.Embed`, if registered with `org.a11y.atspi.Registry`.
+        #[must_use]
+        pub fn embedded_parent(&self) -> Option<(String, String)> {
+            self.is_connected()
+                .then(|| self.inner.embedded_parent.clone())
                 .flatten()
         }
 
@@ -1883,6 +1990,12 @@ mod stub {
         /// Always returns `None` on the stub bridge.
         #[must_use]
         pub fn bus_name(&self) -> Option<String> {
+            None
+        }
+
+        /// Always returns `None` on the stub bridge.
+        #[must_use]
+        pub fn embedded_parent(&self) -> Option<(String, String)> {
             None
         }
 
@@ -2670,7 +2783,7 @@ mod tests {
                         }
 
                         let mut dead = Vec::new();
-                        let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
+                        let mut outbound: Vec<(String, u32, u8, String, Vec<u8>)> = Vec::new();
 
                         for (idx, client) in clients.iter_mut().enumerate() {
                             loop {
@@ -2846,8 +2959,13 @@ mod tests {
                                                 let target =
                                                     owned_names.get(&dest).cloned().unwrap_or(dest);
                                                 msg.sender = Some(unique_name.clone());
-                                                let encoded = msg.encode().unwrap();
-                                                outbound.push((target, encoded));
+                                                outbound.push((
+                                                    unique_name.clone(),
+                                                    msg.serial,
+                                                    msg.flags,
+                                                    target,
+                                                    msg.encode().unwrap(),
+                                                ));
                                             }
                                         }
                                         Err(_) => {
@@ -2859,7 +2977,7 @@ mod tests {
                             }
                         }
 
-                        for (dest, bytes) in outbound {
+                        for (sender_name, req_serial, flags, dest, bytes) in outbound {
                             let mut delivered = false;
                             for client in &mut clients {
                                 if let ClientPhase::Active { unique_name, .. } = &client.phase
@@ -2870,7 +2988,25 @@ mod tests {
                                     break;
                                 }
                             }
-                            let _ = delivered;
+                            if !delivered && (flags & DBUS_FLAG_NO_REPLY_EXPECTED) == 0 {
+                                let mut err = DbusMessage::error(
+                                    alloc_serial(),
+                                    req_serial,
+                                    Some(sender_name.clone()),
+                                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                                    format!("service not owned: {dest}"),
+                                );
+                                err.sender = Some("org.freedesktop.DBus".to_owned());
+                                let err_bytes = err.encode().unwrap();
+                                for client in &mut clients {
+                                    if let ClientPhase::Active { unique_name, .. } = &client.phase
+                                        && *unique_name == sender_name
+                                    {
+                                        let _ = client.stream.write_all(&err_bytes);
+                                        break;
+                                    }
+                                }
+                            }
                         }
 
                         for idx in dead.into_iter().rev() {
@@ -3251,6 +3387,261 @@ mod tests {
                 surface.take_semantic_actions(),
                 vec![(btn, AxAction::Press)]
             );
+        }
+
+        #[test]
+        fn atspi_socket_embed_registers() {
+            let require_live = std::env::var("FORMA_REQUIRE_LIVE_ATSPI").as_deref() == Ok("1");
+            if require_live {
+                let atspi_addr = std::env::var("AT_SPI_BUS_ADDRESS")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .map(|sess| {
+                                let (mut c, _) = TestRawClient::connect(&sess);
+                                let reply = c.call(
+                                    "org.a11y.Bus",
+                                    "/org/a11y/bus",
+                                    "org.a11y.Bus",
+                                    "GetAddress",
+                                    "",
+                                    Vec::new(),
+                                );
+                                match reply.body.as_slice() {
+                                    [DbusValue::String(s)] => s.clone(),
+                                    other => panic!("unexpected org.a11y.Bus.GetAddress: {other:?}"),
+                                }
+                            })
+                    })
+                    .expect(
+                        "FORMA_REQUIRE_LIVE_ATSPI=1 requires AT_SPI_BUS_ADDRESS or DBUS_SESSION_BUS_ADDRESS",
+                    );
+                let bus_name = format!("org.formaui.EmbedE2E.P{}", std::process::id());
+                let bridge = AtSpiDbusBridge::connect_address(
+                    &atspi_addr,
+                    AtSpiBridgeConfig::new()
+                        .with_bus_name(Some(bus_name))
+                        .with_require_registry_embed(true),
+                )
+                .expect("live Socket.Embed connect must succeed");
+                let (reg_bus, reg_path) = bridge
+                    .embedded_parent()
+                    .expect("Socket.Embed must populate embedded_parent");
+                assert!(!reg_bus.is_empty());
+                assert!(reg_path.starts_with('/'));
+
+                let my_unique = bridge.unique_name().expect("unique name");
+                let (mut inspector, _) = TestRawClient::connect(&atspi_addr);
+                let children = inspector.call(
+                    ATSPI_REGISTRY_BUS_NAME,
+                    ATSPI_ROOT_PATH,
+                    IFACE_ACCESSIBLE,
+                    "GetChildren",
+                    "",
+                    Vec::new(),
+                );
+                assert_eq!(children.msg_type, DbusMessageType::MethodReturn);
+                let found = match &children.body[0] {
+                    DbusValue::Array { items, .. } => items.iter().any(|item| {
+                        matches!(
+                            item,
+                            DbusValue::Struct(fields)
+                                if matches!(
+                                    fields.as_slice(),
+                                    [DbusValue::String(b), DbusValue::ObjectPath(p)]
+                                        if b == &my_unique && p == ATSPI_ROOT_PATH
+                                )
+                        )
+                    }),
+                    other => panic!("unexpected Registry GetChildren: {other:?}"),
+                };
+                assert!(
+                    found,
+                    "Registry GetChildren did not contain ({my_unique}, {ATSPI_ROOT_PATH})"
+                );
+                return;
+            }
+
+            // Pure-Rust mock org.a11y.atspi.Registry peer on TestDbusRouter (Podman lacks dbus-run-session).
+            let router = TestDbusRouter::start();
+            let (mut registry, reg_unique) = TestRawClient::connect(&router.address);
+            let req = registry.call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                "su",
+                vec![
+                    DbusValue::String(ATSPI_REGISTRY_BUS_NAME.to_owned()),
+                    DbusValue::Uint32(DBUS_NAME_FLAG_DO_NOT_QUEUE),
+                ],
+            );
+            assert_eq!(
+                req.body,
+                vec![DbusValue::Uint32(DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)]
+            );
+            let reg_stop = Arc::new(AtomicBool::new(false));
+            let reg_stop_bg = Arc::clone(&reg_stop);
+            let embedded_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+            let embedded_bg = Arc::clone(&embedded_seen);
+            let reg_unique_bg = reg_unique.clone();
+            let reg_thread = thread::spawn(move || {
+                let mut children: Vec<(String, String)> = Vec::new();
+                let mut next_serial: u32 = 100;
+                while !reg_stop_bg.load(Ordering::Acquire) {
+                    let msg = match registry.reader.poll_frame(&mut registry.stream) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    };
+                    if msg.msg_type != DbusMessageType::MethodCall {
+                        continue;
+                    }
+                    let reply = match (msg.interface.as_deref(), msg.member.as_deref()) {
+                        (Some(IFACE_SOCKET), Some("Embed")) => {
+                            assert_eq!(msg.signature, "(so)");
+                            let [DbusValue::Struct(fields)] = msg.body.as_slice() else {
+                                panic!("expected Embed struct");
+                            };
+                            let [DbusValue::String(app_bus), DbusValue::ObjectPath(app_root)] =
+                                fields.as_slice()
+                            else {
+                                panic!("expected Embed (so)");
+                            };
+                            children.push((app_bus.clone(), app_root.clone()));
+                            embedded_bg
+                                .lock()
+                                .unwrap()
+                                .push((app_bus.clone(), app_root.clone()));
+                            DbusMessage::method_return(
+                                next_serial,
+                                msg.serial,
+                                msg.sender.clone(),
+                                "(so)",
+                                vec![DbusValue::Struct(vec![
+                                    DbusValue::String(reg_unique_bg.clone()),
+                                    DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                                ])],
+                            )
+                        }
+                        (Some(IFACE_ACCESSIBLE), Some("GetChildren")) => {
+                            let items = children
+                                .iter()
+                                .map(|(b, p)| {
+                                    DbusValue::Struct(vec![
+                                        DbusValue::String(b.clone()),
+                                        DbusValue::ObjectPath(p.clone()),
+                                    ])
+                                })
+                                .collect();
+                            DbusMessage::method_return(
+                                next_serial,
+                                msg.serial,
+                                msg.sender.clone(),
+                                "a(so)",
+                                vec![DbusValue::Array {
+                                    elem_sig: "(so)".to_owned(),
+                                    items,
+                                }],
+                            )
+                        }
+                        _ => DbusMessage::error(
+                            next_serial,
+                            msg.serial,
+                            msg.sender.clone(),
+                            ERR_UNKNOWN_METHOD,
+                            "unexpected call",
+                        ),
+                    };
+                    next_serial += 1;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let _ = write_all_until(
+                        &mut registry.stream,
+                        &reply.encode().unwrap(),
+                        deadline,
+                        EXT,
+                    );
+                }
+            });
+
+            let btn = NodeId {
+                index: 7,
+                generation: 1,
+            };
+            let v4 = button_v3_update(
+                btn,
+                "Discoverable",
+                AxStates::FOCUSED,
+                Rect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 40.0,
+                    height: 20.0,
+                },
+            );
+            let bridge = AtSpiDbusBridge::connect_address(
+                &router.address,
+                AtSpiBridgeConfig::new()
+                    .with_bus_name(Some("org.formaui.TestEmbed".to_owned()))
+                    .with_require_registry_embed(true),
+            )
+            .expect("connect with Socket.Embed");
+            bridge.apply_accesskit(&v4).unwrap();
+            let my_unique = bridge.unique_name().unwrap();
+            assert_eq!(
+                bridge.embedded_parent(),
+                Some((reg_unique.clone(), ATSPI_ROOT_PATH.to_owned()))
+            );
+            assert_eq!(
+                *embedded_seen.lock().unwrap(),
+                vec![(my_unique.clone(), ATSPI_ROOT_PATH.to_owned())]
+            );
+
+            // Verify Registry GetChildren discovers our root, and our root Parent points back to Registry.
+            let (mut inspector, _) = TestRawClient::connect(&router.address);
+            let reg_children = inspector.call(
+                ATSPI_REGISTRY_BUS_NAME,
+                ATSPI_ROOT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetChildren",
+                "",
+                Vec::new(),
+            );
+            let DbusValue::Array { items, .. } = &reg_children.body[0] else {
+                panic!("expected a(so)");
+            };
+            assert_eq!(
+                items,
+                &vec![DbusValue::Struct(vec![
+                    DbusValue::String(my_unique.clone()),
+                    DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                ])]
+            );
+            let parent = inspector.call(
+                &my_unique,
+                ATSPI_ROOT_PATH,
+                IFACE_PROPERTIES,
+                "Get",
+                "ss",
+                vec![
+                    DbusValue::String(IFACE_ACCESSIBLE.to_owned()),
+                    DbusValue::String("Parent".to_owned()),
+                ],
+            );
+            assert_eq!(
+                parent.body,
+                vec![DbusValue::Variant(Box::new(DbusValue::Struct(vec![
+                    DbusValue::String(reg_unique),
+                    DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                ])))]
+            );
+
+            drop(bridge);
+            reg_stop.store(true, Ordering::Release);
+            let _ = reg_thread.join();
         }
     }
 }
