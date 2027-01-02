@@ -2706,6 +2706,9 @@
 
   // Shared internal helpers for virtualized lists, calendars, tracks, and steppers.
   const virtualHeightIndexCache = new WeakMap();
+  const filteredHeightIndexCache = new WeakMap();
+  const MAX_FILTERED_HEIGHT_CACHE_KEYS = 8;
+  let filteredHeightBuilds = 0;
 
   function isVirtualHeightIndex(value) {
     return Boolean(value && value.__formaVirtualHeightIndex === true);
@@ -2719,26 +2722,31 @@
     let values = [];
     let tree = [0];
     let buildCount = 0;
+    let version = 0;
 
     function sanitize(raw) {
       return Number.isFinite(raw) && raw > 0 ? raw : fallback;
     }
 
     function rebuildFrom(source) {
-      const len = Array.isArray(source) ? source.length : 0;
-      values = new Array(len);
-      tree = new Array(len + 1);
-      tree[0] = 0;
+      const src = source === undefined ? values : source;
+      const len = Array.isArray(src) ? src.length : 0;
+      const nextValues = new Array(len);
+      const nextTree = new Array(len + 1);
+      nextTree[0] = 0;
       for (let i = 0; i < len; i += 1) {
-        const hVal = sanitize(source[i]);
-        values[i] = hVal;
-        tree[i + 1] = hVal;
+        const hVal = sanitize(src[i]);
+        nextValues[i] = hVal;
+        nextTree[i + 1] = hVal;
       }
       for (let i = 1; i <= len; i += 1) {
         const parent = i + (i & -i);
-        if (parent <= len) tree[parent] += tree[i];
+        if (parent <= len) nextTree[parent] += nextTree[i];
       }
+      values = nextValues;
+      tree = nextTree;
       buildCount += 1;
+      version += 1;
     }
 
     function fenwickPrefix(count) {
@@ -2799,6 +2807,7 @@
       __formaVirtualHeightIndex: true,
       get length() { return values.length; },
       get buildCount() { return buildCount; },
+      get version() { return version; },
       get defaultHeight() { return fallback; },
       heightAt(index) {
         if (!Number.isFinite(index) || index < 0) return fallback;
@@ -2828,6 +2837,7 @@
         const delta = next - values[i];
         if (delta === 0) return;
         values[i] = next;
+        version += 1;
         for (let k = i + 1; k <= values.length; k += k & -k) {
           tree[k] += delta;
         }
@@ -4065,11 +4075,42 @@
       if (filtered.length === entries.length) {
         heightIndex = sourceHeightIndex;
       } else {
-        const filteredHeights = new Array(filtered.length);
-        for (let fi = 0; fi < filtered.length; fi += 1) {
-          filteredHeights[fi] = sourceHeightIndex.heightAt(filtered[fi].origIndex);
+        let byFilter = filteredHeightIndexCache.get(sourceHeightIndex);
+        if (!byFilter) {
+          byFilter = new Map();
+          filteredHeightIndexCache.set(sourceHeightIndex, byFilter);
         }
-        heightIndex = getOrCreateVirtualHeightIndex(filteredHeights, rowH);
+        const filterKey = minSev.rank + "\0" + q;
+        const cached = byFilter.get(filterKey);
+        if (
+          cached
+          && cached.entries === entries
+          && cached.entriesLen === entries.length
+          && cached.version === sourceHeightIndex.version
+          && cached.filteredLen === filtered.length
+        ) {
+          heightIndex = cached.index;
+        } else {
+          const filteredHeights = new Array(filtered.length);
+          for (let fi = 0; fi < filtered.length; fi += 1) {
+            filteredHeights[fi] = sourceHeightIndex.heightAt(filtered[fi].origIndex);
+          }
+          // Preserve source defaultHeight (including 0) to match unfiltered heightAt semantics.
+          const rebuilt = createVirtualHeightIndex(filteredHeights, sourceHeightIndex.defaultHeight);
+          filteredHeightBuilds += 1;
+          if (byFilter.size >= MAX_FILTERED_HEIGHT_CACHE_KEYS && !byFilter.has(filterKey)) {
+            const oldestKey = byFilter.keys().next().value;
+            byFilter.delete(oldestKey);
+          }
+          byFilter.set(filterKey, {
+            entries,
+            entriesLen: entries.length,
+            version: sourceHeightIndex.version,
+            filteredLen: filtered.length,
+            index: rebuilt,
+          });
+          heightIndex = rebuilt;
+        }
       }
     }
     const win = computeVirtualWindow(
@@ -5305,6 +5346,7 @@
     TreeView,
     perf_hud,
     _lastFlushVisitCount: function () { return lastFlushVisited; },
+    _filteredHeightBuildCount: function () { return filteredHeightBuilds; },
   };
 
   global.FormaTS = FormaTS;

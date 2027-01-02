@@ -596,6 +596,7 @@ export interface IconProps extends VNodeProps {
 export interface VirtualHeightIndex {
   readonly length: number;
   readonly buildCount: number;
+  readonly version: number;
   readonly defaultHeight: number;
   heightAt(index: number): number;
   offsetOf(index: number): number;

@@ -1697,4 +1697,58 @@ test("datatable_and_logviewer_emit_variable_row_heights_clamp_invalid_and_cache_
   assert.equal(zeroIdx.totalHeight(), 0);
   assert.equal(zeroIdx.findOffset(10, 3), 2);
   assert.equal(zeroIdx.findOffsetStrict(10, 3), 2);
+
+  // Important 2: Filtered LogViewer reuses cached Fenwick index across scroll ticks and preserves 0 heights.
+  const zeroFilterIdx = FormaTS.createVirtualHeightIndex([24, 0, 36]);
+  const filterEntries = [
+    { id: "log-0", level: "INFO", message: "skip" },
+    { id: "log-1", level: "WARN", message: "zero-height" },
+    { id: "log-2", level: "ERROR", message: "tall" },
+  ];
+  const lvZeroFirst = FormaTS.LogViewer({
+    name: "ZeroFilteredLogs",
+    entries: filterEntries,
+    minLevel: "WARN",
+    viewportHeight: 160,
+    rowHeight: 24,
+    rowHeights: zeroFilterIdx,
+    stickyBottom: false,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.deepEqual(
+    [1, 2].map((i) => findVNode(lvZeroFirst, (n) => n.props && n.props.key === `log-${i}`).props.height),
+    [0, 36]
+  );
+  assert.equal(typeof FormaTS._filteredHeightBuildCount, "function");
+  const filteredBuildsAfterFirst = FormaTS._filteredHeightBuildCount();
+  for (let tick = 1; tick <= 20; tick += 1) {
+    FormaTS.LogViewer({
+      name: "ZeroFilteredLogs",
+      entries: filterEntries,
+      minLevel: "WARN",
+      viewportHeight: 20,
+      rowHeight: 24,
+      rowHeights: zeroFilterIdx,
+      stickyBottom: false,
+      scrollOffset: tick * 4,
+      overscan: 0,
+    });
+  }
+  assert.equal(
+    FormaTS._filteredHeightBuildCount(),
+    filteredBuildsAfterFirst,
+    "filtered LogViewer must reuse cached Fenwick index across scroll ticks"
+  );
+  assert.equal(zeroFilterIdx.buildCount, 1);
+
+  // Important 3: rebuild() with no arguments preserves existing values/length/totalHeight.
+  const rebuildIdx = FormaTS.createVirtualHeightIndex([24, 48, 36], 30);
+  const rebuildTotalBefore = rebuildIdx.totalHeight();
+  const rebuildCountBefore = rebuildIdx.buildCount;
+  rebuildIdx.rebuild();
+  assert.equal(rebuildIdx.length, 3);
+  assert.equal(rebuildIdx.totalHeight(), rebuildTotalBefore);
+  assert.equal(rebuildIdx.buildCount, rebuildCountBefore + 1);
+  assert.equal(rebuildIdx.offsetOf(2), 72);
 });

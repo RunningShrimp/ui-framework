@@ -121,6 +121,19 @@ impl VirtualList {
         engine.set_z_index(node, desired_z);
     }
 
+    fn sync_container_scroll(engine: &mut FrameEngine, node: NodeId) {
+        let scroll_y = engine
+            .state_store()
+            .get(node, &VIRTUAL_WINDOW_STATE_KEY)
+            .map_or(0.0, VirtualWindowState::scroll_offset);
+        let safe_scroll = if scroll_y.is_finite() {
+            scroll_y.max(0.0)
+        } else {
+            0.0
+        };
+        let _ = engine.set_scroll_offset(node, safe_scroll);
+    }
+
     /// 写入或清除粘滞表头 Y 偏移,并将位移与层级同步到直属 `header`/`header-divider` 子节点。
     pub(crate) fn set_sticky_header(
         engine: &mut FrameEngine,
@@ -130,6 +143,11 @@ impl VirtualList {
         divider_node: Option<NodeId>,
         clamped: Option<f32>,
     ) {
+        if header_node.is_some() {
+            // Keep container scroll_offset aligned with top_spacer/VirtualWindowState so
+            // header inset.top cancels -scroll_offset and pins the header at the viewport top.
+            Self::sync_container_scroll(engine, node);
+        }
         let prev = engine
             .state_store()
             .get(node, &VIRTUAL_STICKY_HEADER_TARGET_KEY)
@@ -215,6 +233,7 @@ impl VirtualList {
             *slot = clamped;
         }
         if let Some(hn) = header_node {
+            Self::sync_container_scroll(engine, node);
             Self::apply_sticky_node_offset(engine, hn, Some(clamped));
         }
         if let Some(dn) = divider_node {
@@ -698,6 +717,12 @@ impl DataTable {
         } else {
             None
         };
+        let header_div_h = if self.sticky_header { 2.0 } else { 1.0 };
+        table.pin_children = true;
+        if self.viewport_height.is_some() || self.virtual_window.is_some() {
+            // Border-box outer height: rows viewport + header + divider + 1px top/bottom borders.
+            table = table.height(viewport_h + row_h + header_div_h + 2.0);
+        }
         table.local_state = Some(VirtualList::local_state_spec(
             self.rows.len(),
             row_h,
@@ -1152,8 +1177,23 @@ mod tests {
             assert!(stored.is_finite());
 
             let border_top = engine.cache().final_layout(grid).unwrap().border.top;
-            let header_y = engine.cache().final_layout(header).unwrap().location.y;
+            let table_world_y = engine.world_rect(grid).unwrap().y;
+            let header_layout = engine.cache().final_layout(header).unwrap();
+            let header_y = header_layout.location.y;
             let divider_y = engine.cache().final_layout(divider).unwrap().location.y;
+            let header_world_y = engine.world_rect(header).unwrap().y;
+            let divider_world_y = engine.world_rect(divider).unwrap().y;
+            assert!(
+                (engine.scroll_offset(grid) - st.scroll_offset()).abs() < 0.01,
+                "offset={offset}: expected container scroll_offset={}, got {}",
+                st.scroll_offset(),
+                engine.scroll_offset(grid)
+            );
+            assert!(
+                (header_layout.size.height - row_h).abs() < 0.01,
+                "offset={offset}: header squished to {}",
+                header_layout.size.height
+            );
             assert!(
                 (header_y - (border_top + stored)).abs() < 0.01,
                 "offset={offset}: expected header_y={}, got {header_y}",
@@ -1163,6 +1203,16 @@ mod tests {
                 (divider_y - (border_top + row_h + stored)).abs() < 0.01,
                 "offset={offset}: expected divider_y={}, got {divider_y}",
                 border_top + row_h + stored
+            );
+            assert!(
+                (header_world_y - (table_world_y + border_top)).abs() < 0.01,
+                "offset={offset}: expected header world_y={}, got {header_world_y}",
+                table_world_y + border_top
+            );
+            assert!(
+                (divider_world_y - (table_world_y + border_top + row_h)).abs() < 0.01,
+                "offset={offset}: expected divider world_y={}, got {divider_world_y}",
+                table_world_y + border_top + row_h
             );
             assert_eq!(engine.z_index(header), Some(1));
             assert_eq!(engine.z_index(divider), Some(1));
@@ -1185,6 +1235,7 @@ mod tests {
             .find(|&n| mounted.key_of_node(n) == Some("header"))
             .unwrap();
         let border_top = engine.cache().final_layout(grid).unwrap().border.top;
+        let table_world_y = engine.world_rect(grid).unwrap().y;
         assert!(
             (engine.cache().final_layout(header).unwrap().location.y - border_top).abs() < 0.01
         );
@@ -1192,22 +1243,42 @@ mod tests {
         DataTable::scroll_by(&mut engine, grid, 120.0);
         engine.tick(&graph, mounted.root).unwrap();
         assert_eq!(DataTable::sticky_header_offset(&engine, grid), Some(120.0));
+        assert!((engine.scroll_offset(grid) - 120.0).abs() < 0.01);
         assert!(
             (engine.cache().final_layout(header).unwrap().location.y - (border_top + 120.0)).abs()
                 < 0.01
         );
+        assert!((engine.world_rect(header).unwrap().y - (table_world_y + border_top)).abs() < 0.01);
 
-        DataTable::scroll_by(&mut engine, grid, 5000.0);
-        update(&mut engine, &mut mounted, &build(true, 0.0)).unwrap();
-        engine.tick(&graph, mounted.root).unwrap();
         let max_scroll = total - viewport_h;
+        DataTable::scroll_by(&mut engine, grid, 5000.0);
+        update(&mut engine, &mut mounted, &build(true, max_scroll)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
         assert!(
             (DataTable::sticky_header_offset(&engine, grid).unwrap() - max_scroll).abs() < 0.01
         );
+        assert!((engine.scroll_offset(grid) - max_scroll).abs() < 0.01);
         assert!(
             (engine.cache().final_layout(header).unwrap().location.y - (border_top + max_scroll))
                 .abs()
                 < 0.01
+        );
+        assert!((engine.world_rect(header).unwrap().y - (table_world_y + border_top)).abs() < 0.01);
+        // Verify data rows are shifted by scroll_offset without double-offsetting against top-spacer.
+        let last_row = engine
+            .tree()
+            .children(grid)
+            .unwrap()
+            .into_iter()
+            .find(|&n| mounted.key_of_node(n) == Some("row-7"))
+            .expect("row-7 visible at bottom");
+        let row7_content_y: f32 = heights[..7].iter().sum();
+        let expected_row7_world_y =
+            table_world_y + border_top + row_h + 2.0 + row7_content_y - max_scroll;
+        assert!(
+            (engine.world_rect(last_row).unwrap().y - expected_row7_world_y).abs() < 0.01,
+            "expected row-7 world_y={expected_row7_world_y}, got {}",
+            engine.world_rect(last_row).unwrap().y
         );
 
         // Turning sticky_header off clears VIRTUAL_STICKY_HEADER_Y_KEY, offset, and z_index.
