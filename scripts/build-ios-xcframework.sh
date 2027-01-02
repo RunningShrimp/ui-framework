@@ -12,20 +12,24 @@ MACOS_ONLY=0
 STAGE_IOS_HOST=0
 PROFILE="release"
 CARGO_FLAG="--release"
+SIZE_JSON=""
+BUDGET_BYTES=""
 
 usage() {
   cat <<'EOF'
 Usage: build-ios-xcframework.sh [OPTIONS]
 
 Options:
-  --sim-only        Build only the aarch64-apple-ios-sim slice
-  --with-macos      Also build the host macOS slice (for swift test on macOS)
-  --macos-only      Build only the host macOS slice (mutually exclusive with --sim-only)
-  --stage-ios-host  Atomically stage FormaUniffi.xcframework and FormaUniFFI.swift
-                    into examples/forma-ios-host/.uniffi/ (gitignored)
-  --debug           Build debug instead of release profile
-  --out <dir>       Output directory (default: /tmp/forma-ios-xcframework)
-  -h, --help        Show this help message
+  --sim-only            Build only the aarch64-apple-ios-sim slice
+  --with-macos          Also build the host macOS slice (for swift test on macOS)
+  --macos-only          Build only the host macOS slice (mutually exclusive with --sim-only)
+  --stage-ios-host      Atomically stage FormaUniffi.xcframework and FormaUniFFI.swift
+                        into examples/forma-ios-host/.uniffi/ (gitignored)
+  --debug               Build debug instead of release profile
+  --out <dir>           Output directory (default: /tmp/forma-ios-xcframework)
+  --size-json <path>    Write per-slice .a and framework byte counts as JSON
+  --budget-bytes <n>    Fail non-zero if any slice exceeds <n> bytes (positive integer)
+  -h, --help            Show this help message
 EOF
 }
 
@@ -58,6 +62,22 @@ while [[ $# -gt 0 ]]; do
         exit 1
       fi
       OUT_DIR="$2"
+      shift 2
+      ;;
+    --size-json)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "build-ios-xcframework: ERROR --size-json requires a file path" >&2
+        exit 1
+      fi
+      SIZE_JSON="$2"
+      shift 2
+      ;;
+    --budget-bytes)
+      if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "build-ios-xcframework: ERROR --budget-bytes requires a positive integer" >&2
+        exit 1
+      fi
+      BUDGET_BYTES="$2"
       shift 2
       ;;
     -h|--help)
@@ -227,6 +247,133 @@ fi
 
 echo "==> Creating FormaUniffi.xcframework..."
 xcodebuild -create-xcframework "${XCFRAMEWORK_ARGS[@]}" -output "$STAGE_XCFRAMEWORK"
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+dir_bytes() {
+  local dir="$1"
+  local total=0
+  local f sz
+  while IFS= read -r -d '' f; do
+    sz="$(wc -c < "$f" | tr -d ' ')"
+    total=$((total + sz))
+  done < <(find "$dir" -type f -print0)
+  printf '%s' "$total"
+}
+
+slice_dir_for_target() {
+  local xcf="$1"
+  local target="$2"
+  case "$target" in
+    aarch64-apple-ios-sim)
+      if [[ -d "$xcf/ios-arm64-simulator" ]]; then
+        printf '%s' "$xcf/ios-arm64-simulator"
+      else
+        find "$xcf" -mindepth 1 -maxdepth 1 -type d -name '*simulator*' | head -n 1 || true
+      fi
+      ;;
+    aarch64-apple-ios)
+      if [[ -d "$xcf/ios-arm64" ]]; then
+        printf '%s' "$xcf/ios-arm64"
+      else
+        find "$xcf" -mindepth 1 -maxdepth 1 -type d -name 'ios-*' ! -name '*simulator*' | head -n 1 || true
+      fi
+      ;;
+    aarch64-apple-darwin)
+      if [[ -d "$xcf/macos-arm64" ]]; then
+        printf '%s' "$xcf/macos-arm64"
+      else
+        find "$xcf" -mindepth 1 -maxdepth 1 -type d -name 'macos-*' | head -n 1 || true
+      fi
+      ;;
+    x86_64-apple-darwin)
+      if [[ -d "$xcf/macos-x86_64" ]]; then
+        printf '%s' "$xcf/macos-x86_64"
+      else
+        find "$xcf" -mindepth 1 -maxdepth 1 -type d -name 'macos-*' | head -n 1 || true
+      fi
+      ;;
+  esac
+}
+
+if [[ -n "$SIZE_JSON" || -n "$BUDGET_BYTES" ]]; then
+  TOTAL_XCF_BYTES="$(dir_bytes "$STAGE_XCFRAMEWORK")"
+  BUDGET_FAILED=0
+  BUDGET_ERRORS=()
+  SLICE_ENTRIES=""
+  FIRST_ENTRY=1
+
+  for target in "${TARGETS[@]}"; do
+    ARCHIVE_PATH="$TARGET_BASE/$target/$PROFILE/libforma_uniffi.a"
+    ARCHIVE_BYTES="$(wc -c < "$ARCHIVE_PATH" | tr -d ' ')"
+    SLICE_DIR_PATH="$(slice_dir_for_target "$STAGE_XCFRAMEWORK" "$target")"
+    if [[ -z "$SLICE_DIR_PATH" || ! -d "$SLICE_DIR_PATH" ]]; then
+      echo "build-ios-xcframework: ERROR failed to locate XCFramework slice directory for target $target" >&2
+      exit 1
+    fi
+    SLICE_DIR_NAME="$(basename "$SLICE_DIR_PATH")"
+    FW_SLICE_BYTES="$(dir_bytes "$SLICE_DIR_PATH")"
+    EXCEEDS="false"
+    if [[ -n "$BUDGET_BYTES" ]]; then
+      if [[ "$ARCHIVE_BYTES" -gt "$BUDGET_BYTES" || "$FW_SLICE_BYTES" -gt "$BUDGET_BYTES" ]]; then
+        EXCEEDS="true"
+        BUDGET_FAILED=1
+        BUDGET_ERRORS+=("slice $target ($SLICE_DIR_NAME) exceeds budget: archive_bytes=$ARCHIVE_BYTES, framework_slice_bytes=$FW_SLICE_BYTES, budget_bytes=$BUDGET_BYTES")
+      fi
+    fi
+
+    ESC_TARGET="$(json_escape "$target")"
+    ESC_SLICE_DIR="$(json_escape "$SLICE_DIR_NAME")"
+    ESC_ARCHIVE="$(json_escape "$ARCHIVE_PATH")"
+    ENTRY="    {\"target\": \"$ESC_TARGET\", \"slice_dir\": \"$ESC_SLICE_DIR\", \"archive_path\": \"$ESC_ARCHIVE\", \"archive_bytes\": $ARCHIVE_BYTES, \"framework_slice_bytes\": $FW_SLICE_BYTES, \"exceeds_budget\": $EXCEEDS}"
+    if [[ "$FIRST_ENTRY" -eq 1 ]]; then
+      SLICE_ENTRIES="$ENTRY"
+      FIRST_ENTRY=0
+    else
+      SLICE_ENTRIES="${SLICE_ENTRIES},"$'\n'"${ENTRY}"
+    fi
+  done
+
+  if [[ -n "$SIZE_JSON" ]]; then
+    mkdir -p "$(dirname "$SIZE_JSON")"
+    JSON_BUDGET="null"
+    if [[ -n "$BUDGET_BYTES" ]]; then
+      JSON_BUDGET="$BUDGET_BYTES"
+    fi
+    JSON_PASSED="true"
+    if [[ "$BUDGET_FAILED" -eq 1 ]]; then
+      JSON_PASSED="false"
+    fi
+    ESC_PROFILE="$(json_escape "$PROFILE")"
+    {
+      printf '{\n'
+      printf '  "profile": "%s",\n' "$ESC_PROFILE"
+      printf '  "budget_bytes": %s,\n' "$JSON_BUDGET"
+      printf '  "passed": %s,\n' "$JSON_PASSED"
+      printf '  "total_xcframework_bytes": %s,\n' "$TOTAL_XCF_BYTES"
+      printf '  "slices": [\n'
+      printf '%s\n' "$SLICE_ENTRIES"
+      printf '  ]\n'
+      printf '}\n'
+    } > "$SIZE_JSON"
+    echo "build-ios-xcframework: size report written to $SIZE_JSON"
+  fi
+
+  if [[ "$BUDGET_FAILED" -eq 1 ]]; then
+    for msg in "${BUDGET_ERRORS[@]}"; do
+      echo "build-ios-xcframework: ERROR $msg" >&2
+    done
+    exit 1
+  fi
+fi
 
 if [[ "$STAGE_IOS_HOST" -eq 1 ]]; then
   IOS_HOST_UNIFFI_DIR="$ROOT/examples/forma-ios-host/.uniffi"

@@ -287,10 +287,14 @@ public final class FormaMetalView: UIView, UITextInput {
     /// Optional override hook called when VoiceOver activates a projected node.
     public var onAccessibilityActivate: ((UInt64) -> Bool)?
 
+    /// Optional override hook called when VoiceOver invokes a custom action `(nodeId, actionName)`.
+    public var onAccessibilityCustomAction: ((UInt64, String) -> Bool)?
+
     /// Optional UniFFI bridge used for live `closestPosition(to:)` hit-testing, safe-area sync, and snapshots.
     public var uniffiBridge: FormaUniffiBridge? {
         didSet {
             syncSafeArea()
+            syncEnvironment()
         }
     }
 
@@ -570,7 +574,9 @@ public final class FormaMetalView: UIView, UITextInput {
             traitCollection: traitCollection,
             reduceMotion: UIAccessibility.isReduceMotionEnabled
         )
-        try? registry.updateEnvironment(sceneId: sceneId, environment: env)
+        try? registry.syncEnvironment(sceneId: sceneId, environment: env) { next in
+            try self.uniffiBridge?.setAppearance(environment: next)
+        }
     }
 
     // MARK: - Multi-Touch Forwarding
@@ -695,11 +701,14 @@ public final class FormaMetalView: UIView, UITextInput {
                 height: item.frame.height
             )
             element.accessibilityTraits = Self.uiTraits(from: item.traits)
-            // Advertise non-destructive agent actions as VoiceOver custom actions (metadata only).
+            // Advertise non-destructive agent actions as VoiceOver custom actions with real dispatch.
             let safeActions = item.agentActions.filter { $0.risk != 2 }
             if !safeActions.isEmpty {
                 element.accessibilityCustomActions = safeActions.map { act in
-                    UIAccessibilityCustomAction(name: act.name) { _ in false }
+                    UIAccessibilityCustomAction(name: act.name) { [weak self] _ in
+                        guard let self else { return false }
+                        return self.dispatchAccessibilityCustomAction(nodeId: item.id, actionName: act.name)
+                    }
                 }
             }
             if item.liveRegion != 0 && !item.label.isEmpty && lastLiveLabels[item.id] != item.label {
@@ -710,6 +719,43 @@ public final class FormaMetalView: UIView, UITextInput {
             }
             return element
         }
+    }
+
+    private func dispatchAccessibilityCustomAction(nodeId: UInt64, actionName: String) -> Bool {
+        if let custom = onAccessibilityCustomAction {
+            return custom(nodeId, actionName)
+        }
+        guard (try? registry.performAxCustomAction(
+            sceneId: sceneId,
+            nodeId: nodeId,
+            actionName: actionName
+        )) == true else {
+            return false
+        }
+        if let bridge = uniffiBridge {
+            let lowered = actionName.lowercased()
+            let semanticAction: FfiAxAction?
+            if lowered == "focus" {
+                semanticAction = .focus
+            } else if lowered == "press" || lowered == "activate" {
+                semanticAction = .press
+            } else {
+                semanticAction = nil
+            }
+            if let semanticAction {
+                if (try? bridge.iosSurface.platformSupported()) == true {
+                    return (try? bridge.iosSurface.pushSemanticAction(
+                        nodeId: nodeId,
+                        action: semanticAction
+                    )) != nil
+                }
+                return (try? bridge.session.dispatchAxAction(
+                    nodeId: nodeId,
+                    action: semanticAction
+                )) ?? false
+            }
+        }
+        return true
     }
 
     private static func uiTraits(from traits: FormaAxTraits) -> UIAccessibilityTraits {
@@ -940,10 +986,36 @@ public final class FormaMetalView: UIView, UITextInput {
         for position: UITextPosition,
         in direction: UITextStorageDirection
     ) -> NSWritingDirection {
-        .natural
+        let offset = (position as? FormaTextPosition)?.offset ?? 0
+        let fallbackIsRtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        switch registry.resolvedWritingDirection(
+            sceneId: sceneId,
+            utf16Offset: offset,
+            fallbackIsRtl: fallbackIsRtl
+        ) {
+        case .leftToRight:
+            return .leftToRight
+        case .rightToLeft:
+            return .rightToLeft
+        case .natural:
+            return fallbackIsRtl ? .rightToLeft : .leftToRight
+        }
     }
 
-    public func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+    public func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {
+        let mapped: FormaWritingDirection?
+        switch writingDirection {
+        case .leftToRight:
+            mapped = .leftToRight
+        case .rightToLeft:
+            mapped = .rightToLeft
+        case .natural:
+            mapped = nil
+        @unknown default:
+            mapped = nil
+        }
+        try? registry.setBaseWritingDirection(sceneId: sceneId, direction: mapped)
+    }
 
     public func firstRect(for range: UITextRange) -> CGRect {
         let nsRange = (range as? FormaTextRange)?.nsRange ?? NSRange(location: 0, length: 0)
@@ -1005,11 +1077,22 @@ public final class FormaMetalView: UIView, UITextInput {
 
     public func characterRange(at point: CGPoint) -> UITextRange? {
         guard point.x.isFinite, point.y.isFinite,
-              let snap = registry.scene(id: sceneId)?.textGeometry,
-              let range = snap.characterUtf16Range(x: Double(point.x), y: Double(point.y)) else {
+              let snap = registry.scene(id: sceneId)?.textGeometry else {
             return nil
         }
-        return FormaTextRange(nsRange: range)
+        if let range = snap.characterUtf16Range(x: Double(point.x), y: Double(point.y)) {
+            return FormaTextRange(nsRange: range)
+        }
+        if let bridge = uniffiBridge,
+           let liveRange = try? bridge.characterUtf16Range(
+               nodeId: snap.nodeId,
+               text: snap.text,
+               x: Float(point.x),
+               y: Float(point.y)
+           ) {
+            return FormaTextRange(nsRange: liveRange)
+        }
+        return nil
     }
 }
 

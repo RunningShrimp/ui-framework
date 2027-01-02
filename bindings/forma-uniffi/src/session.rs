@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 
 use forma_design::{ColorScheme, ContrastMode, Platform, Theme};
 use forma_kernel::{
-    AdaptiveEnvironment, AxStates, CommandId, DirtyFlags, EventType, InputSource, KeyModifiers,
-    NodeId, ReactiveGraph, Role,
+    AxStates, CommandId, DirtyFlags, EventType, InputSource, KeyModifiers, NodeId, ReactiveGraph,
+    Role,
 };
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
@@ -20,8 +20,8 @@ use serde_json::json;
 
 use crate::error::FormaFfiError;
 use crate::types::{
-    FfiDragPhase, FfiEdgeInsets, FfiFoldPosture, FfiFrameReport, FfiKey, FfiModifiers,
-    FfiPixelBuffer, FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens,
+    FfiColorScheme, FfiContrastMode, FfiDragPhase, FfiEdgeInsets, FfiFoldPosture, FfiFrameReport,
+    FfiKey, FfiModifiers, FfiPixelBuffer, FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens,
     FfiTextGeometrySnapshot, FfiThemeMode, pack_node_id, unpack_node_id,
 };
 
@@ -114,6 +114,12 @@ enum SessionCmd {
     },
     SetTheme {
         mode: FfiThemeMode,
+        reply: Reply<()>,
+    },
+    SetAppearance {
+        color_scheme: FfiColorScheme,
+        contrast_mode: FfiContrastMode,
+        reduced_motion: bool,
         reply: Reply<()>,
     },
     LoadDtcgThemeJson {
@@ -246,7 +252,9 @@ struct ActorState {
     engine: FrameEngine,
     graph: ReactiveGraph,
     platform: Platform,
-    theme_mode: FfiThemeMode,
+    color_scheme: ColorScheme,
+    contrast_mode: ContrastMode,
+    reduced_motion: bool,
     theme: Arc<Theme>,
     cmd_executor: UiCommandExecutor,
     historical_node_ids: HistoricalNodeIds,
@@ -276,7 +284,9 @@ impl ActorState {
             engine,
             graph: ReactiveGraph::new(),
             platform: plat,
-            theme_mode: FfiThemeMode::Light,
+            color_scheme: ColorScheme::Light,
+            contrast_mode: ContrastMode::Standard,
+            reduced_motion: false,
             theme,
             cmd_executor: UiCommandExecutor::with_max_nodes(MAX_SESSION_NODES),
             historical_node_ids: HistoricalNodeIds::default(),
@@ -290,23 +300,13 @@ impl ActorState {
         Ok(state)
     }
 
-    fn theme_params(&self) -> (ColorScheme, ContrastMode) {
-        match self.theme_mode {
-            FfiThemeMode::Light => (ColorScheme::Light, ContrastMode::Standard),
-            FfiThemeMode::Dark => (ColorScheme::Dark, ContrastMode::Standard),
-            FfiThemeMode::HighContrast => (ColorScheme::Light, ContrastMode::High),
-        }
-    }
-
     fn apply_theme(&mut self, theme: Arc<Theme>) -> Result<(), FormaFfiError> {
-        let (color_scheme, contrast_mode) = self.theme_params();
-        let env = AdaptiveEnvironment {
-            platform: platform_slug(self.platform).to_owned(),
-            dlp: theme.id.clone(),
-            color_scheme,
-            contrast_mode,
-            ..AdaptiveEnvironment::default()
-        };
+        let mut env = self.engine.adaptive_environment();
+        env.platform = platform_slug(self.platform).to_owned();
+        env.dlp = theme.id.clone();
+        env.color_scheme = self.color_scheme;
+        env.contrast_mode = self.contrast_mode;
+        env.reduced_motion = self.reduced_motion;
         self.engine.set_adaptive_environment(env)?;
         self.engine.set_theme(Arc::clone(&theme));
         self.theme = theme;
@@ -314,12 +314,13 @@ impl ActorState {
     }
 
     fn rebuild_platform_theme(&mut self) -> Result<(), FormaFfiError> {
-        let (color_scheme, contrast_mode) = self.theme_params();
-        let theme = Arc::new(Theme::for_platform(
-            self.platform,
-            color_scheme,
-            contrast_mode,
-        ));
+        let mut env = self.engine.adaptive_environment();
+        env.platform = platform_slug(self.platform).to_owned();
+        env.dlp.clear();
+        env.color_scheme = self.color_scheme;
+        env.contrast_mode = self.contrast_mode;
+        env.reduced_motion = self.reduced_motion;
+        let theme = Arc::new(Theme::for_environment(self.platform, &env));
         self.apply_theme(theme)
     }
 
@@ -360,7 +361,26 @@ impl ActorState {
                 let _ = reply.send(res);
             }
             SessionCmd::SetTheme { mode, reply } => {
-                self.theme_mode = mode;
+                let (color_scheme, contrast_mode) = match mode {
+                    FfiThemeMode::Light => (ColorScheme::Light, ContrastMode::Standard),
+                    FfiThemeMode::Dark => (ColorScheme::Dark, ContrastMode::Standard),
+                    FfiThemeMode::HighContrast => (ColorScheme::Light, ContrastMode::High),
+                    FfiThemeMode::DarkHighContrast => (ColorScheme::Dark, ContrastMode::High),
+                };
+                self.color_scheme = color_scheme;
+                self.contrast_mode = contrast_mode;
+                let res = self.rebuild_platform_theme();
+                let _ = reply.send(res);
+            }
+            SessionCmd::SetAppearance {
+                color_scheme,
+                contrast_mode,
+                reduced_motion,
+                reply,
+            } => {
+                self.color_scheme = ColorScheme::from(color_scheme);
+                self.contrast_mode = ContrastMode::from(contrast_mode);
+                self.reduced_motion = reduced_motion;
                 let res = self.rebuild_platform_theme();
                 let _ = reply.send(res);
             }
@@ -982,9 +1002,26 @@ impl FormaSession {
         self.call(|reply| SessionCmd::SetPlatform { platform, reply })
     }
 
-    /// Switch light, dark, or high-contrast theme mode.
+    /// Switch light, dark, high-contrast light, or high-contrast dark theme mode.
+    ///
+    /// Preserves the active `reduced_motion` flag set via [`Self::set_appearance`].
     pub fn set_theme(&self, mode: FfiThemeMode) -> Result<(), FormaFfiError> {
         self.call(|reply| SessionCmd::SetTheme { mode, reply })
+    }
+
+    /// Update color scheme, contrast mode, and reduced-motion flag atomically.
+    pub fn set_appearance(
+        &self,
+        color_scheme: FfiColorScheme,
+        contrast_mode: FfiContrastMode,
+        reduced_motion: bool,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetAppearance {
+            color_scheme,
+            contrast_mode,
+            reduced_motion,
+            reply,
+        })
     }
 
     /// Parse and apply a W3C DTCG 2025.10 JSON override on top of the active `Theme`.
@@ -1969,5 +2006,104 @@ mod tests {
             state.pending_events,
             vec![UiEvent::KeyShortcut(CommandId(77))]
         );
+    }
+
+    #[test]
+    fn set_appearance_preserves_dark_high_contrast_and_reduced_motion() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::Ios).unwrap();
+        let cases = [
+            (
+                FfiColorScheme::Light,
+                FfiContrastMode::Standard,
+                ColorScheme::Light,
+                ContrastMode::Standard,
+            ),
+            (
+                FfiColorScheme::Light,
+                FfiContrastMode::High,
+                ColorScheme::Light,
+                ContrastMode::High,
+            ),
+            (
+                FfiColorScheme::Dark,
+                FfiContrastMode::Standard,
+                ColorScheme::Dark,
+                ContrastMode::Standard,
+            ),
+            (
+                FfiColorScheme::Dark,
+                FfiContrastMode::High,
+                ColorScheme::Dark,
+                ContrastMode::High,
+            ),
+        ];
+
+        for (ffi_scheme, ffi_contrast, expected_scheme, expected_contrast) in cases {
+            let (tx, rx) = mpsc::sync_channel(1);
+            assert!(state.handle(SessionCmd::SetAppearance {
+                color_scheme: ffi_scheme,
+                contrast_mode: ffi_contrast,
+                reduced_motion: true,
+                reply: tx,
+            }));
+            rx.recv().unwrap().unwrap();
+            let env = state.engine.adaptive_environment();
+            assert_eq!(env.color_scheme, expected_scheme);
+            assert_eq!(env.contrast_mode, expected_contrast);
+            assert!(env.reduced_motion);
+            assert_eq!(state.theme.tokens.motion.standard_ms, 0);
+            assert_eq!(state.theme.tokens.motion.emphasized_ms, 0);
+        }
+
+        // ForcedColors also penetrates AdaptiveEnvironment cleanly.
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(state.handle(SessionCmd::SetAppearance {
+            color_scheme: FfiColorScheme::Dark,
+            contrast_mode: FfiContrastMode::ForcedColors,
+            reduced_motion: true,
+            reply: tx,
+        }));
+        rx.recv().unwrap().unwrap();
+        let forced_env = state.engine.adaptive_environment();
+        assert_eq!(forced_env.color_scheme, ColorScheme::Dark);
+        assert_eq!(forced_env.contrast_mode, ContrastMode::ForcedColors);
+        assert!(forced_env.reduced_motion);
+
+        // Legacy set_theme supports DarkHighContrast and preserves reduced_motion = true.
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(state.handle(SessionCmd::SetTheme {
+            mode: FfiThemeMode::DarkHighContrast,
+            reply: tx,
+        }));
+        rx.recv().unwrap().unwrap();
+        let legacy_env = state.engine.adaptive_environment();
+        assert_eq!(legacy_env.color_scheme, ColorScheme::Dark);
+        assert_eq!(legacy_env.contrast_mode, ContrastMode::High);
+        assert!(legacy_env.reduced_motion);
+
+        // Switching platform or applying DTCG overrides must preserve reduced_motion = true.
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(state.handle(SessionCmd::SetPlatform {
+            platform: FfiPlatform::MacOs,
+            reply: tx,
+        }));
+        rx.recv().unwrap().unwrap();
+        let plat_env = state.engine.adaptive_environment();
+        assert_eq!(plat_env.color_scheme, ColorScheme::Dark);
+        assert_eq!(plat_env.contrast_mode, ContrastMode::High);
+        assert!(plat_env.reduced_motion);
+
+        // Public FormaSession API round-trips DarkHighContrast + set_appearance without error.
+        let session = FormaSession::new(320, 240, FfiPlatform::Ios).unwrap();
+        session
+            .set_appearance(FfiColorScheme::Dark, FfiContrastMode::High, true)
+            .unwrap();
+        let dark_hc_tokens = session.resolve_tokens().unwrap();
+        session.set_theme(FfiThemeMode::Light).unwrap();
+        let light_tokens = session.resolve_tokens().unwrap();
+        assert_ne!(dark_hc_tokens.background, light_tokens.background);
+        session.set_theme(FfiThemeMode::DarkHighContrast).unwrap();
+        let legacy_dark_hc_tokens = session.resolve_tokens().unwrap();
+        assert_eq!(legacy_dark_hc_tokens.background, dark_hc_tokens.background);
     }
 }

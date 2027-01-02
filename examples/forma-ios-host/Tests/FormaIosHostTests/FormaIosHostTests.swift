@@ -942,6 +942,167 @@ struct FormaIosHostTests {
         #expect(bridge.paste(into: &ime))
         #expect(ime.currentText == "abcdef")
     }
+
+    @Test("syncEnvironment invokes setAppearance for all 4 polarity/contrast modes and reduceMotion")
+    func testSyncEnvironmentCallsSetAppearance() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "env-sync")
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+
+        var recorded: [FormaEnvironmentState] = []
+        let envs = [
+            FormaEnvironmentState(isDark: false, highContrast: false, reduceMotion: false),
+            FormaEnvironmentState(isDark: false, highContrast: true, reduceMotion: true),
+            FormaEnvironmentState(isDark: true, highContrast: false, reduceMotion: true),
+            FormaEnvironmentState(isDark: true, highContrast: true, reduceMotion: true),
+        ]
+
+        var lightBg: FfiColor?
+        var darkHcBg: FfiColor?
+        for env in envs {
+            try registry.syncEnvironment(sceneId: "env-sync", environment: env) { next in
+                recorded.append(next)
+                try bridge.setAppearance(environment: next)
+            }
+            #expect(registry.scene(id: "env-sync")?.environment == env)
+            let tokens = try bridge.session.resolveTokens()
+            if !env.isDark && !env.highContrast {
+                lightBg = tokens.background
+            }
+            if env.isDark && env.highContrast {
+                darkHcBg = tokens.background
+            }
+        }
+
+        #expect(recorded == envs)
+        #expect(lightBg != nil)
+        #expect(darkHcBg != nil)
+        #expect(lightBg != darkHcBg)
+    }
+
+    @Test("Accessibility custom actions dispatch enabled non-destructive actions and block disabled or destructive")
+    func testAccessibilityCustomActionDispatches() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "ax-custom")
+        let nodes = [
+            FormaAxNode(
+                id: 10,
+                role: .button,
+                label: "Card",
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "pin", description: "Pin card", risk: 0),
+                    FormaAxAgentAction(name: "delete", description: "Delete card", risk: 2),
+                ]
+            ),
+            FormaAxNode(id: 20, role: .container, label: "Disabled Parent", enabled: false),
+            FormaAxNode(
+                id: 21,
+                role: .button,
+                label: "Child",
+                enabled: true,
+                parentId: 20,
+                agentActions: [
+                    FormaAxAgentAction(name: "pin", description: "Pin child", risk: 0),
+                ]
+            ),
+        ]
+        try registry.updateAxTree(sceneId: "ax-custom", nodes: nodes)
+        try registry.didRenderFrame(sceneId: "ax-custom")
+
+        // Enabled non-destructive action returns true, records event, and marks scene dirty.
+        let dispatched = try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "pin"
+        )
+        #expect(dispatched == true)
+        let session = try #require(registry.scene(id: "ax-custom"))
+        #expect(session.activatedAxCustomActions == [
+            FormaAxCustomActionEvent(nodeId: 10, actionName: "pin"),
+        ])
+        #expect(session.pacer.isDirty)
+
+        // Destructive (risk == 2), unknown action, unknown node, and disabled ancestor all return false.
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 10, actionName: "delete") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 10, actionName: "missing") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 999, actionName: "pin") == false)
+        #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 21, actionName: "pin") == false)
+        #expect(registry.scene(id: "ax-custom")?.activatedAxCustomActions.count == 1)
+    }
+
+    @Test("Writing direction resolves explicit override, selection rects, and RTL/LTR text scalars")
+    func testWritingDirectionResolution() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "bidi")
+
+        let rtlSnap = FormaTextGeometrySnapshot(
+            nodeId: 1,
+            text: "مرحبا",
+            selectionRects: [
+                FormaTextRectEntry(
+                    rect: FormaRect(x: 10, y: 10, width: 60, height: 20),
+                    utf16Start: 0,
+                    utf16End: 5,
+                    containsStart: true,
+                    containsEnd: true,
+                    isRightToLeft: true
+                ),
+            ]
+        )
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: rtlSnap)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 2, fallbackIsRtl: false) == .rightToLeft)
+
+        let ltrTextOnly = FormaTextGeometrySnapshot(nodeId: 2, text: "Hello")
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: ltrTextOnly)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        let arabicTextOnly = FormaTextGeometrySnapshot(nodeId: 3, text: "سلام")
+        try registry.updateTextGeometry(sceneId: "bidi", snapshot: arabicTextOnly)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        try registry.setBaseWritingDirection(sceneId: "bidi", direction: .leftToRight)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+    }
+
+    @Test("Live characterRange queries Rust hit-testing and maps UTF-16 grapheme bounds")
+    func testLiveCharacterRangeViaBridge() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "char-range")
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        _ = try bridge.applyFuic(makeMinimalFuicTextInputBatch(text: "a😀b", label: "Name"))
+        try bridge.tick()
+        try bridge.session.dispatchKey(
+            key: .tab,
+            pressed: true,
+            modifiers: FfiModifiers(shift: false, ctrl: false, alt: false, meta: false)
+        )
+        try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: "char-range")
+
+        let liveGeom = try #require(registry.scene(id: "char-range")?.textGeometry)
+        let caret = try #require(liveGeom.caretRect)
+        let hitRange = try #require(
+            try bridge.characterUtf16Range(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: Float(caret.x),
+                y: Float(caret.y + 4.0)
+            )
+        )
+        #expect(hitRange.location >= 0 && hitRange.location < liveGeom.text.utf16.count)
+        #expect(hitRange.length >= 1)
+
+        // Point far outside the text node bounds returns nil instead of clamping.
+        #expect(
+            try bridge.characterUtf16Range(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: 9000,
+                y: 9000
+            ) == nil
+        )
+    }
 }
 
 @MainActor
