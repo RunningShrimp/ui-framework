@@ -200,17 +200,31 @@ pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<()
         }
         _ => {}
     }
+    let max_window = max_window_rows_for_workload(report.workload).min(report.items);
     if report
         .runs
         .iter()
-        .any(|run| run.window_rows == 0 || run.window_rows > report.items)
+        .any(|run| run.window_rows == 0 || run.window_rows > max_window)
     {
         return Err(format!(
-            "bench gate failed: virtualization window_rows out of range (items={})",
+            "bench gate failed: virtualization window_rows exceeds bound (max={max_window}, items={})",
             report.items
         ));
     }
     Ok(())
+}
+
+/// Maximum materialized row count allowed for `workload` given viewport height,
+/// minimum row height, and overscan (`+ 1` for fractional-offset boundary straddle).
+#[must_use]
+pub fn max_window_rows_for_workload(workload: &str) -> usize {
+    if workload == "virtual-window-variable" {
+        // `VirtualWindowState::window()` applies symmetric `overscan` on both sides.
+        (VIEWPORT_H / VAR_ROW_SHORT_HEIGHT).ceil() as usize + 2 * VAR_OVERSCAN + 1
+    } else {
+        // `CollectionView::window()` applies trailing `DEFAULT_OVERSCAN`.
+        (VIEWPORT_H / ROW_HEIGHT).ceil() as usize + CollectionView::DEFAULT_OVERSCAN + 1
+    }
 }
 
 /// Nearest-rank percentile (`ceil(p * n)`) for `p` in `[0.0, 1.0]`.
@@ -335,7 +349,7 @@ fn measure_run(
         let offset = (frame as f32 * SCROLL_STEP_PX) % (max_offset + ROW_HEIGHT);
         let frame_start = Instant::now();
         let (view, rows) = collection_view(config.items, offset);
-        window_rows = rows;
+        window_rows = window_rows.max(rows);
         update(&mut engine, &mut mounted, &view)?;
         sync_semantics(&mut engine, &mounted.semantics)?;
         engine.tick(&graph, mounted.root)?;
@@ -441,7 +455,7 @@ fn measure_variable_window_run(
         let win = vw.window();
         let _slots = vw.reconcile_slots();
         let _sticky = vw.sticky_header_y(0, next_section, 32.0);
-        window_rows = vw.active_slot_count();
+        window_rows = window_rows.max(vw.active_slot_count());
         let view = variable_window_view(&vw, win);
         update(&mut engine, &mut mounted, &view)?;
         sync_semantics(&mut engine, &mounted.semantics)?;
@@ -715,7 +729,7 @@ mod tests {
 
         let no_rss = BenchReport {
             peak_rss_bytes: None,
-            ..report
+            ..report.clone()
         };
         let no_rss_res = check_thresholds(&ok_cfg, &no_rss);
         if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -724,6 +738,73 @@ mod tests {
         } else {
             assert!(no_rss_res.is_ok());
         }
+    }
+
+    #[test]
+    fn bench_check_rejects_oversized_window_rows() {
+        let base_run = BenchRun {
+            run_index: 0,
+            ttff_ms: 10.0,
+            p50_ms: 1.0,
+            p95_ms: 2.0,
+            p99_ms: 3.0,
+            duration_ms: 50.0,
+            window_rows: 17,
+        };
+        let check_cfg = BenchConfig {
+            check: true,
+            ..BenchConfig::default()
+        };
+        let col_ok = BenchReport {
+            workload: "collection-view",
+            backend: "vello_cpu_headless",
+            items: 100_000,
+            frames_per_run: 500,
+            runs: vec![BenchRun {
+                window_rows: 18,
+                ..base_run.clone()
+            }],
+            cold_ttff_ms: 10.0,
+            max_ttff_ms: 10.0,
+            p50_ms: 1.0,
+            p95_ms: 2.0,
+            p99_ms: 3.0,
+            rss_bytes: Some(12 * 1024 * 1024),
+            peak_rss_bytes: Some(16 * 1024 * 1024),
+            artifact_bytes: Some(1),
+        };
+        assert!(check_thresholds(&check_cfg, &col_ok).is_ok());
+
+        let col_over = BenchReport {
+            runs: vec![BenchRun {
+                window_rows: 19,
+                ..base_run.clone()
+            }],
+            ..col_ok.clone()
+        };
+        let col_err = check_thresholds(&check_cfg, &col_over).unwrap_err();
+        assert!(col_err.contains("window_rows"), "{col_err}");
+
+        let var_ok = BenchReport {
+            workload: "virtual-window-variable",
+            runs: vec![BenchRun {
+                window_rows: 30,
+                ..base_run.clone()
+            }],
+            ..col_ok.clone()
+        };
+        assert!(check_thresholds(&check_cfg, &var_ok).is_ok());
+
+        let var_over = BenchReport {
+            workload: "virtual-window-variable",
+            runs: vec![BenchRun {
+                window_rows: 31,
+                ..base_run
+            }],
+            ..col_ok
+        };
+        let var_err = check_thresholds(&check_cfg, &var_over).unwrap_err();
+        assert!(var_err.contains("window_rows"), "{var_err}");
     }
 
     #[test]
@@ -761,7 +842,7 @@ mod tests {
         assert_eq!(report.workload, "virtual-window-variable");
         assert_ne!(report.backend, "headless-state-machine");
         assert_eq!(report.runs.len(), 3);
-        let max_window_rows = (VIEWPORT_H / 24.0).ceil() as usize + 2 * 2;
+        let max_window_rows = max_window_rows_for_workload(report.workload);
         for run in &report.runs {
             assert!(
                 run.window_rows > 0 && run.window_rows <= max_window_rows,

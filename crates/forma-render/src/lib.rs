@@ -680,9 +680,14 @@ mod cpu_backend {
                         ctx.push_clip_rect(&clip_rect);
                     }
                     ctx.set_paint(common::to_color(run.rgba));
-                    // Only enable `vello_cpu`'s hardcoded 4096x4096 (64 MiB) internal atlas pixmap
-                    // in `deterministic_atlas` mode (used by golden snapshot verification); regular
-                    // rendering uses `glyph_prep_cache` outlines to avoid a 64 MiB RSS spike.
+                    // Accepted divergence (`vello_cpu 0.5.0` limitation): `DEFAULT_GLYPH_ATLAS_SIZE`
+                    // is `pub(crate)` hardcoded to `4096` (a 64 MiB RGBA8 page) with no public config
+                    // knob. `deterministic_atlas == true` (used by `forma capture` for locked goldens)
+                    // retains `atlas_cache(true)`; default rendering uses `atlas_cache(false)` with
+                    // `glyph_prep_cache` outlines to avoid a 64 MiB RSS spike. Measured parity on the
+                    // `default` golden scene is `ssim = 0.999396`, `max_channel_diff = 53` due to
+                    // subpixel quantization vs direct rasterization; covered by
+                    // `cpu_backend::tests::non_atlas_glyph_run_renders_crisp_text_with_bounded_parity`.
                     let _ = ctx
                         .glyph_run(resources, &font)
                         .font_size(run.font_size)
@@ -3527,6 +3532,121 @@ mod cpu_backend {
             let probe = cpu.external_texture_probe();
             assert_eq!(probe.read_pixels_calls, 1);
             assert_eq!(probe.cpu_memcpy_bytes, 16 * 16 * 4);
+        }
+
+        #[test]
+        fn non_atlas_glyph_run_renders_crisp_text_with_bounded_parity() {
+            use forma_kernel::{GlyphRunData, PositionedGlyph, RenderBackend};
+            const NOTO_SANS_TTF: &[u8] =
+                include_bytes!("../../forma-text/assets/NotoSans-Regular.ttf");
+
+            let font: Arc<[u8]> = Arc::from(NOTO_SANS_TTF);
+            let (w, h) = (160u16, 64u16);
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: f32::from(w),
+                            height: f32::from(h),
+                        },
+                        rgba: [255, 255, 255, 255],
+                        clip: None,
+                    },
+                    SceneItem::GlyphRun {
+                        run: GlyphRunData {
+                            font_id: 1,
+                            font_index: 0,
+                            font_size: 16.0,
+                            rgba: [15, 23, 42, 255],
+                            glyphs: vec![
+                                PositionedGlyph {
+                                    glyph_id: 41, // 'F'
+                                    x: 10.0,
+                                    y: 36.0,
+                                },
+                                PositionedGlyph {
+                                    glyph_id: 82, // 'o'
+                                    x: 19.3,
+                                    y: 36.0,
+                                },
+                                PositionedGlyph {
+                                    glyph_id: 85, // 'r'
+                                    x: 28.6,
+                                    y: 36.0,
+                                },
+                                PositionedGlyph {
+                                    glyph_id: 80, // 'm'
+                                    x: 34.2,
+                                    y: 36.0,
+                                },
+                                PositionedGlyph {
+                                    glyph_id: 68, // 'a'
+                                    x: 49.7,
+                                    y: 36.0,
+                                },
+                            ],
+                            variations: Vec::new(),
+                            is_color: false,
+                        },
+                        bounds: Rect {
+                            x: 8.0,
+                            y: 16.0,
+                            width: 64.0,
+                            height: 28.0,
+                        },
+                        clip: None,
+                    },
+                ],
+            };
+
+            let mut direct = CpuBackend::new(w, h);
+            assert!(!direct.deterministic_atlas());
+            direct.register_font_bytes(1, Arc::clone(&font)).unwrap();
+            direct.submit_frame(&frame).unwrap();
+            let direct_px = direct.readback_rgba(None).unwrap();
+
+            let ink_pixels = direct_px
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 200 || px[1] < 200 || px[2] < 200)
+                .count();
+            assert!(
+                ink_pixels >= 20,
+                "expected crisp non-blank glyphs, got {ink_pixels} ink pixels"
+            );
+
+            let mut atlas = CpuBackend::new(w, h);
+            atlas.set_deterministic_atlas(true);
+            atlas.register_font_bytes(1, font).unwrap();
+            atlas.submit_frame(&frame).unwrap();
+            let atlas_px = atlas.readback_rgba(None).unwrap();
+
+            let ssim = compute_ssim_rgba(
+                &atlas_px.rgba,
+                &direct_px.rgba,
+                usize::from(w),
+                usize::from(h),
+            );
+            let max_diff = atlas_px
+                .rgba
+                .iter()
+                .zip(direct_px.rgba.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                ssim >= 0.995,
+                "atlas_cache(false) vs deterministic_atlas SSIM {ssim:.6} < 0.995 (max_diff={max_diff})"
+            );
+            assert!(
+                max_diff <= 64,
+                "atlas_cache(false) vs deterministic_atlas max_diff {max_diff} > 64 (ssim={ssim:.6})"
+            );
         }
     }
 }

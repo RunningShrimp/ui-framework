@@ -207,7 +207,7 @@ impl ShapeCache {
         }
     }
 
-    /// 查询缓存的 Parley 布局(命中则 O(1) 提位并返回 `Arc` 共享句柄,零深克隆)。
+    /// 查询缓存的 Parley 布局(命中则 O(1) 提位并同步推进 `layout_lru`,返回 `Arc` 共享句柄,零深克隆)。
     pub(crate) fn layout(
         &mut self,
         key: &TextCacheKey,
@@ -216,9 +216,16 @@ impl ShapeCache {
         let width_bits = width.map(f32::to_bits);
         let idx = self.find_slot(key, text_key_hash(key))?;
         self.move_to_tail(idx);
-        let node = self.nodes.get(idx)?.as_ref()?;
-        let (cached_width, layout) = node.entry.layout.as_ref()?;
-        (*cached_width == width_bits).then(|| Arc::clone(layout))
+        let layout = {
+            let node = self.nodes.get(idx)?.as_ref()?;
+            let (cached_width, layout) = node.entry.layout.as_ref()?;
+            (*cached_width == width_bits).then(|| Arc::clone(layout))?
+        };
+        if self.layout_lru.back() != Some(&idx) {
+            self.layout_lru.retain(|&slot| slot != idx);
+            self.layout_lru.push_back(idx);
+        }
+        Some(layout)
     }
 
     fn set_node_layout(
@@ -565,6 +572,35 @@ mod tests {
             cache
                 .layout(&key(MAX_CACHED_LAYOUTS as u64 + 31), None)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn shape_cache_layout_hit_promotes_lru_entry() {
+        let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
+        let shared = Arc::new(parley::Layout::<[u8; 4]>::new());
+        for n in 0..(MAX_CACHED_LAYOUTS as u64) {
+            cache.store_unconstrained(
+                key(n),
+                measurement(10.0 + n as f32),
+                Some(Arc::clone(&shared)),
+            );
+        }
+        // Read-hit entry 0 so entry 1 becomes the least-recently-used layout.
+        assert!(cache.layout(&key(0), None).is_some());
+        cache.store_unconstrained(
+            key(MAX_CACHED_LAYOUTS as u64),
+            measurement(99.0),
+            Some(Arc::clone(&shared)),
+        );
+        assert_eq!(cache.layout_lru.len(), MAX_CACHED_LAYOUTS);
+        assert!(
+            cache.layout(&key(0), None).is_some(),
+            "read-hit layout must survive eviction"
+        );
+        assert!(
+            cache.layout(&key(1), None).is_none(),
+            "cold layout must be evicted before hot layout"
         );
     }
 }
