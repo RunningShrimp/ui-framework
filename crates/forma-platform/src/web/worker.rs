@@ -634,7 +634,8 @@ impl WorkerCancelTracker {
             return CancelDecision::WaitingGrace;
         };
         if let Some((aid, agen)) = acked
-            && ((aid == p.id && agen == p.generation) || agen > p.generation)
+            && aid == p.id
+            && agen == p.generation
         {
             self.pending = None;
             return CancelDecision::AckedCooperative;
@@ -650,6 +651,18 @@ impl WorkerCancelTracker {
             return CancelDecision::TerminateFallback;
         }
         CancelDecision::WaitingGrace
+    }
+
+    /// Clear pending cancel metadata only if it matches `(id, generation)`.
+    pub fn clear_if_matches(&mut self, id: JobId, generation: u64) -> bool {
+        if let Some(p) = self.pending
+            && p.id == id
+            && p.generation == generation
+        {
+            self.pending = None;
+            return true;
+        }
+        false
     }
 
     /// Clear any pending cancel metadata (e.g., on slot termination).
@@ -691,7 +704,7 @@ const HDR_REQ_HEAD=2,HDR_REQ_TAIL=3,HDR_RESP_HEAD=4,HDR_RESP_TAIL=5,HDR_TRAP_COD
 const HDR_BYTES=128,SLOT_HDR=48;
 const OP_HANG=4,R_DONE=1,R_FAIL=2,R_CANCEL=3,R_TRAP=4,F_CANCEL=1;
 const T_NONE=0,T_WASM=1,T_UNKNOWN=2,T_CANCEL=3,T_LARGE=4,T_INIT=5;
-let wasmMod=null,wasmInst=null,ringSab=null,ctrl=null,sabRunning=false;
+let wasmMod=null,wasmInst=null,ringSab=null,ctrl=null,sabRunning=false,sabStop=false;
 const cancelledKeys=new Set();
 const OP_NAMES={1:'echo',2:'sum_u32',3:'panic_test',4:'hang_test'};
 function opName(c){return OP_NAMES[c]||'unknown';}
@@ -715,11 +728,15 @@ function instantiateWasm(){
         return{ok:false,trapCode:T_INIT,error:'unsupported non-function wasm import: '+imp.kind};
       }
       if(!modMap[imp.module])modMap[imp.module]={};
-      if(imp.name.indexOf('wbindgen_throw')!==-1||imp.name.indexOf('wbindgen_rethrow')!==-1){
+      if(imp.name.indexOf('wbindgen_throw')!==-1){
         modMap[imp.module][imp.name]=function(ptr,len){
           const ex=wasmInst&&wasmInst.exports;
           const m=readUtf8Checked(ex&&ex.memory,ptr,len)||'wasm throw';
           throw new Error(m);
+        };
+      }else if(imp.name.indexOf('wbindgen_rethrow')!==-1){
+        modMap[imp.module][imp.name]=function(){
+          throw new Error('wasm throw');
         };
       }else{
         modMap[imp.module][imp.name]=function(){return 0;};
@@ -812,52 +829,74 @@ function writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,kind,flags,tr
 }
 function sabLoop(){
   sabRunning=true;
-  const cap=Atomics.load(ctrl,HDR_CAPACITY)>>>0;
-  const stride=Atomics.load(ctrl,HDR_SLOT_STRIDE)>>>0;
-  for(;;){
+  sabStop=false;
+  function sabTick(){
+    if(sabStop||!ctrl||!ringSab){
+      sabRunning=false;
+      return;
+    }
+    const cap=Atomics.load(ctrl,HDR_CAPACITY)>>>0;
+    const stride=Atomics.load(ctrl,HDR_SLOT_STRIDE)>>>0;
+    if(cap===0||(cap&(cap-1))!==0||stride<=SLOT_HDR){
+      sabRunning=false;
+      self.postMessage({kind:'failed',error:'invalid ring buffer geometry'});
+      return;
+    }
     const seenSeq=Atomics.load(ctrl,HDR_NOTIFY_SEQ);
-    const reqHead=Atomics.load(ctrl,HDR_REQ_HEAD)>>>0;
-    const reqTail=Atomics.load(ctrl,HDR_REQ_TAIL)>>>0;
+    let reqHead=Atomics.load(ctrl,HDR_REQ_HEAD)>>>0;
+    let reqTail=Atomics.load(ctrl,HDR_REQ_TAIL)>>>0;
     if(reqHead===reqTail){
       Atomics.wait(ctrl,HDR_NOTIFY_SEQ,seenSeq,50);
-      continue;
+      reqHead=Atomics.load(ctrl,HDR_REQ_HEAD)>>>0;
+      reqTail=Atomics.load(ctrl,HDR_REQ_TAIL)>>>0;
     }
-    const rs=reqTail&(cap-1);
-    const off=HDR_BYTES+rs*stride;
-    const dv=new DataView(ringSab,off,SLOT_HDR);
-    const idLo=dv.getUint32(0,true),idHi=dv.getUint32(4,true);
-    const epLo=dv.getUint32(8,true),epHi=dv.getUint32(12,true);
-    const genLo=dv.getUint32(16,true),genHi=dv.getUint32(20,true);
-    const op=dv.getUint32(24,true),plen=dv.getUint32(28,true);
-    try{
-      if(plen>stride-SLOT_HDR){
-        writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_FAIL,0,T_LARGE,encUtf8('payload exceeds slot'));
-      }else if(op===OP_HANG){
-        const r=invokeWasm(OP_HANG,new Uint8Array(0));
-        if(r.kind!==R_DONE){
-          writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,r.kind,0,r.trapCode,r.payload);
-        }else{
-          while(Atomics.load(ctrl,HDR_CANCEL_BASE+rs)===0){
-            Atomics.wait(ctrl,HDR_CANCEL_BASE+rs,0,50);
+    while(!sabStop&&reqHead!==reqTail){
+      const rs=reqTail&(cap-1);
+      const off=HDR_BYTES+rs*stride;
+      const dv=new DataView(ringSab,off,SLOT_HDR);
+      const idLo=dv.getUint32(0,true),idHi=dv.getUint32(4,true);
+      const epLo=dv.getUint32(8,true),epHi=dv.getUint32(12,true);
+      const genLo=dv.getUint32(16,true),genHi=dv.getUint32(20,true);
+      const op=dv.getUint32(24,true),plen=dv.getUint32(28,true);
+      try{
+        if(plen>stride-SLOT_HDR){
+          writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_FAIL,0,T_LARGE,encUtf8('payload exceeds slot'));
+        }else if(op===OP_HANG){
+          const r=invokeWasm(OP_HANG,new Uint8Array(0));
+          if(r.kind!==R_DONE){
+            writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,r.kind,0,r.trapCode,r.payload);
+          }else{
+            while(!sabStop&&Atomics.load(ctrl,HDR_CANCEL_BASE+rs)===0){
+              Atomics.wait(ctrl,HDR_CANCEL_BASE+rs,0,50);
+            }
+            writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_CANCEL,F_CANCEL,T_CANCEL,new Uint8Array(0));
           }
-          writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_CANCEL,F_CANCEL,T_CANCEL,new Uint8Array(0));
+        }else{
+          const pl=plen>0?new Uint8Array(ringSab,off+SLOT_HDR,plen).slice():new Uint8Array(0);
+          const r=invokeWasm(op,pl);
+          writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,r.kind,0,r.trapCode,r.payload);
         }
-      }else{
-        const pl=plen>0?new Uint8Array(ringSab,off+SLOT_HDR,plen).slice():new Uint8Array(0);
-        const r=invokeWasm(op,pl);
-        writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,r.kind,0,r.trapCode,r.payload);
+      }catch(e){
+        writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_TRAP,0,T_WASM,encUtf8('wasm-trap['+opName(op)+']: '+String(e&&e.message||e)));
+      }finally{
+        reqTail=(reqTail+1)>>>0;
+        Atomics.store(ctrl,HDR_REQ_TAIL,reqTail|0);
       }
-    }catch(e){
-      writeRespFrame(cap,stride,idLo,idHi,epLo,epHi,genLo,genHi,R_TRAP,0,T_WASM,encUtf8('wasm-trap['+opName(op)+']: '+String(e&&e.message||e)));
-    }finally{
-      Atomics.store(ctrl,HDR_REQ_TAIL,(reqTail+1)|0);
+      reqHead=Atomics.load(ctrl,HDR_REQ_HEAD)>>>0;
+    }
+    if(!sabStop){
+      setTimeout(sabTick,0);
+    }else{
+      sabRunning=false;
     }
   }
+  sabTick();
 }
 function runHangPost(id,epoch,generation){
   const key=id+':'+generation;
   const r=invokeWasm(OP_HANG,new Uint8Array(0));
   if(r.kind!==R_DONE){
+    cancelledKeys.delete(key);
     self.postMessage({id,epoch,generation,kind:r.msgKind,error:r.error});
     return;
   }
@@ -881,16 +920,25 @@ self.onmessage=function(e){
     if(ctrl&&!sabRunning)sabLoop();
     return;
   }
+  if(m.type==='shutdown'){
+    sabStop=true;
+    return;
+  }
   if(m.type==='cancel'){
-    cancelledKeys.add((m.id>>>0)+':'+(m.generation>>>0));
+    const cid=typeof m.id==='number'?Math.trunc(m.id):0;
+    const cgen=typeof m.generation==='number'?Math.trunc(m.generation):0;
+    cancelledKeys.add(cid+':'+cgen);
     return;
   }
   if(m.type==='run'||typeof m.op==='string'){
-    const id=m.id>>>0,epoch=m.epoch>>>0,generation=m.generation>>>0;
+    const id=typeof m.id==='number'?Math.trunc(m.id):0;
+    const epoch=typeof m.epoch==='number'?Math.trunc(m.epoch):0;
+    const generation=typeof m.generation==='number'?Math.trunc(m.generation):0;
     const op=typeof m.op==='number'?m.op:opCode(m.op);
     if(op===OP_HANG){runHangPost(id,epoch,generation);return;}
     const bytes=m.payload instanceof Uint8Array?m.payload:new Uint8Array(m.payload||[]);
     const r=invokeWasm(op,bytes);
+    cancelledKeys.delete(id+':'+generation);
     if(r.kind===R_DONE){
       self.postMessage({id,epoch,generation,kind:'completed',payload:r.payload});
     }else{
@@ -1403,18 +1451,11 @@ self.onmessage=function(e){
                 Rc::clone(&slot.active),
                 "worker messageerror",
             );
-            for (ev, cb) in [
-                ("message", &on_msg),
-                ("error", &on_err),
-                ("messageerror", &on_merr),
-            ] {
-                let _ = add_fn.call2(&worker, &JsValue::from_str(ev), cb.as_ref().unchecked_ref());
-            }
-
+            // Build init payload before registering listeners so any setup error leaves zero dangling closures or live workers.
             let init_msg = js_sys::Object::new();
             jset(&init_msg, "type", &JsValue::from_str("init"))?;
             jset(&init_msg, "module", &wasm_bindgen::module())?;
-            if use_sab {
+            let (ring_sab, ring_ctrl) = if use_sab {
                 let sab = js_sys::SharedArrayBuffer::new(DEFAULT_RING_BUFFER_BYTES as u32);
                 let ctrl = js_sys::Int32Array::new_with_byte_offset_and_length(
                     &sab,
@@ -1427,20 +1468,103 @@ self.onmessage=function(e){
                 let _ =
                     js_sys::Atomics::store(&ctrl, HDR_SLOT_STRIDE as u32, RING_SLOT_BYTES as i32);
                 jset(&init_msg, "ringSab", &sab)?;
-                slot.ring_sab = Some(sab);
-                slot.ring_ctrl = Some(ctrl);
-                slot.synced_roundtrips = 0;
+                (Some(sab), Some(ctrl))
             } else {
                 jset(&init_msg, "ringSab", &JsValue::NULL)?;
-            }
-            let _ = jfn(&worker, "postMessage")?.call1(&worker, &init_msg)?;
+                (None, None)
+            };
+            let post_fn = jfn(&worker, "postMessage")?;
 
-            slot.listeners.push((worker.clone(), "message", on_msg));
-            slot.listeners.push((worker.clone(), "error", on_err));
-            slot.listeners
-                .push((worker.clone(), "messageerror", on_merr));
+            let listener_pairs = [
+                ("message", on_msg),
+                ("error", on_err),
+                ("messageerror", on_merr),
+            ];
+            for (ev, cb) in &listener_pairs {
+                let _ = add_fn.call2(&worker, &JsValue::from_str(ev), cb.as_ref().unchecked_ref());
+            }
+            if let Err(e) = post_fn.call1(&worker, &init_msg) {
+                if let Ok(rem_fn) = jfn(&worker, "removeEventListener") {
+                    for (ev, cb) in &listener_pairs {
+                        let _ = rem_fn.call2(
+                            &worker,
+                            &JsValue::from_str(ev),
+                            cb.as_ref().unchecked_ref(),
+                        );
+                    }
+                }
+                if let Ok(term_fn) = jfn(&worker, "terminate") {
+                    let _ = term_fn.call0(&worker);
+                }
+                return Err(e);
+            }
+
+            if use_sab {
+                slot.ring_sab = ring_sab;
+                slot.ring_ctrl = ring_ctrl;
+                slot.synced_roundtrips = 0;
+            }
+            for (ev, cb) in listener_pairs {
+                slot.listeners.push((worker.clone(), ev, cb));
+            }
             slot.worker = Some(worker);
             Ok(())
+        }
+
+        fn settle_cancel_from_response(
+            &mut self,
+            idx: usize,
+            resp: &WorkerTaskResponse,
+            now_ns: u64,
+        ) {
+            let Some(slot) = self.slots.get_mut(idx) else {
+                return;
+            };
+            if !slot.cancel_tracker.is_pending() {
+                return;
+            }
+            let active_job = slot
+                .active
+                .try_borrow()
+                .ok()
+                .and_then(|m| m.map(|a| (a.id, a.generation)));
+            if matches!(resp, WorkerTaskResponse::Cancelled { .. }) {
+                if slot.cancel_tracker.poll_deadline(
+                    now_ns,
+                    Some((resp.id(), resp.generation())),
+                    active_job,
+                ) == CancelDecision::AckedCooperative
+                {
+                    self.cooperative_cancels = self.cooperative_cancels.saturating_add(1);
+                }
+            } else if matches!(
+                resp,
+                WorkerTaskResponse::Completed { .. } | WorkerTaskResponse::Failed { .. }
+            ) && !slot
+                .cancel_tracker
+                .clear_if_matches(resp.id(), resp.generation())
+            {
+                let _ = slot.cancel_tracker.poll_deadline(now_ns, None, active_job);
+            }
+        }
+
+        fn drain_and_ack_cancels(&mut self) {
+            let mut sab_raw = Vec::new();
+            self.drain_sab_responses(&mut sab_raw);
+            if !sab_raw.is_empty()
+                && let Ok(mut q) = self.inbox.try_borrow_mut()
+            {
+                q.extend(sab_raw);
+            }
+            let pending_snapshot: Vec<(usize, WorkerTaskResponse)> = self
+                .inbox
+                .try_borrow()
+                .map(|q| q.clone())
+                .unwrap_or_default();
+            let now_ns = current_monotonic_ns();
+            for (idx, resp) in &pending_snapshot {
+                self.settle_cancel_from_response(*idx, resp, now_ns);
+            }
         }
 
         fn drive_cancel_deadlines(&mut self) {
@@ -1450,7 +1574,12 @@ self.onmessage=function(e){
                 if !slot.cancel_tracker.is_pending() {
                     continue;
                 }
-                if slot.cancel_tracker.poll_deadline(now_ns, None, None)
+                let active_job = slot
+                    .active
+                    .try_borrow()
+                    .ok()
+                    .and_then(|m| m.map(|a| (a.id, a.generation)));
+                if slot.cancel_tracker.poll_deadline(now_ns, None, active_job)
                     == CancelDecision::TerminateFallback
                 {
                     self.atomics_roundtrips =
@@ -1537,6 +1666,9 @@ self.onmessage=function(e){
                     }
                     r_tail = r_tail.wrapping_add(1);
                     let _ = js_sys::Atomics::store(ctrl, HDR_RESP_TAIL as u32, r_tail as i32);
+                    // Wake worker threads blocked in `writeRespFrame` waiting on a full response ring.
+                    let _ = js_sys::Atomics::add(ctrl, HDR_NOTIFY_SEQ as u32, 1);
+                    let _ = js_sys::Atomics::notify(ctrl, HDR_NOTIFY_SEQ as u32);
                     r_head = js_sys::Atomics::load(ctrl, HDR_RESP_HEAD as u32)
                         .ok()
                         .unwrap_or(0) as u32;
@@ -1561,6 +1693,7 @@ self.onmessage=function(e){
             worker_idx: usize,
             req: WorkerTaskRequest,
         ) -> Result<(), FormaError> {
+            self.drain_and_ack_cancels();
             self.drive_cancel_deadlines();
             self.ensure_worker(worker_idx).map_err(jserr)?;
             let use_sab = self.use_sab_ring;
@@ -1703,18 +1836,7 @@ self.onmessage=function(e){
             let now_ns = current_monotonic_ns();
             let mut out = Vec::with_capacity(raw.len());
             for (idx, resp) in raw {
-                if let Some(slot) = self.slots.get_mut(idx)
-                    && slot.cancel_tracker.is_pending()
-                {
-                    let decision = slot.cancel_tracker.poll_deadline(
-                        now_ns,
-                        Some((resp.id(), resp.generation())),
-                        None,
-                    );
-                    if decision == CancelDecision::AckedCooperative {
-                        self.cooperative_cancels = self.cooperative_cancels.saturating_add(1);
-                    }
-                }
+                self.settle_cancel_from_response(idx, &resp, now_ns);
                 out.push(resp);
             }
             self.drive_cancel_deadlines();
@@ -1810,24 +1932,22 @@ self.onmessage=function(e){
             }
             sync_clock();
             let timeout_ns = u64::from(timeout_ms).saturating_mul(1_000_000);
-            let handle = match pool_rc.try_borrow_mut() {
-                Ok(mut p) => match p.try_submit(
-                    TaskPriority::Interactive,
-                    1,
-                    op_owned.clone(),
-                    payload_owned.clone(),
-                    Some(timeout_ns),
-                ) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let _ =
-                            reject.call1(&JsValue::UNDEFINED, &JsValue::from_str(&e.to_string()));
-                        return;
-                    }
-                },
-                Err(_) => {
-                    let _ =
-                        reject.call1(&JsValue::UNDEFINED, &JsValue::from_str("worker pool busy"));
+            let submit_res = match pool_rc.try_borrow_mut() {
+                Ok(mut p) => p
+                    .try_submit(
+                        TaskPriority::Interactive,
+                        1,
+                        op_owned.clone(),
+                        payload_owned.clone(),
+                        Some(timeout_ns),
+                    )
+                    .map_err(|e| e.to_string()),
+                Err(_) => Err(String::from("worker pool busy")),
+            };
+            let handle = match submit_res {
+                Ok(h) => h,
+                Err(msg) => {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str(&msg));
                     return;
                 }
             };
@@ -1892,7 +2012,9 @@ self.onmessage=function(e){
                     .map(|mut p| p.poll())
                     .unwrap_or_default()
                     .into_iter()
-                    .find(|r| r.id() == job_id);
+                    .find(|r| {
+                        r.id() == job_id && !matches!(r, WorkerTaskResponse::Progress { .. })
+                    });
                 let term = hit.or_else(|| match handle.status() {
                     JobStatus::Pending => None,
                     JobStatus::Cancelled => Some(WorkerTaskResponse::Cancelled {
@@ -2045,12 +2167,214 @@ self.onmessage=function(e){
             }
         })
     }
+    /// Submit `"hang_test"`, cancel immediately, and resolve `"cancelled"` once cooperative
+    /// cancellation finishes draining (or reject on timeout), keeping zero leaked closures.
+    pub fn run_worker_cancel_smoke_promise(
+        pool: &Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>,
+        telemetry: &WebWorkerTelemetryHandle,
+        timeout_ms: u32,
+    ) -> js_sys::Promise {
+        let pool_rc = Rc::clone(pool);
+        let tel = telemetry.clone();
+        js_sys::Promise::new(&mut |resolve, reject| {
+            sync_clock();
+            let cancel_res = match pool_rc.try_borrow_mut() {
+                Ok(mut p) => match p.try_submit(
+                    TaskPriority::Interactive,
+                    1,
+                    String::from("hang_test"),
+                    Vec::new(),
+                    Some(5_000_000_000),
+                ) {
+                    Ok(handle) => {
+                        p.cancel(handle.id);
+                        if handle.status() == JobStatus::Cancelled {
+                            Ok(())
+                        } else {
+                            Err(String::from("cancel did not transition state"))
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(_) => Err(String::from("worker pool busy")),
+            };
+            if let Err(msg) = cancel_res {
+                let _ = reject.call1(&JsValue::UNDEFINED, &JsValue::from_str(&msg));
+                return;
+            }
+            if tel.snapshot().pending_cancels == 0 {
+                let _ = resolve.call1(&JsValue::UNDEFINED, &JsValue::from_str("cancelled"));
+                return;
+            }
+
+            let timers = Rc::new(RefCell::new(OwnedTimers {
+                settled: false,
+                poll_id: None,
+                timeout_id: None,
+                poll: None,
+                timeout: None,
+            }));
+
+            let timers_to = Rc::clone(&timers);
+            let reject_to = reject.clone();
+            let to_guard = LiveClosureGuard::new();
+            let on_to = Closure::wrap(Box::new(move || {
+                let _keep = &to_guard;
+                let Some(SettledTimers {
+                    poll_id,
+                    timeout_id,
+                    poll: taken_poll,
+                    timeout: taken_self,
+                }) = settle_timers(&timers_to)
+                else {
+                    return;
+                };
+                if let Some(tid) = poll_id {
+                    clear_timeout(tid);
+                }
+                if let Some(tid) = timeout_id {
+                    clear_timeout(tid);
+                }
+                let _ = reject_to.call1(
+                    &JsValue::UNDEFINED,
+                    &JsValue::from_str("cancel ack timed out"),
+                );
+                drop(taken_poll);
+                drop(taken_self);
+            }) as Box<dyn FnMut()>);
+
+            let timers_cb = Rc::clone(&timers);
+            let pool_cb = Rc::clone(&pool_rc);
+            let tel_cb = tel.clone();
+            let resolve_cb = resolve.clone();
+            let reject_cb = reject.clone();
+            let poll_guard = LiveClosureGuard::new();
+            let cb = Closure::wrap(Box::new(move || {
+                let _keep = &poll_guard;
+                let already_settled = timers_cb.try_borrow().map(|t| t.settled).unwrap_or(true);
+                if already_settled {
+                    return;
+                }
+                sync_clock();
+                if let Ok(mut p) = pool_cb.try_borrow_mut() {
+                    let _ = p.poll();
+                }
+                if tel_cb.snapshot().pending_cancels == 0 {
+                    let Some(SettledTimers {
+                        poll_id,
+                        timeout_id,
+                        poll: taken_self,
+                        timeout: taken_to,
+                    }) = settle_timers(&timers_cb)
+                    else {
+                        return;
+                    };
+                    if let Some(tid) = poll_id {
+                        clear_timeout(tid);
+                    }
+                    if let Some(tid) = timeout_id {
+                        clear_timeout(tid);
+                    }
+                    let _ = resolve_cb.call1(&JsValue::UNDEFINED, &JsValue::from_str("cancelled"));
+                    drop(taken_to);
+                    drop(taken_self);
+                    return;
+                }
+                let next_fn = timers_cb.try_borrow().ok().and_then(|t| {
+                    t.poll
+                        .as_ref()
+                        .map(|c| c.as_ref().unchecked_ref::<js_sys::Function>().clone())
+                });
+                let Some(next_fn) = next_fn else {
+                    return;
+                };
+                if let Some(tid) = set_timeout(&next_fn, 10) {
+                    let cancel_now = if let Ok(mut t) = timers_cb.try_borrow_mut() {
+                        if t.settled {
+                            true
+                        } else {
+                            t.poll_id = Some(tid);
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if cancel_now {
+                        clear_timeout(tid);
+                    }
+                } else if let Some(SettledTimers {
+                    poll: taken_self,
+                    timeout: taken_to,
+                    timeout_id,
+                    ..
+                }) = settle_timers(&timers_cb)
+                {
+                    if let Some(id) = timeout_id {
+                        clear_timeout(id);
+                    }
+                    let _ = reject_cb.call1(
+                        &JsValue::UNDEFINED,
+                        &JsValue::from_str("worker timer unavailable"),
+                    );
+                    drop(taken_to);
+                    drop(taken_self);
+                }
+            }) as Box<dyn FnMut()>);
+
+            let timeout_fn: js_sys::Function =
+                on_to.as_ref().unchecked_ref::<js_sys::Function>().clone();
+            let poll_fn: js_sys::Function = cb.as_ref().unchecked_ref::<js_sys::Function>().clone();
+            if let Ok(mut t) = timers.try_borrow_mut() {
+                t.timeout = Some(on_to);
+                t.poll = Some(cb);
+            }
+            let tid = set_timeout(&timeout_fn, timeout_ms.min(i32::MAX as u32) as i32);
+            let pid = set_timeout(&poll_fn, 10);
+            if let (Some(tid), Some(pid)) = (tid, pid) {
+                let cancel_both = if let Ok(mut t) = timers.try_borrow_mut() {
+                    if t.settled {
+                        true
+                    } else {
+                        t.timeout_id = Some(tid);
+                        t.poll_id = Some(pid);
+                        false
+                    }
+                } else {
+                    true
+                };
+                if cancel_both {
+                    clear_timeout(tid);
+                    clear_timeout(pid);
+                }
+            } else {
+                if let Some(id) = tid {
+                    clear_timeout(id);
+                }
+                if let Some(id) = pid {
+                    clear_timeout(id);
+                }
+                if let Some(SettledTimers {
+                    poll: taken_poll,
+                    timeout: taken_to,
+                    ..
+                }) = settle_timers(&timers)
+                {
+                    drop(taken_to);
+                    drop(taken_poll);
+                }
+                let _ = reject.call1(
+                    &JsValue::UNDEFINED,
+                    &JsValue::from_str("worker timer unavailable"),
+                );
+            }
+        })
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub use browser::{
     BrowserWorkerTransport, WebWorkerTelemetryHandle, forma_worker_buf_ptr, forma_worker_dispatch,
-    probe_web_compute_capabilities, run_worker_task_promise,
+    probe_web_compute_capabilities, run_worker_cancel_smoke_promise, run_worker_task_promise,
 };
 
 #[cfg(test)]
@@ -2201,6 +2525,10 @@ mod tests {
         );
         assert_eq!(
             tracker.poll_deadline(1_000 + 100, None, None),
+            CancelDecision::WaitingGrace
+        );
+        assert_eq!(
+            tracker.poll_deadline(1_000 + 150, Some((JobId(99), 4)), None),
             CancelDecision::WaitingGrace
         );
         assert_eq!(
