@@ -26,20 +26,21 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy,
-    NSAutoresizingMaskOptions, NSBackgroundColorAttributeName, NSBackingStoreType, NSBitmapFormat,
-    NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor, NSDeviceRGBColorSpace,
-    NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo, NSDraggingItem,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase,
-    NSEventSubtype, NSEventType, NSForegroundColorAttributeName, NSImage, NSImageScaling,
-    NSImageView, NSMarkedClauseSegmentAttributeName, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey,
-    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel,
-    NSStatusBar, NSStatusItem, NSTextInputClient, NSUnderlineColorAttributeName,
-    NSUnderlineStyleAttributeName, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAccessibilityCustomAction, NSAccessibilityElement, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackgroundColorAttributeName,
+    NSBackingStoreType, NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton,
+    NSCursor, NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView,
+    NSMarkedClauseSegmentAttributeName, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSPanel, NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
+    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
+    NSStatusItem, NSTextInputClient, NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -124,6 +125,7 @@ thread_local! {
     static TRAY_SHELL_EVENTS: RefCell<VecDeque<crate::shell::ShellEvent>> =
         const { RefCell::new(VecDeque::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
+    static AX_CUSTOM_ACTIONS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
     static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
     static MAC_IME_HIT_TESTS: RefCell<BTreeMap<u64, ImeHitTestSnapshot>> = const { RefCell::new(BTreeMap::new()) };
@@ -211,8 +213,54 @@ pub(crate) fn alloc_window_id() -> u64 {
     NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(crate) struct FormaAxCustomActionTargetIvars {
+    node_id: u64,
+    action_name: String,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaAxCustomActionTargetIvars]
+    #[name = "FormaAxCustomActionTarget"]
+    pub(crate) struct FormaAxCustomActionTarget;
+
+    impl FormaAxCustomActionTarget {
+        #[unsafe(method(performCustomAction))]
+        fn perform_custom_action(&self) -> bool {
+            let ivars = self.ivars();
+            AX_CUSTOM_ACTIONS.with(|queue| {
+                let Ok(mut q) = queue.try_borrow_mut() else {
+                    return false;
+                };
+                q.push((ivars.node_id, ivars.action_name.clone()));
+                true
+            })
+        }
+    }
+
+    // SAFETY: `FormaAxCustomActionTarget` subclasses `NSObject`, satisfying `NSObjectProtocol`.
+    unsafe impl NSObjectProtocol for FormaAxCustomActionTarget {}
+);
+
+impl FormaAxCustomActionTarget {
+    fn new(mtm: MainThreadMarker, node_id: u64, action_name: String) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(FormaAxCustomActionTargetIvars {
+                node_id,
+                action_name,
+            });
+        // SAFETY: `NSObject` designated `init` on main thread after ivar initialization.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 pub(crate) struct FormaAxElementIvars {
     node_id: Cell<u64>,
+    // Keeps weak-referenced `NSAccessibilityCustomAction` targets alive for this element's lifetime
+    // with no back-reference cycle.
+    custom_targets: RefCell<Vec<Retained<FormaAxCustomActionTarget>>>,
 }
 
 define_class!(
@@ -241,6 +289,7 @@ impl FormaAxElement {
     pub(crate) fn new(mtm: MainThreadMarker, node_id: u64) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(FormaAxElementIvars {
             node_id: Cell::new(node_id),
+            custom_targets: RefCell::new(Vec::new()),
         });
         // SAFETY: NSAccessibilityElement inherits NSObject init; ivars are initialized above on main thread.
         unsafe { msg_send![super(this), init] }
@@ -250,6 +299,11 @@ impl FormaAxElement {
 /// 排空 VoiceOver 反向动作回调队列。
 pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
     AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+/// Drain queued executable `NSAccessibilityCustomAction` invocations `(packed_node_id, name)`.
+pub(crate) fn take_ax_custom_actions() -> Vec<(u64, String)> {
+    AX_CUSTOM_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
 }
 
 /// 计算字符串的 UTF-16 码元长度（emoji 代理对计为 2）。
@@ -281,6 +335,22 @@ pub(crate) fn utf16_range_to_utf8_bounds(
     if location > total_u16 || (location == total_u16 && length > 0) {
         return None;
     }
+    if length == 0 {
+        let mut cur_u16 = 0usize;
+        for (byte_idx, ch) in s.char_indices() {
+            let ch_u16 = ch.len_utf16();
+            let next_u16 = cur_u16 + ch_u16;
+            if location == cur_u16 {
+                return Some((byte_idx, byte_idx, cur_u16, cur_u16));
+            }
+            if location < next_u16 {
+                // Interior of a surrogate pair: snap outward to cover the full scalar.
+                return Some((byte_idx, byte_idx + ch.len_utf8(), cur_u16, next_u16));
+            }
+            cur_u16 = next_u16;
+        }
+        return Some((s.len(), s.len(), total_u16, total_u16));
+    }
     let raw_end = location.saturating_add(length).min(total_u16);
     let mut byte_start = s.len();
     let mut byte_end = s.len();
@@ -297,14 +367,9 @@ pub(crate) fn utf16_range_to_utf8_bounds(
             u16_start = cur_u16;
             found_start = true;
         }
-        if !found_end && raw_end <= next_u16 {
-            if raw_end <= cur_u16 {
-                byte_end = byte_idx;
-                u16_end = cur_u16;
-            } else {
-                byte_end = byte_idx + ch.len_utf8();
-                u16_end = next_u16;
-            }
+        if found_start && !found_end && raw_end <= next_u16 {
+            byte_end = byte_idx + ch.len_utf8();
+            u16_end = next_u16;
             found_end = true;
             break;
         }
@@ -326,6 +391,9 @@ pub(crate) fn utf16_range_to_utf8_bounds(
 }
 
 /// Replaces `range` (UTF-16 units) in `base` with `replacement`, returning `(merged, start_u16)`.
+///
+/// `location == NSNotFound` replaces all of `base`. Out-of-bounds non-`NSNotFound` ranges are
+/// ignored (returning `base` unchanged rather than silently appending).
 pub(crate) fn apply_utf16_replacement(
     base: &str,
     range: NSRange,
@@ -334,11 +402,11 @@ pub(crate) fn apply_utf16_replacement(
     if range.location == NSNotFound as usize {
         return (replacement.to_owned(), 0);
     }
-    let (byte_start, byte_end, u16_start) =
-        match utf16_range_to_utf8_bounds(base, range.location, range.length) {
-            Some((bs, be, us, _ue)) => (bs, be, us),
-            None => (base.len(), base.len(), utf16_len(base)),
-        };
+    let Some((byte_start, byte_end, u16_start, _u16_end)) =
+        utf16_range_to_utf8_bounds(base, range.location, range.length)
+    else {
+        return (base.to_owned(), utf16_len(base));
+    };
     let mut merged =
         String::with_capacity(byte_start + replacement.len() + (base.len() - byte_end));
     merged.push_str(&base[..byte_start]);
@@ -522,6 +590,15 @@ fn handle_set_marked_text_with_range(
     if let Some(preedit) = prev
         && replacement_range.location != NSNotFound as usize
     {
+        if utf16_range_to_utf8_bounds(
+            &preedit,
+            replacement_range.location,
+            replacement_range.length,
+        )
+        .is_none()
+        {
+            return;
+        }
         let (merged, start_u16) = apply_utf16_replacement(&preedit, replacement_range, text);
         let cursor = start_u16.saturating_add(clamp_utf16_cursor(text, selected_location));
         handle_set_marked_text(window_id, &merged, cursor);
@@ -2257,8 +2334,17 @@ pub(crate) fn create_popup_panel(
     Ok((window, container, view))
 }
 
+/// Returns whether a tray button action event should pop up the context menu rather than emit
+/// `TrayActivated` (right-click or control-click).
+pub(crate) fn should_popup_tray_menu(is_right_mouse_up: bool, control_pressed: bool) -> bool {
+    is_right_mouse_up || control_pressed
+}
+
 pub(crate) struct FormaTrayTargetIvars {
+    mtm: MainThreadMarker,
     tray_id: Cell<u64>,
+    // Weak reference to the menu owned by `MacTrayItem` prevents any retain cycle.
+    menu: RefCell<Option<objc2::rc::Weak<NSMenu>>>,
 }
 
 define_class!(
@@ -2270,9 +2356,28 @@ define_class!(
 
     impl FormaTrayTarget {
         #[unsafe(method(formaTrayActivated:))]
-        fn forma_tray_activated(&self, _sender: &AnyObject) {
+        fn forma_tray_activated(&self, sender: &AnyObject) {
+            let ivars = self.ivars();
+            let app = NSApplication::sharedApplication(ivars.mtm);
+            let popup = app.currentEvent().is_some_and(|ev| {
+                should_popup_tray_menu(
+                    ev.r#type() == NSEventType::RightMouseUp,
+                    ev.modifierFlags().contains(NSEventModifierFlags::Control),
+                )
+            });
+            if popup
+                && let Some(menu) = ivars.menu.borrow().as_ref().and_then(objc2::rc::Weak::load)
+            {
+                let view = sender.downcast_ref::<NSView>();
+                let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(0.0, 0.0),
+                    view,
+                );
+                return;
+            }
             push_tray_shell_event(crate::shell::ShellEvent::TrayActivated {
-                tray_id: self.ivars().tray_id.get(),
+                tray_id: ivars.tray_id.get(),
             });
         }
 
@@ -2303,11 +2408,28 @@ define_class!(
 impl FormaTrayTarget {
     fn new(mtm: MainThreadMarker, tray_id: u64) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(FormaTrayTargetIvars {
+            mtm,
             tray_id: Cell::new(tray_id),
+            menu: RefCell::new(None),
         });
         // SAFETY: `FormaTrayTarget` subclasses `NSObject`; ivars are initialized above on main thread.
         unsafe { msg_send![super(this), init] }
     }
+
+    fn set_menu(&self, menu: Option<&NSMenu>) {
+        let weak = menu.map(objc2::rc::Weak::new);
+        *self.ivars().menu.borrow_mut() = weak;
+    }
+}
+
+/// Owned bundle keeping a live `NSStatusItem`, its dispatcher, and its popup-only `NSMenu`.
+///
+/// The menu is intentionally NOT attached via `item.setMenu(...)` so real left-clicks invoke
+/// `formaTrayActivated:` → `ShellEvent::TrayActivated`, while right/control-clicks pop it up.
+pub(crate) struct MacTrayItem {
+    item: Retained<NSStatusItem>,
+    _target: Retained<FormaTrayTarget>,
+    menu: Option<Retained<NSMenu>>,
 }
 
 fn push_tray_shell_event(event: crate::shell::ShellEvent) {
@@ -2364,12 +2486,13 @@ pub(crate) fn decode_tray_icon(bytes: &[u8]) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// Create an `NSStatusItem` with optional decoded icon, menu, and target/action dispatcher.
+/// Create an `NSStatusItem` with optional decoded icon, retained popup `NSMenu`, and
+/// left/right-click target/action dispatch (leaves `item.menu()` as `None`).
 pub(crate) fn create_status_item(
     mtm: MainThreadMarker,
     tray_id: u64,
     spec: &crate::shell::TraySpec,
-) -> Result<(Retained<NSStatusItem>, Retained<FormaTrayTarget>), FormaError> {
+) -> Result<MacTrayItem, FormaError> {
     const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
@@ -2387,7 +2510,8 @@ pub(crate) fn create_status_item(
         if !spec.tooltip.is_empty() {
             button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));
         }
-        // SAFETY: `target` is returned alongside `item` and kept alive by `MacSurface::tray_items`;
+        let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        // SAFETY: `target` is stored inside `MacTrayItem` alongside `item` and cleared on teardown;
         // `formaTrayActivated:` matches `FormaTrayTarget`.
         unsafe {
             let target_obj: &AnyObject = target.as_ref();
@@ -2395,7 +2519,9 @@ pub(crate) fn create_status_item(
             button.setAction(Some(sel!(formaTrayActivated:)));
         }
     }
-    if !spec.menu.is_empty() {
+    let menu = if spec.menu.is_empty() {
+        None
+    } else {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&spec.tooltip));
         menu.setAutoenablesItems(false);
         for entry in &spec.menu {
@@ -2414,7 +2540,7 @@ pub(crate) fn create_status_item(
             };
             let tag = TRAY_MENU_TABLE.with(|table| table.borrow_mut().insert(tray_id, entry.id));
             mi.setTag(tag);
-            // SAFETY: `target` stays alive for the status item's lifetime and is cleared in `remove_status_item`.
+            // SAFETY: `target` stays alive inside `MacTrayItem` and is cleared in `remove_status_item`.
             unsafe {
                 let target_obj: &AnyObject = target.as_ref();
                 mi.setTarget(Some(target_obj));
@@ -2428,9 +2554,27 @@ pub(crate) fn create_status_item(
             }
             menu.addItem(&mi);
         }
-        item.setMenu(Some(&menu));
-    }
-    Ok((item, target))
+        target.set_menu(Some(&menu));
+        Some(menu)
+    };
+    Ok(MacTrayItem {
+        item,
+        _target: target,
+        menu,
+    })
+}
+
+/// Snapshot of one entry in a tray item's retained popup `NSMenu` (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacTrayMenuEntrySnapshot {
+    /// Entry title (empty for separators).
+    pub label: String,
+    /// Whether the entry is enabled.
+    pub enabled: bool,
+    /// Whether the entry is a separator item.
+    pub is_separator: bool,
+    /// Assigned keyboard equivalent string (empty if none).
+    pub key_equivalent: String,
 }
 
 /// Snapshot of live AppKit `NSStatusItem` state for tests (`SPEC-V6-04-R1`).
@@ -2442,19 +2586,23 @@ pub struct MacTrayStateSnapshot {
     pub title: String,
     /// `button.toolTip()` text, if set.
     pub tooltip: Option<String>,
-    /// Number of items in `item.menu()`, or `0` when no menu is attached.
+    /// Number of items in the retained popup `NSMenu`, or `0` when absent.
     pub menu_item_count: usize,
+    /// Metadata for each entry in the retained popup `NSMenu`.
+    pub menu_entries: Vec<MacTrayMenuEntrySnapshot>,
+    /// Whether `item.menu()` is `None` (required so left clicks trigger `button.action`).
+    pub item_menu_is_none: bool,
     /// Whether `button.target()` and `button.action()` are wired.
     pub has_button_action: bool,
 }
 
-/// Inspect live `NSStatusItem` state on the main thread.
+/// Inspect live `NSStatusItem` and retained popup `NSMenu` state on the main thread.
 pub(crate) fn snapshot_status_item(
     mtm: MainThreadMarker,
-    item: &NSStatusItem,
+    tray: &MacTrayItem,
 ) -> MacTrayStateSnapshot {
     let (has_valid_image, title, tooltip, has_button_action) =
-        if let Some(button) = item.button(mtm) {
+        if let Some(button) = tray.item.button(mtm) {
             let has_img = button.image().is_some_and(|img| {
                 let sz = img.size();
                 img.isValid() && sz.width > 0.0 && sz.height > 0.0
@@ -2467,21 +2615,33 @@ pub(crate) fn snapshot_status_item(
         } else {
             (false, String::new(), None, false)
         };
-    let menu_item_count = item
-        .menu(mtm)
-        .map_or(0, |m| usize::try_from(m.numberOfItems()).unwrap_or(0));
+    let mut menu_entries = Vec::new();
+    if let Some(menu) = tray.menu.as_ref() {
+        for idx in 0..menu.numberOfItems() {
+            if let Some(mi) = menu.itemAtIndex(idx) {
+                menu_entries.push(MacTrayMenuEntrySnapshot {
+                    label: mi.title().to_string(),
+                    enabled: mi.isEnabled(),
+                    is_separator: mi.isSeparatorItem(),
+                    key_equivalent: mi.keyEquivalent().to_string(),
+                });
+            }
+        }
+    }
     MacTrayStateSnapshot {
         has_valid_image,
         title,
         tooltip,
-        menu_item_count,
+        menu_item_count: menu_entries.len(),
+        menu_entries,
+        item_menu_is_none: tray.item.menu(mtm).is_none(),
         has_button_action,
     }
 }
 
-/// Dispatch the status bar button's real Objective-C target/action without opening a modal menu.
-pub(crate) fn trigger_status_item_action(mtm: MainThreadMarker, item: &NSStatusItem) -> bool {
-    let Some(button) = item.button(mtm) else {
+/// Dispatch the status bar button's real Objective-C target/action.
+pub(crate) fn trigger_status_item_action(mtm: MainThreadMarker, tray: &MacTrayItem) -> bool {
+    let Some(button) = tray.item.button(mtm) else {
         return false;
     };
     let (Some(target), Some(action)) = (button.target(), button.action()) else {
@@ -2492,13 +2652,9 @@ pub(crate) fn trigger_status_item_action(mtm: MainThreadMarker, item: &NSStatusI
     unsafe { button.sendAction_to(Some(action), Some(&target)) }
 }
 
-/// Dispatch an attached status item menu entry's real Objective-C action by index.
-pub(crate) fn trigger_status_item_menu_action(
-    mtm: MainThreadMarker,
-    item: &NSStatusItem,
-    index: usize,
-) -> bool {
-    let Some(menu) = item.menu(mtm) else {
+/// Dispatch a retained tray popup menu entry's real Objective-C action by index.
+pub(crate) fn trigger_status_item_menu_action(tray: &MacTrayItem, index: usize) -> bool {
+    let Some(menu) = tray.menu.as_ref() else {
         return false;
     };
     let Ok(idx) = isize::try_from(index) else {
@@ -2512,13 +2668,14 @@ pub(crate) fn trigger_status_item_menu_action(
 }
 
 /// Remove an `NSStatusItem` and detach all target/action references before drop.
-pub(crate) fn remove_status_item(mtm: MainThreadMarker, tray_id: u64, item: &NSStatusItem) {
+pub(crate) fn remove_status_item(mtm: MainThreadMarker, tray_id: u64, tray: &MacTrayItem) {
     TRAY_MENU_TABLE.with(|table| {
         if let Ok(mut t) = table.try_borrow_mut() {
             t.remove_tray(tray_id);
         }
     });
-    if let Some(menu) = item.menu(mtm) {
+    tray._target.set_menu(None);
+    if let Some(menu) = tray.menu.as_ref() {
         for idx in 0..menu.numberOfItems() {
             if let Some(mi) = menu.itemAtIndex(idx) {
                 // SAFETY: clearing weak/assign target and action before `FormaTrayTarget` drops.
@@ -2529,8 +2686,8 @@ pub(crate) fn remove_status_item(mtm: MainThreadMarker, tray_id: u64, item: &NSS
             }
         }
     }
-    item.setMenu(None);
-    if let Some(button) = item.button(mtm) {
+    tray.item.setMenu(None);
+    if let Some(button) = tray.item.button(mtm) {
         // SAFETY: clearing button target/action prevents dangling references after tray teardown.
         unsafe {
             button.setTarget(None);
@@ -2538,7 +2695,7 @@ pub(crate) fn remove_status_item(mtm: MainThreadMarker, tray_id: u64, item: &NSS
         }
     }
     let bar = NSStatusBar::systemStatusBar();
-    bar.removeStatusItem(item);
+    bar.removeStatusItem(&tray.item);
 }
 
 // ---------------------------------------------------------------------------
@@ -3290,18 +3447,27 @@ pub(crate) fn make_window(
     Ok((window, container, view))
 }
 
-/// 建合成器背景视图:behindWindow 混合 + 常驻激活态 + 随父视图宽高自动缩放(E-M12j §2.2, `SPEC-V6-04-R1`)。
+/// Sets `NSVisualEffectView` autoresizing mask: width+height sizable only for full-window backdrops.
+pub(crate) fn set_effect_autoresizing(view: &NSVisualEffectView, is_full: bool) {
+    let mask = if is_full {
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable
+    } else {
+        NSAutoresizingMaskOptions::ViewNotSizable
+    };
+    view.setAutoresizingMask(mask);
+}
+
+/// 建合成器背景视图:behindWindow 混合 + 常驻激活态 + 仅全窗模式随父视图缩放(E-M12j §2.2, `SPEC-V6-04-R1`)。
 pub(crate) fn make_effect_view(
     mtm: MainThreadMarker,
     material: NSVisualEffectMaterial,
+    is_full: bool,
 ) -> Retained<NSVisualEffectView> {
     let view = NSVisualEffectView::new(mtm);
     view.setMaterial(material);
     view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     view.setState(NSVisualEffectState::Active);
-    view.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
+    set_effect_autoresizing(&view, is_full);
     view
 }
 
@@ -4060,6 +4226,45 @@ pub(crate) fn configure_ax_relations(
     unsafe { el.setAccessibilityLinkedUIElements(Some(&array)) };
 }
 
+/// Projects `agent_actions` into executable `NSAccessibilityCustomAction` items on `el`.
+///
+/// Target instances are retained in `el.ivars().custom_targets` so AppKit's weak `target` remains
+/// valid for `el`'s lifetime without creating a retain cycle.
+pub(crate) fn configure_ax_custom_actions(
+    mtm: MainThreadMarker,
+    el: &FormaAxElement,
+    node_id: u64,
+    action_names: &[String],
+) {
+    use objc2_app_kit::NSAccessibility;
+
+    let mut targets = Vec::with_capacity(action_names.len());
+    let mut actions = Vec::with_capacity(action_names.len());
+    for name in action_names {
+        let target = FormaAxCustomActionTarget::new(mtm, node_id, name.clone());
+        let proto: &ProtocolObject<dyn NSObjectProtocol> = ProtocolObject::from_ref(&*target);
+        // SAFETY: `proto` stays retained in `el.ivars().custom_targets`, and `performCustomAction`
+        // matches `FormaAxCustomActionTarget`'s registered method on the main thread.
+        let action = unsafe {
+            NSAccessibilityCustomAction::initWithName_target_selector(
+                NSAccessibilityCustomAction::alloc(),
+                &NSString::from_str(name),
+                proto,
+                sel!(performCustomAction),
+            )
+        };
+        targets.push(target);
+        actions.push(action);
+    }
+    *el.ivars().custom_targets.borrow_mut() = targets;
+    if actions.is_empty() {
+        el.setAccessibilityCustomActions(None);
+    } else {
+        let array = NSArray::from_retained_slice(&actions);
+        el.setAccessibilityCustomActions(Some(&array));
+    }
+}
+
 fn clear_ax_relations_on_children(container: &NSView) {
     use objc2_app_kit::NSAccessibility;
 
@@ -4077,6 +4282,7 @@ fn clear_ax_relations_on_children(container: &NSView) {
                 el.setAccessibilityTitleUIElement(None);
                 el.setAccessibilityLinkedUIElements(None);
             }
+            el.setAccessibilityCustomActions(None);
         }
     }
 }
@@ -4126,6 +4332,8 @@ pub struct MacAxNodeSnapshot {
     pub title_ui_element: Option<String>,
     /// Live `accessibilityLinkedUIElements` identifiers projected from `DescribedBy`/`ErrorMessage`/`Controls`.
     pub linked_ui_elements: Vec<String>,
+    /// Live `accessibilityCustomActions` names projected from `agent_actions`.
+    pub custom_actions: Vec<String>,
 }
 
 /// Queries live `container.accessibilityChildren()` via AppKit `NSAccessibility` getters.
@@ -4189,6 +4397,10 @@ pub(crate) fn snapshot_ax_children(
                     .collect()
             })
             .unwrap_or_default();
+        let custom_actions = el
+            .accessibilityCustomActions()
+            .map(|arr| arr.iter().map(|a| a.name().to_string()).collect())
+            .unwrap_or_default();
         out.push(MacAxNodeSnapshot {
             identifier,
             role,
@@ -4200,9 +4412,80 @@ pub(crate) fn snapshot_ax_children(
             value,
             title_ui_element,
             linked_ui_elements,
+            custom_actions,
         });
     }
     Ok(out)
+}
+
+/// Invokes the named `NSAccessibilityCustomAction`'s live target/selector on the AX child matching
+/// `identifier` attached to `container`.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if the child or custom action is missing or returns `false`.
+pub(crate) fn perform_ax_custom_action_by_identifier(
+    container: &NSView,
+    identifier: &str,
+    action_name: &str,
+) -> Result<(), FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("no NSAccessibility children attached for '{identifier}'"),
+        });
+    };
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let Some(el_ref) = obj.downcast_ref::<NSAccessibilityElement>() else {
+            continue;
+        };
+        if !el_ref
+            .accessibilityIdentifier()
+            .is_some_and(|id| id.to_string() == identifier)
+        {
+            continue;
+        }
+        let Some(actions) = el_ref.accessibilityCustomActions() else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("AX child '{identifier}' has no custom actions"),
+            });
+        };
+        for a_idx in 0..actions.len() {
+            let action = actions.objectAtIndex(a_idx);
+            if action.name().to_string() != action_name {
+                continue;
+            }
+            let (Some(target), Some(selector)) = (action.target(), action.selector()) else {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("custom action '{action_name}' missing target or selector"),
+                });
+            };
+            let Ok(forma_target) = target.downcast::<FormaAxCustomActionTarget>() else {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "custom action '{action_name}' target is not a FormaAxCustomActionTarget"
+                    ),
+                });
+            };
+            // SAFETY: `forma_target` is verified to be a `FormaAxCustomActionTarget` and
+            // `selector` matches `performCustomAction` returning `bool` on the main thread.
+            let ok: bool = unsafe { msg_send![&forma_target, performCustomAction] };
+            let _ = selector;
+            if !ok {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("custom action '{action_name}' returned false"),
+                });
+            }
+            return Ok(());
+        }
+        return Err(FormaError::InvalidOperation {
+            reason: format!("custom action '{action_name}' not found on '{identifier}'"),
+        });
+    }
+    Err(FormaError::InvalidOperation {
+        reason: format!("AX child '{identifier}' not found on container"),
+    })
 }
 
 /// Invokes `accessibilityPerformPress` selector on the live [`FormaAxElement`] matching

@@ -1014,7 +1014,18 @@ mod imp {
             state.has_valid_image,
             "valid PNG icon must populate NSImage"
         );
+        assert!(
+            state.item_menu_is_none,
+            "NSStatusItem.menu must remain None so real left-clicks invoke button action"
+        );
         assert_eq!(state.menu_item_count, spec.menu.len());
+        assert_eq!(state.menu_entries[0].label, "Open");
+        assert!(state.menu_entries[0].enabled);
+        assert!(!state.menu_entries[0].is_separator);
+        assert_eq!(state.menu_entries[0].key_equivalent, "o");
+        assert!(state.menu_entries[1].is_separator);
+        assert_eq!(state.menu_entries[2].label, "Quit");
+        assert_eq!(state.menu_entries[2].key_equivalent, "q");
         assert!(state.has_button_action, "status button target/action wired");
 
         assert!(surface.trigger_tray_action_for_test(tray_id));
@@ -1110,7 +1121,7 @@ mod imp {
     }
 
     fn macos_ax_relations(mtm: MainThreadMarker) {
-        use forma_kernel::AxRelation;
+        use forma_kernel::{AxAgentAction, AxRelation, RiskTier};
 
         let mut surface = MacSurface::new(mtm);
         let id = surface
@@ -1137,6 +1148,21 @@ mod imp {
             .unwrap();
         tree.set_relation(input, AxRelation::Controls, Some(panel))
             .unwrap();
+        tree.set_agent_actions(
+            input,
+            vec![
+                AxAgentAction {
+                    name: String::from("validate"),
+                    description: String::from("Validate email format"),
+                    risk: RiskTier::ReadOnly,
+                },
+                AxAgentAction {
+                    name: String::from("clear"),
+                    description: String::from("Clear field"),
+                    risk: RiskTier::ReversibleMutation,
+                },
+            ],
+        );
         let update = tree.take_tree_update().unwrap();
         surface.apply_accesskit(&AccessKitTreeUpdate {
             serialized: forma_runtime::encode_tree_update(&update, &tree),
@@ -1167,6 +1193,20 @@ mod imp {
                 .linked_ui_elements
                 .contains(&format!("forma-ax-{}", pack(panel)))
         );
+        assert_eq!(
+            input_snap.custom_actions,
+            vec!["clear".to_owned(), "validate".to_owned()]
+        );
+
+        // Execute live NSAccessibilityCustomAction target/selector dispatch.
+        surface
+            .perform_ns_accessibility_custom_action(id, &input_id, "validate")
+            .expect("perform custom action");
+        assert_eq!(
+            surface.take_custom_ax_actions(),
+            vec![(input, String::from("validate"))]
+        );
+        assert!(surface.take_custom_ax_actions().is_empty());
 
         surface.close(id).unwrap();
     }

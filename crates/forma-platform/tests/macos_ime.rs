@@ -413,28 +413,58 @@ mod imp {
         // Out-of-bounds range returns None.
         assert!(ime_probe_attributed_substring(&container, 20, 4).is_none());
 
-        // setMarkedText with replacementRange replaces [1, 3) ("好世") -> "你啊界".
+        // Interior zero-length insertion at UTF-16 offset 1 inserts "X" between '你' and '好'.
+        let _ = surface.poll();
+        ime_probe_set_marked_text_with_range(&container, "X", 1, 1, 0);
+        let insert_events = surface.poll();
+        assert!(
+            insert_events.contains(&ShellEvent::CompositionUpdated {
+                id,
+                text: String::from("你X好世界"),
+            }),
+            "expected interior insert 你X好世界, got {insert_events:?}"
+        );
+
+        // Out-of-bounds replacementRange must NOT append or corrupt marked text.
+        ime_probe_set_marked_text_with_range(&container, "Z", 1, 99, 2);
+        let oob_events = surface.poll();
+        assert!(
+            !oob_events
+                .iter()
+                .any(|e| matches!(e, ShellEvent::CompositionUpdated { .. })),
+            "out-of-bounds replacementRange must be ignored, got {oob_events:?}"
+        );
+
+        // setMarkedText with replacementRange replaces [1, 3) ("X好") -> "你啊世界".
         let _ = surface.poll();
         ime_probe_set_marked_text_with_range(&container, "啊", 1, 1, 2);
         let events = surface.poll();
         assert!(
             events.contains(&ShellEvent::CompositionUpdated {
                 id,
-                text: String::from("你啊界"),
+                text: String::from("你啊世界"),
             }),
-            "expected replaced marked text 你啊界, got {events:?}"
+            "expected replaced marked text 你啊世界, got {events:?}"
         );
 
-        // insertText with replacementRange replaces [1, 2) ("啊") -> "你呀界" and commits.
+        // insertText with replacementRange replaces [1, 2) ("啊") -> "你呀世界" and commits.
         ime_probe_insert_text_with_range(&container, "呀", 1, 1);
         let commit_events = surface.poll();
         assert!(
             commit_events.contains(&ShellEvent::CompositionEnded {
                 id,
-                text: String::from("你呀界"),
+                text: String::from("你呀世界"),
             }),
-            "expected replaced commit 你呀界, got {commit_events:?}"
+            "expected replaced commit 你呀世界, got {commit_events:?}"
         );
+
+        // Surrogate-pair interior zero-length range must not split emoji.
+        ime_probe_set_marked_text(&container, "a😀b", 3, false);
+        let (sub_e, actual_e) = ime_probe_attributed_substring(&container, 2, 0)
+            .expect("interior surrogate-pair range snaps to whole emoji");
+        assert_eq!(sub_e, "😀");
+        assert_eq!(actual_e, (1, 2));
+        ime_probe_unmark_text(&container);
 
         surface.close(id).expect("close window");
     }
