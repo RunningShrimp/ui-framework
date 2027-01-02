@@ -57,7 +57,8 @@ enum StateUndoOp {
     },
 }
 
-/// 事务检查点标记(供 [`NodeStateStore`] 回滚/提交配合 `ADR-027` 使用)。
+/// 事务检查点标记(供 [`NodeStateStore`] 严格 LIFO 回滚/提交配合 `ADR-027` 使用)。
+#[must_use]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct StateStoreCheckpoint {
     marker: usize,
@@ -70,7 +71,7 @@ pub(crate) struct StateStoreCheckpoint {
 #[derive(Default)]
 pub struct NodeStateStore {
     tables: Vec<StateTableEntry>,
-    checkpoint_depth: u32,
+    checkpoint_markers: Vec<usize>,
     undo_log: Vec<StateUndoOp>,
 }
 
@@ -81,24 +82,48 @@ impl NodeStateStore {
         Self::default()
     }
 
-    /// 开启一次零 `Clone` 撤销记录窗口(仅在事务回滚期间记录新增与 `remove_all_for_node`)。
+    /// 开启一次零 `Clone` 撤销记录窗口(严格 LIFO;仅在窗口活跃时记录新增与 `remove_all_for_node`)。
     pub(crate) fn begin_checkpoint(&mut self) -> StateStoreCheckpoint {
-        self.checkpoint_depth = self.checkpoint_depth.saturating_add(1);
-        StateStoreCheckpoint {
-            marker: self.undo_log.len(),
-        }
+        let marker = self.undo_log.len();
+        self.checkpoint_markers.push(marker);
+        StateStoreCheckpoint { marker }
     }
 
-    /// 提交一次撤销窗口;外层窗口归零后丢弃缓存的撤销条目。
-    pub(crate) fn commit_checkpoint(&mut self, _cp: StateStoreCheckpoint) {
-        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
-        if self.checkpoint_depth == 0 {
+    /// 提交一次撤销窗口(须与 [`begin_checkpoint`](Self::begin_checkpoint) 严格 LIFO 配对);
+    /// 栈空时清空缓存的撤销条目避免内存滞留。
+    pub(crate) fn commit_checkpoint(&mut self, cp: StateStoreCheckpoint) {
+        debug_assert_eq!(
+            self.checkpoint_markers.last().copied(),
+            Some(cp.marker),
+            "StateStoreCheckpoint must be committed in LIFO order"
+        );
+        if let Some(pos) = self
+            .checkpoint_markers
+            .iter()
+            .rposition(|&m| m == cp.marker)
+        {
+            self.checkpoint_markers.truncate(pos);
+        }
+        if self.checkpoint_markers.is_empty() {
             self.undo_log.clear();
         }
     }
 
-    /// 按逆序回放撤销日志至 `cp.marker`,还原 `remove_all_for_node` 移除的条目并删除新增条目。
+    /// 按逆序回放撤销日志至 `cp.marker`(严格 LIFO),还原 `remove_all_for_node` 移除的条目并删除新增条目。
     pub(crate) fn rollback_checkpoint(&mut self, cp: StateStoreCheckpoint) {
+        debug_assert_eq!(
+            self.checkpoint_markers.last().copied(),
+            Some(cp.marker),
+            "StateStoreCheckpoint must be rolled back in LIFO order"
+        );
+        let Some(pos) = self
+            .checkpoint_markers
+            .iter()
+            .rposition(|&m| m == cp.marker)
+        else {
+            return;
+        };
+        self.checkpoint_markers.truncate(pos);
         while self.undo_log.len() > cp.marker {
             let Some(op) = self.undo_log.pop() else {
                 break;
@@ -120,8 +145,7 @@ impl NodeStateStore {
                 }
             }
         }
-        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
-        if self.checkpoint_depth == 0 {
+        if self.checkpoint_markers.is_empty() {
             self.undo_log.clear();
         }
     }
@@ -177,7 +201,7 @@ impl NodeStateStore {
         if table.get(node).is_none() {
             let value = init();
             let _ = table.insert(node, value);
-            if self.checkpoint_depth > 0 && table.get(node).is_some() {
+            if !self.checkpoint_markers.is_empty() && table.get(node).is_some() {
                 self.undo_log.push(StateUndoOp::Inserted { map_key, node });
             }
         }
@@ -196,7 +220,7 @@ impl NodeStateStore {
 
     /// 移除指定节点在全部状态表中的条目(原子卸载时调用;检查点期间零 `Clone` 暂存以便回滚)。
     pub fn remove_all_for_node(&mut self, node: NodeId) {
-        let record = self.checkpoint_depth > 0;
+        let record = !self.checkpoint_markers.is_empty();
         for (map_key, table) in &mut self.tables {
             if let Some(value) = table.remove_node_boxed(node)
                 && record
@@ -265,5 +289,58 @@ mod tests {
         assert_eq!(store.get(v1, &KEY).map(String::as_str), Some("live"));
         assert_eq!(store.remove(v1, &KEY), Some("live".to_string()));
         assert_eq!(store.total_entries(), 0);
+    }
+
+    #[test]
+    fn checkpoint_lifo_handles_repeat_insert_stale_node_remove_all_and_prune() {
+        static KEY_A: NodeStateKey<u32> = NodeStateKey::new("cp.a");
+        static KEY_B: NodeStateKey<u32> = NodeStateKey::new("cp.b");
+        let mut store = NodeStateStore::new();
+        let n_live = NodeId {
+            index: 1,
+            generation: 1,
+        };
+        let n_stale = NodeId {
+            index: 1,
+            generation: 0,
+        };
+        let n_temp = NodeId {
+            index: 2,
+            generation: 0,
+        };
+        *store.get_or_insert_with(n_live, &KEY_A, || 7).unwrap() = 7;
+
+        let outer = store.begin_checkpoint();
+        // Repeated get_or_insert_with on existing node must not log an Inserted op.
+        let _ = store.get_or_insert_with(n_live, &KEY_A, || 999).unwrap();
+        // StaleNode rejection must not log into undo_log.
+        assert!(matches!(
+            store.get_or_insert_with(n_stale, &KEY_A, || 5),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(store.undo_log.is_empty());
+
+        let inner = store.begin_checkpoint();
+        store.remove_all_for_node(n_live);
+        assert_eq!(store.get(n_live, &KEY_A), None);
+        let _ = store.get_or_insert_with(n_temp, &KEY_B, || 42).unwrap();
+        store.rollback_checkpoint(inner);
+        assert_eq!(store.get(n_live, &KEY_A), Some(&7));
+        assert_eq!(store.get(n_temp, &KEY_B), None);
+        assert_eq!(store.checkpoint_markers.len(), 1);
+        assert!(store.undo_log.is_empty());
+
+        // Commit clears undo_log and drops marker cleanly.
+        let _ = store.get_or_insert_with(n_temp, &KEY_B, || 11).unwrap();
+        assert_eq!(store.undo_log.len(), 1);
+        store.commit_checkpoint(outer);
+        assert!(store.checkpoint_markers.is_empty());
+        assert!(store.undo_log.is_empty());
+
+        // prune_stale removes only non-live entries.
+        store.prune_stale(|id| id == n_live);
+        assert_eq!(store.get(n_live, &KEY_A), Some(&7));
+        assert_eq!(store.get(n_temp, &KEY_B), None);
+        assert_eq!(store.total_entries(), 1);
     }
 }

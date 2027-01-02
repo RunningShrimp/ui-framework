@@ -1597,7 +1597,6 @@ impl FrameEngine {
             when_state: self.when_states.get(node).cloned(),
             scroll_offset: self.motion.scroll.get(node).copied(),
             gestures: self.input.arena.snapshot_bindings(node),
-            editor: self.editor.snapshot_node(node),
             parent_pos,
         })
     }
@@ -1647,7 +1646,6 @@ impl FrameEngine {
         restore_opt!(self.when_states, snap.when_state);
         restore_opt!(self.motion.scroll, snap.scroll_offset);
         self.input.arena.restore_bindings(node, snap.gestures);
-        self.editor.restore_node(node, snap.editor);
         // Only detach previously unparented nodes here; parented sibling ordering is restored
         // authoritatively from `original_children` captured prior to any topology mutation.
         if snap.parent_pos.is_none() {

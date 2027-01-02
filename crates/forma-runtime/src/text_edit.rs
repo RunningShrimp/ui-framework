@@ -418,25 +418,6 @@ pub(crate) struct TextEditorService {
 
 type ColoredRect = (Rect, [u8; 4]);
 
-/// Per-node snapshot of all [`TextEditorService`] tables keyed by `NodeId` (`ADR-027`).
-pub(crate) struct NodeEditorSnapshot {
-    selection: Option<(usize, usize)>,
-    selection_rects: Option<Vec<Rect>>,
-    caret: Option<usize>,
-    caret_affinity: Option<forma_text::CaretAffinity>,
-    caret_rects: Option<Rect>,
-    text_edit_anchor: Option<usize>,
-    preferred_caret_x: Option<f32>,
-    text_history: Option<Vec<EditStep>>,
-    text_redo: Option<Vec<EditStep>>,
-    last_edit: Option<(EditKind, usize)>,
-    composition: Option<CompositionState>,
-    glyph_keys: Option<GlyphCacheKey>,
-    glyph_runs: Option<Vec<CachedGlyphRun>>,
-    text_backgrounds: Option<Vec<ColoredRect>>,
-    text_underlines: Option<Vec<ColoredRect>>,
-}
-
 /// Full [`TextEditorService`] rollback snapshot covering all 25 fields (`ADR-027`).
 pub(crate) struct EditorRollbackSnapshot {
     selection: Vec<(NodeId, (usize, usize))>,
@@ -486,58 +467,6 @@ impl TextEditorService {
 
     pub(crate) fn bump_revision(&mut self) {
         self.edit_revision = self.edit_revision.wrapping_add(1);
-    }
-
-    /// Capture all per-node editor state for transactional undo (`ADR-027`).
-    pub(crate) fn snapshot_node(&self, node: NodeId) -> NodeEditorSnapshot {
-        NodeEditorSnapshot {
-            selection: self.selection.get(node).copied(),
-            selection_rects: self.selection_rects.get(node).cloned(),
-            caret: self.caret.get(node).copied(),
-            caret_affinity: self.caret_affinity.get(node).copied(),
-            caret_rects: self.caret_rects.get(node).copied(),
-            text_edit_anchor: self.text_edit_anchor.get(node).copied(),
-            preferred_caret_x: self.preferred_caret_x.get(node).copied(),
-            text_history: self.text_history.get(node).cloned(),
-            text_redo: self.text_redo.get(node).cloned(),
-            last_edit: self.last_edit.get(node).copied(),
-            composition: self.composition.get(node).cloned(),
-            glyph_keys: self.glyph_keys.get(node).cloned(),
-            glyph_runs: self.glyph_runs.get(node).cloned(),
-            text_backgrounds: self.text_backgrounds.get(node).cloned(),
-            text_underlines: self.text_underlines.get(node).cloned(),
-        }
-    }
-
-    /// Restore all per-node editor state for `node` (`ADR-027`).
-    pub(crate) fn restore_node(&mut self, node: NodeId, snap: NodeEditorSnapshot) {
-        macro_rules! restore_opt {
-            ($table:expr, $val:expr) => {
-                match $val {
-                    Some(v) => {
-                        $table.insert(node, v);
-                    }
-                    None => {
-                        $table.remove(node);
-                    }
-                }
-            };
-        }
-        restore_opt!(self.selection, snap.selection);
-        restore_opt!(self.selection_rects, snap.selection_rects);
-        restore_opt!(self.caret, snap.caret);
-        restore_opt!(self.caret_affinity, snap.caret_affinity);
-        restore_opt!(self.caret_rects, snap.caret_rects);
-        restore_opt!(self.text_edit_anchor, snap.text_edit_anchor);
-        restore_opt!(self.preferred_caret_x, snap.preferred_caret_x);
-        restore_opt!(self.text_history, snap.text_history);
-        restore_opt!(self.text_redo, snap.text_redo);
-        restore_opt!(self.last_edit, snap.last_edit);
-        restore_opt!(self.composition, snap.composition);
-        restore_opt!(self.glyph_keys, snap.glyph_keys);
-        restore_opt!(self.glyph_runs, snap.glyph_runs);
-        restore_opt!(self.text_backgrounds, snap.text_backgrounds);
-        restore_opt!(self.text_underlines, snap.text_underlines);
     }
 
     /// Capture a complete rollback snapshot of all 25 [`TextEditorService`] fields (`ADR-027`).

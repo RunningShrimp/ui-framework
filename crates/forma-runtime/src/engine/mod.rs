@@ -679,7 +679,6 @@ pub(crate) struct NodeUndoSnapshot {
     when_state: Option<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
     scroll_offset: Option<f32>,
     gestures: Vec<crate::input::GestureBinding>,
-    editor: crate::text_edit::NodeEditorSnapshot,
     pub(crate) parent_pos: Option<(NodeId, usize)>,
 }
 
