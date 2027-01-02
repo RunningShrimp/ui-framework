@@ -72,6 +72,7 @@ pub struct Win32Surface {
     pending_tray_events: VecDeque<crate::win32::decode::Win32TrayEvent>,
     pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     next_shell_id: u64,
+    next_tray_cmd_id: u32,
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     _not_send_sync: PhantomData<*const ()>,
@@ -116,6 +117,7 @@ impl Default for Win32Surface {
             pending_tray_events: VecDeque::new(),
             pending_shell_events: VecDeque::new(),
             next_shell_id: 1,
+            next_tray_cmd_id: u32::from(crate::win32::decode::WIN32_TRAY_CMD_MIN),
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             _not_send_sync: PhantomData,
@@ -962,8 +964,10 @@ impl crate::shell::OsShell for Win32Surface {
         ffi::create_tray_icon(hwnd, uid, &spec.tooltip, spec.icon.as_deref())?;
         self.tray_items.insert(id, (hwnd, uid));
         if !spec.menu.is_empty() {
-            let (menu_items, accels) =
-                crate::win32::decode::build_win32_tray_menu_items(&spec.menu);
+            let (menu_items, accels) = crate::win32::decode::build_win32_tray_menu_items_from(
+                &spec.menu,
+                &mut self.next_tray_cmd_id,
+            );
             for item in &menu_items {
                 if !item.separator {
                     self.tray_menu_item_ids
@@ -1114,6 +1118,12 @@ impl Win32Surface {
                 reason: format!("unknown Win32 tray handle {handle_id}"),
             });
         };
+        self.tray_menu_item_ids
+            .retain(|&(tid, _), _| tid != handle_id);
+        for &(command_id, _) in &items {
+            self.tray_menu_item_ids
+                .insert((handle_id, command_id), u64::from(command_id));
+        }
         ffi::set_tray_menu(hwnd, uid, items);
         Ok(())
     }
@@ -2093,5 +2103,12 @@ mod tests {
             ]
         );
         assert!(surface.drain_shell_events().is_empty());
+
+        // Replacing a tray menu clears stale `(handle_id, command_id) -> item_id` mappings.
+        surface
+            .set_tray_menu(7, vec![(2, "New".to_owned())])
+            .expect("replace tray menu");
+        assert!(!surface.tray_menu_item_ids.contains_key(&(7, 1)));
+        assert_eq!(surface.tray_menu_item_ids.get(&(7, 2)).copied(), Some(2));
     }
 }

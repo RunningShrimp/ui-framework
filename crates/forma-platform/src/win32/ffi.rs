@@ -156,20 +156,20 @@ use crate::win32::decode::{
     UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID, UIA_TOGGLE_PATTERN_ID,
     UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind, Utf16CharDecoder,
     WIN32_E_FAIL, WIN32_E_INVALIDARG, WIN32_FALT, WIN32_FCONTROL, WIN32_FSHIFT, WIN32_FVIRTKEY,
-    WIN32_RPC_E_CHANGED_MODE, WIN32_S_FALSE, WIN32_S_OK, Win32AccelEntry, Win32AxElement,
-    Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32TrayMenuItem,
-    Win32UiaProbeResult, Win32UiaRelationKind, build_open_dialog_filter_specs,
+    WIN32_MENU_BAR_CMD_MAX, WIN32_RPC_E_CHANGED_MODE, WIN32_S_FALSE, WIN32_S_OK, Win32AccelEntry,
+    Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32TrayMenuItem,
+    Win32UiaProbeResult, Win32UiaRelationKind, WmCommandSource, build_open_dialog_filter_specs,
     build_win32_toast_xml, check_dwm_hresult, classify_imm_buffer_bytes, classify_setting_change,
     classify_uia_pattern_id, compute_tsf_acp_from_point_logical, compute_tsf_text_ext_logical,
     decode_apps_use_light_theme, decode_bounded_utf16_z, decode_win32_modifiers,
-    decode_win32_pointer_button, decode_wm_command_menu_id, dwm_backdrop_margins,
-    dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
-    map_file_dialog_show_hresult, physical_to_logical, push_bounded_fifo,
-    replace_retained_sink_slot, resolve_ime_cursor_rect, resolve_tray_callback, scale_from_dpi,
-    setting_change_events, should_balance_com_init, should_ro_uninitialize, signed_hiword,
-    signed_loword, take_ime_end_should_cancel, uia_control_type_id,
-    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states, uia_relation_targets,
-    uia_toggle_state_from_ax_states, validate_tray_icon_bytes, validate_win32_hotkey_hwnd,
+    decode_win32_pointer_button, decode_wm_command, dwm_backdrop_margins, dwm_backdrop_value,
+    format_menu_label, ime_caret_point, logical_to_physical, map_file_dialog_show_hresult,
+    physical_to_logical, push_bounded_fifo, replace_retained_sink_slot, resolve_ime_cursor_rect,
+    resolve_tray_callback, scale_from_dpi, setting_change_events, should_balance_com_init,
+    should_reinsert_tray_accel, should_ro_uninitialize, signed_hiword, signed_loword,
+    take_ime_end_should_cancel, uia_control_type_id, uia_is_read_only_from_ax_states,
+    uia_is_selected_from_ax_states, uia_relation_targets, uia_toggle_state_from_ax_states,
+    validate_tray_icon_bytes, validate_win32_hotkey_hwnd,
 };
 
 const _: () = {
@@ -1496,9 +1496,11 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
     let raw = guard.as_ptr();
 
     let mut simple_ptr: *mut core::ffi::c_void = null_mut();
-    // SAFETY: `raw` is a live `UiaElementProvider` owned by `guard`.
-    let qi_hr =
-        unsafe { uia_query_interface(raw, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE, &mut simple_ptr) };
+    // SAFETY: `raw` is a live `UiaElementProvider` owned by `guard`; dispatch through slot 0 (`QueryInterface`) of `IRawElementProviderSimpleVtbl`.
+    let qi_hr = unsafe {
+        let vtbl = &*(*guard.0).lp_vtbl;
+        (vtbl.query_interface)(raw, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE, &mut simple_ptr)
+    };
     if qi_hr < 0 || simple_ptr.is_null() {
         return Err(FormaError::InvalidOperation {
             reason: format!("QueryInterface(IRawElementProviderSimple) failed (hr=0x{qi_hr:08x})"),
@@ -1508,14 +1510,21 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
         ComPtr::from_raw(simple_ptr).ok_or_else(|| FormaError::InvalidOperation {
             reason: "QueryInterface(IRawElementProviderSimple) returned null".to_owned(),
         })?;
+    // SAFETY: `simple_guard.raw` was returned by `QueryInterface(IID_IRAW_ELEMENT_PROVIDER_SIMPLE)` so its first field is `*const IRawElementProviderSimpleVtbl`.
+    let simple_vtbl = unsafe {
+        &**(simple_guard
+            .raw
+            .cast::<*const IRawElementProviderSimpleVtbl>())
+    };
 
     let mut name = String::new();
     let mut name_var = empty_variant();
-    // SAFETY: `simple_guard.raw` is a live `IRawElementProviderSimple`; `name_var` cleared below.
-    let name_hr =
-        unsafe { uia_get_property_value(simple_guard.raw, UIA_NamePropertyId, &mut name_var) };
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `name_var` is cleared below.
+    let name_hr = unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_NamePropertyId, &mut name_var)
+    };
     if name_hr >= 0 {
-        // SAFETY: `name_var` initialized by `uia_get_property_value`; check `vt` before reading `bstrVal`.
+        // SAFETY: `name_var` initialized by `GetPropertyValue`; check `vt` before reading `bstrVal`.
         unsafe {
             if name_var.Anonymous.Anonymous.vt == VT_BSTR {
                 let bstr = name_var.Anonymous.Anonymous.Anonymous.bstrVal;
@@ -1531,9 +1540,10 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
 
     let mut control_type_id = 0i32;
     let mut ct_var = empty_variant();
-    // SAFETY: `simple_guard.raw` is live; `ct_var` cleared below.
-    if unsafe { uia_get_property_value(simple_guard.raw, UIA_ControlTypePropertyId, &mut ct_var) }
-        >= 0
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `ct_var` is cleared below.
+    if unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_ControlTypePropertyId, &mut ct_var)
+    } >= 0
     {
         // SAFETY: `vt == VT_I4` checked before reading `lVal`.
         unsafe {
@@ -1546,9 +1556,10 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
 
     let mut is_enabled = false;
     let mut en_var = empty_variant();
-    // SAFETY: `simple_guard.raw` is live; `en_var` cleared below.
-    if unsafe { uia_get_property_value(simple_guard.raw, UIA_IsEnabledPropertyId, &mut en_var) }
-        >= 0
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `en_var` is cleared below.
+    if unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_IsEnabledPropertyId, &mut en_var)
+    } >= 0
     {
         // SAFETY: `vt == VT_BOOL` checked before reading `boolVal`.
         unsafe {
@@ -1561,9 +1572,9 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
 
     let mut has_keyboard_focus = false;
     let mut foc_var = empty_variant();
-    // SAFETY: `simple_guard.raw` is live; `foc_var` cleared below.
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `foc_var` is cleared below.
     if unsafe {
-        uia_get_property_value(
+        (simple_vtbl.get_property_value)(
             simple_guard.raw,
             UIA_HasKeyboardFocusPropertyId,
             &mut foc_var,
@@ -1580,9 +1591,9 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
     }
 
     let mut pattern_raw: *mut core::ffi::c_void = null_mut();
-    // SAFETY: `simple_guard.raw` is a live `IRawElementProviderSimple`.
+    // SAFETY: `simple_vtbl.get_pattern_provider` is slot 4 of `IRawElementProviderSimpleVtbl`.
     let pat_hr = unsafe {
-        uia_get_pattern_provider(simple_guard.raw, UIA_InvokePatternId, &mut pattern_raw)
+        (simple_vtbl.get_pattern_provider)(simple_guard.raw, UIA_InvokePatternId, &mut pattern_raw)
     };
     if pat_hr < 0 || pattern_raw.is_null() {
         return Err(FormaError::InvalidOperation {
@@ -1594,11 +1605,13 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
             reason: "GetPatternProvider(UIA_InvokePatternId) returned null".to_owned(),
         })?;
     let mut invoke_raw: *mut core::ffi::c_void = null_mut();
-    // SAFETY: `pattern_guard.raw` is a live `UiaPatternObj<IInvokeProviderVtbl>`.
+    let iid_invoke = IID_IINVOKE_PROVIDER;
+    // SAFETY: `pattern_guard.raw` is a live COM object whose first slot is `IUnknownVtbl::QueryInterface`.
     let inv_qi_hr = unsafe {
-        pattern_query_interface::<IInvokeProviderVtbl>(
+        let unk_vtbl = &**(pattern_guard.raw.cast::<*const IUnknownVtbl>());
+        (unk_vtbl.query_interface)(
             pattern_guard.raw,
-            &IID_IINVOKE_PROVIDER,
+            (&raw const iid_invoke).cast(),
             &mut invoke_raw,
         )
     };
@@ -1611,8 +1624,11 @@ pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeRe
         ComPtr::from_raw(invoke_raw).ok_or_else(|| FormaError::InvalidOperation {
             reason: "QueryInterface(IInvokeProvider) returned null".to_owned(),
         })?;
-    // SAFETY: `invoke_guard.raw` is a live `IInvokeProvider`.
-    let invoke_hr = unsafe { invoke_pattern_invoke(invoke_guard.raw) };
+    // SAFETY: `invoke_guard.raw` was returned by `QueryInterface(IID_IINVOKE_PROVIDER)` so slot 3 is `IInvokeProvider::Invoke`.
+    let invoke_hr = unsafe {
+        let invoke_vtbl = &**(invoke_guard.raw.cast::<*const IInvokeProviderVtbl>());
+        (invoke_vtbl.invoke)(invoke_guard.raw)
+    };
 
     Ok(Win32UiaProbeResult {
         wm_getobject_nonzero: wm_token != 0,
@@ -2497,8 +2513,23 @@ thread_local! {
     static TRAY_MENUS: RefCell<BTreeMap<(isize, u32), Vec<Win32TrayMenuItem>>> = const { RefCell::new(BTreeMap::new()) };
     static TRAY_ICONS: RefCell<BTreeMap<(isize, u32), OwnedIconHandle>> = const { RefCell::new(BTreeMap::new()) };
     static TRAY_ACCELS: RefCell<BTreeMap<(isize, u32), AccelTableHandle>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_ACCEL_GENS: RefCell<BTreeMap<(isize, u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+    static NEXT_TRAY_ACCEL_GEN: Cell<u64> = const { Cell::new(1) };
     static TRAY_VERSIONS: RefCell<BTreeMap<(isize, u32), bool>> = const { RefCell::new(BTreeMap::new()) };
     static TRAY_EVENTS: RefCell<VecDeque<Win32TrayEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn bump_tray_accel_gen(key: (isize, u32)) {
+    let next_gen = NEXT_TRAY_ACCEL_GEN.with(|c| {
+        let next = c.get().wrapping_add(1).max(1);
+        c.set(next);
+        next
+    });
+    TRAY_ACCEL_GENS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.insert(key, next_gen);
+        }
+    });
 }
 
 const WM_FORMA_TRAY: u32 = WM_APP + 0x41;
@@ -5069,6 +5100,7 @@ pub(crate) fn set_tray_menu_items(
     accels: Vec<Win32AccelEntry>,
 ) {
     let masked = uid & 0xFFFF;
+    bump_tray_accel_gen((hwnd, masked));
     TRAY_MENUS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.insert((hwnd, masked), items);
@@ -5121,6 +5153,11 @@ pub(crate) fn set_tray_menu(hwnd: isize, uid: u32, items: Vec<(u32, String)>) {
 
 pub(crate) fn clear_tray_menu(hwnd: isize, uid: u32) {
     let masked = uid & 0xFFFF;
+    TRAY_ACCEL_GENS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, masked));
+        }
+    });
     TRAY_MENUS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.remove(&(hwnd, masked));
@@ -5540,6 +5577,11 @@ unsafe extern "system" fn wnd_proc(
                             map.retain(|&(h, _), _| h != hwnd as isize);
                         }
                     });
+                    TRAY_ACCEL_GENS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
                     CHROME_STATE.with(|cell| {
                         if let Ok(mut map) = cell.try_borrow_mut() {
                             map.remove(&(hwnd as isize));
@@ -5558,16 +5600,18 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_COMMAND => {
-                    if let Some(cmd_id) = decode_wm_command_menu_id(wparam, lparam) {
-                        let command_id = UI.with(|ui| {
-                            ui.borrow()
-                                .menu_commands
-                                .get(&(hwnd as isize))
-                                .and_then(|map| map.get(&cmd_id).cloned())
-                        });
-                        if let Some(command_id) = command_id {
-                            push(id, RawKind::MenuCommand { command_id });
-                            return 0;
+                    if let Some((source, cmd_id)) = decode_wm_command(wparam, lparam) {
+                        if matches!(source, WmCommandSource::Menu) {
+                            let command_id = UI.with(|ui| {
+                                ui.borrow()
+                                    .menu_commands
+                                    .get(&(hwnd as isize))
+                                    .and_then(|map| map.get(&cmd_id).cloned())
+                            });
+                            if let Some(command_id) = command_id {
+                                push(id, RawKind::MenuCommand { command_id });
+                                return 0;
+                            }
                         }
                         let cmd_id_u32 = u32::from(cmd_id);
                         let tray_uid = TRAY_MENUS.with(|cell| {
@@ -6054,6 +6098,11 @@ fn append_menu_items(
             let _ = submenu.disarm();
         } else {
             let cmd_id = *next_id;
+            if cmd_id > WIN32_MENU_BAR_CMD_MAX {
+                return Err(FormaError::InvalidOperation {
+                    reason: "Win32 menu bar command ID space exhausted (max 0x7FFF)".to_owned(),
+                });
+            }
             *next_id = cmd_id
                 .checked_add(1)
                 .ok_or_else(|| FormaError::InvalidOperation {
@@ -8567,7 +8616,13 @@ pub fn pump() -> Vec<RawEvent> {
                     )
                 });
                 for key in accel_keys {
-                    // Move handle out before TranslateAcceleratorW so re-entrant WM_COMMAND/WM_DESTROY cannot alias or UAF.
+                    // Move handle out and capture generation before TranslateAcceleratorW so re-entrant
+                    // remove_tray/clear_tray_menu/WM_DESTROY cannot alias, UAF, or resurrect a stale HACCEL.
+                    let saved_gen = TRAY_ACCEL_GENS.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|map| map.get(&key).copied())
+                    });
                     let removed = TRAY_ACCELS.with(|cell| {
                         cell.try_borrow_mut()
                             .ok()
@@ -8576,7 +8631,17 @@ pub fn pump() -> Vec<RawEvent> {
                     if let Some(handle) = removed {
                         // SAFETY: `msg.hwnd` is non-null, `handle.0` is exclusively owned here, and `msg` is initialized.
                         let hit = TranslateAcceleratorW(msg.hwnd, handle.0, &msg) != 0;
-                        if is_hwnd_live(key.0) {
+                        let has_menu = TRAY_MENUS
+                            .with(|cell| cell.try_borrow().is_ok_and(|map| map.contains_key(&key)));
+                        let current_gen = TRAY_ACCEL_GENS.with(|cell| {
+                            cell.try_borrow()
+                                .ok()
+                                .and_then(|map| map.get(&key).copied())
+                        });
+                        if let Some(prev_gen) = saved_gen
+                            && is_hwnd_live(key.0)
+                            && should_reinsert_tray_accel(has_menu, prev_gen, current_gen)
+                        {
                             TRAY_ACCELS.with(|cell| {
                                 if let Ok(mut map) = cell.try_borrow_mut() {
                                     map.entry(key).or_insert(handle);
