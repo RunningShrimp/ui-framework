@@ -700,6 +700,29 @@ pub(crate) fn is_valid_bus_name(name: &str) -> bool {
     true
 }
 
+/// Validates either a well-known D-Bus bus name or a unique connection name (`:1.42`).
+#[cfg(all(unix, not(target_env = "ohos"), feature = "linux-atspi"))]
+pub(crate) fn is_valid_peer_bus_name(name: &str) -> bool {
+    if is_valid_bus_name(name) {
+        return true;
+    }
+    if name.len() > DBUS_MAX_BUS_NAME_BYTES {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(':') else {
+        return false;
+    };
+    if !rest.contains('.') {
+        return false;
+    }
+    rest.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SigType {
     Byte,
@@ -1846,6 +1869,19 @@ pub(in crate::linux) mod transport {
         deadline: Instant,
         ext: &'static str,
     ) -> Result<DbusMessage, FormaError> {
+        read_reply_for_serial_with_dispatch(reader, stream, expected_serial, deadline, ext, |_| {
+            None
+        })
+    }
+
+    pub(in crate::linux) fn read_reply_for_serial_with_dispatch(
+        reader: &mut FrameReader,
+        stream: &mut UnixStream,
+        expected_serial: u32,
+        deadline: Instant,
+        ext: &'static str,
+        mut on_call: impl FnMut(&DbusMessage) -> Option<DbusMessage>,
+    ) -> Result<DbusMessage, FormaError> {
         clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
         loop {
             if Instant::now() >= deadline {
@@ -1865,6 +1901,13 @@ pub(in crate::linux) mod transport {
                     ) && msg.reply_serial == Some(expected_serial)
                     {
                         return Ok(msg);
+                    }
+                    if msg.msg_type == DbusMessageType::MethodCall
+                        && let Some(reply_msg) = on_call(&msg)
+                    {
+                        let encoded = reply_msg.encode()?;
+                        write_all_until(stream, &encoded, deadline, ext)?;
+                        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
                     }
                     // Skip intervening SIGNAL frames (e.g. NameAcquired) and unrelated replies.
                 }

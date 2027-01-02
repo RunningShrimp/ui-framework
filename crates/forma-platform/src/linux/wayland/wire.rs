@@ -500,8 +500,9 @@ pub(super) struct DispatchState {
     pub(super) shell_events: Vec<ShellEvent>,
     pub(super) native_events: Vec<NativeEvent>,
     pub(super) ime_events: Vec<ImeEvent>,
-    pub(super) delete_surrounding_events: Vec<(WindowId, super::state::WaylandDeleteSurrounding)>,
-    pub(super) preedit_cursor_updates: Vec<(WindowId, Option<(u32, u32)>)>,
+    pub(super) delete_surrounding_events:
+        VecDeque<(WindowId, super::state::WaylandDeleteSurrounding)>,
+    pub(super) preedit_cursor_updates: VecDeque<(WindowId, Option<(u32, u32)>)>,
     pub(super) frame_done_events: Vec<(WindowId, u32)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -542,8 +543,8 @@ impl DispatchState {
             shell_events: Vec::new(),
             native_events: Vec::new(),
             ime_events: Vec::new(),
-            delete_surrounding_events: Vec::new(),
-            preedit_cursor_updates: Vec::new(),
+            delete_surrounding_events: VecDeque::new(),
+            preedit_cursor_updates: VecDeque::new(),
             frame_done_events: Vec::new(),
             pointer: None,
             keyboard: None,
@@ -1387,9 +1388,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for DispatchState {
                     let (shell, ime) = state.text_input_state.on_leave(win_id);
                     state.shell_events.extend(shell);
                     state.ime_events.extend(ime);
-                    state
-                        .preedit_cursor_updates
-                        .extend(state.text_input_state.take_preedit_cursor_updates());
+                    super::state::extend_bounded_ime(
+                        &mut state.preedit_cursor_updates,
+                        state.text_input_state.take_preedit_cursor_updates(),
+                    );
                     proxy.disable();
                     proxy.commit();
                 }
@@ -1418,12 +1420,14 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for DispatchState {
                 let (shell, ime) = state.text_input_state.on_done(serial);
                 state.shell_events.extend(shell);
                 state.ime_events.extend(ime);
-                state
-                    .delete_surrounding_events
-                    .extend(state.text_input_state.take_delete_surrounding_events());
-                state
-                    .preedit_cursor_updates
-                    .extend(state.text_input_state.take_preedit_cursor_updates());
+                super::state::extend_bounded_ime(
+                    &mut state.delete_surrounding_events,
+                    state.text_input_state.take_delete_surrounding_events(),
+                );
+                super::state::extend_bounded_ime(
+                    &mut state.preedit_cursor_updates,
+                    state.text_input_state.take_preedit_cursor_updates(),
+                );
             }
             _ => {}
         }
@@ -2702,12 +2706,14 @@ impl WaylandClient {
         let (shell, ime) = self.state.text_input_state.on_leave(window_id);
         self.state.shell_events.extend(shell);
         self.state.ime_events.extend(ime);
-        self.state
-            .delete_surrounding_events
-            .extend(self.state.text_input_state.take_delete_surrounding_events());
-        self.state
-            .preedit_cursor_updates
-            .extend(self.state.text_input_state.take_preedit_cursor_updates());
+        super::state::extend_bounded_ime(
+            &mut self.state.delete_surrounding_events,
+            self.state.text_input_state.take_delete_surrounding_events(),
+        );
+        super::state::extend_bounded_ime(
+            &mut self.state.preedit_cursor_updates,
+            self.state.text_input_state.take_preedit_cursor_updates(),
+        );
         if let Some(ev) = self.state.seat_state.on_keyboard_leave(window_id) {
             self.state.shell_events.push(ev);
         }

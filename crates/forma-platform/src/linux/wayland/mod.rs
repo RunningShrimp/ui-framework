@@ -359,8 +359,8 @@ pub struct WaylandWindowSurface {
     file_dialog_authorized: bool,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     pending_ime_events: Vec<ImeEvent>,
-    pending_delete_surrounding: Vec<(WindowId, WaylandDeleteSurrounding)>,
-    pending_preedit_cursor_updates: Vec<(WindowId, Option<(u32, u32)>)>,
+    pending_delete_surrounding: VecDeque<(WindowId, WaylandDeleteSurrounding)>,
+    pending_preedit_cursor_updates: VecDeque<(WindowId, Option<(u32, u32)>)>,
     preedit_cursor_range: Option<(u32, u32)>,
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
     #[cfg(feature = "linux-atspi")]
@@ -456,8 +456,8 @@ impl WaylandWindowSurface {
             file_dialog_authorized: false,
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
-            pending_delete_surrounding: Vec::new(),
-            pending_preedit_cursor_updates: Vec::new(),
+            pending_delete_surrounding: VecDeque::new(),
+            pending_preedit_cursor_updates: VecDeque::new(),
             preedit_cursor_range: None,
             chrome_specs: BTreeMap::new(),
             #[cfg(feature = "linux-atspi")]
@@ -969,11 +969,13 @@ impl WaylandWindowSurface {
         }
         self.pending_ime_events
             .extend(wire.state.ime_events.drain(..));
-        self.pending_delete_surrounding
-            .extend(wire.state.delete_surrounding_events.drain(..));
+        state::extend_bounded_ime(
+            &mut self.pending_delete_surrounding,
+            wire.state.delete_surrounding_events.drain(..),
+        );
         for update in wire.state.preedit_cursor_updates.drain(..) {
             self.preedit_cursor_range = update.1;
-            self.pending_preedit_cursor_updates.push(update);
+            state::push_bounded_ime(&mut self.pending_preedit_cursor_updates, update);
         }
         wire.complete_pending_dnd_drop();
         if dispatch_res.is_err() {
@@ -1017,7 +1019,7 @@ impl WaylandWindowSurface {
     pub fn take_delete_surrounding_events(&mut self) -> Vec<(WindowId, WaylandDeleteSurrounding)> {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         self.pump_wire_events();
-        core::mem::take(&mut self.pending_delete_surrounding)
+        self.pending_delete_surrounding.drain(..).collect()
     }
 
     /// 当前预编辑光标区间（UTF-16 码元偏移 `[begin, end]`；`None` 表示隐藏或无活跃预编辑）。
@@ -1031,7 +1033,7 @@ impl WaylandWindowSurface {
     pub fn take_preedit_cursor_updates(&mut self) -> Vec<(WindowId, Option<(u32, u32)>)> {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         self.pump_wire_events();
-        core::mem::take(&mut self.pending_preedit_cursor_updates)
+        self.pending_preedit_cursor_updates.drain(..).collect()
     }
 
     /// 注入键盘修饰键快照。

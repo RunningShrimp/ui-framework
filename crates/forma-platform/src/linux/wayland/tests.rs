@@ -2239,8 +2239,10 @@ fn wayland_subsurface_viewporter_crop() {
         use wayland_client::protocol::wl_compositor::WlCompositor;
         use wayland_client::protocol::wl_registry::WlRegistry;
         use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+        use wayland_client::protocol::wl_subsurface::WlSubsurface;
         use wayland_client::protocol::wl_surface::WlSurface;
         use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop, globals};
+        use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
         use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
         #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2264,8 +2266,10 @@ fn wayland_subsurface_viewporter_crop() {
         }
         delegate_noop!(VpState: ignore WlCompositor);
         delegate_noop!(VpState: ignore WlSubcompositor);
+        delegate_noop!(VpState: ignore WlSubsurface);
         delegate_noop!(VpState: ignore WlSurface);
         delegate_noop!(VpState: ignore WpViewporter);
+        delegate_noop!(VpState: ignore WpViewport);
 
         fn push_str(buf: &mut Vec<u8>, s: &str) {
             let b = s.as_bytes();
@@ -2453,14 +2457,108 @@ fn wayland_subsurface_viewporter_crop() {
         queue.roundtrip(&mut st).unwrap();
         assert!(!packets.lock().unwrap().iter().any(|p| p.object_id == vp_id));
 
-        // sync_geometry removing crop_rect unsets source and destination to -1.
+        // sync_geometry hiding (disjoint clip_rect => visible = false) unsets viewport to -1.
+        let mut cropped_again = cropped_no_radius.clone();
+        host.sync_geometry(&cropped_again).unwrap();
+        packets.lock().unwrap().clear();
+        cropped_again.clip_rect = Some(Rect {
+            x: 500.0,
+            y: 500.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        host.sync_geometry(&cropped_again).unwrap();
+        queue.roundtrip(&mut st).unwrap();
+        let p_hide = packets.lock().unwrap().clone();
+        let neg_fixed = (-256i32) as u32;
+        assert!(p_hide.iter().any(|p| {
+            p.object_id == vp_id
+                && p.opcode == 1
+                && p.args == vec![neg_fixed, neg_fixed, neg_fixed, neg_fixed]
+        }));
+        assert!(p_hide.iter().any(|p| {
+            p.object_id == vp_id && p.opcode == 2 && p.args == vec![(-1i32) as u32, (-1i32) as u32]
+        }));
+
+        // Invalid crop_rect bounds MUST fail closed before mutating Wayland proxies.
+        use crate::linux::wayland::hybrid::{checked_viewport_source, destroy_subsurface_proxies};
+        assert_eq!(
+            checked_viewport_source(Rect {
+                x: -0.0,
+                y: -0.0,
+                width: 10.0,
+                height: 10.0,
+            })
+            .unwrap(),
+            (0.0, 0.0, 10.0, 10.0)
+        );
+        for bad_crop in [
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0 / 512.0,
+                height: 10.0,
+            },
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: f32::NEG_INFINITY,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: -1.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 0.0,
+                y: -0.25,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 8_388_608.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 5_000_000.0,
+                y: 0.0,
+                width: 5_000_000.0,
+                height: 10.0,
+            },
+        ] {
+            assert!(
+                matches!(
+                    checked_viewport_source(bad_crop),
+                    Err(FormaError::InvalidOperation { .. })
+                ),
+                "expected InvalidOperation for bad crop_rect {bad_crop:?}"
+            );
+        }
+
+        // sync_geometry removing crop_rect after re-cropping unsets source and destination to -1.
+        host.sync_geometry(&cropped_no_radius).unwrap();
         let mut uncropped = cropped_no_radius.clone();
         uncropped.clip_rect = None;
         packets.lock().unwrap().clear();
         host.sync_geometry(&uncropped).unwrap();
         queue.roundtrip(&mut st).unwrap();
         let p_uncrop = packets.lock().unwrap().clone();
-        let neg_fixed = (-256i32) as u32;
         assert!(p_uncrop.iter().any(|p| {
             p.object_id == vp_id
                 && p.opcode == 1
@@ -2469,6 +2567,35 @@ fn wayland_subsurface_viewporter_crop() {
         assert!(p_uncrop.iter().any(|p| {
             p.object_id == vp_id && p.opcode == 2 && p.args == vec![(-1i32) as u32, (-1i32) as u32]
         }));
+
+        // Shared rollback/unmount helper destroys wp_viewport < wl_subsurface < wl_surface.
+        {
+            let rb_surf: WlSurface = comp.create_surface(&qh, ());
+            let rb_sub = subcomp.get_subsurface(&rb_surf, &parent, &qh, ());
+            let rb_vp = viewporter.get_viewport(&rb_surf, &qh, ());
+            let rb_surf_id = rb_surf.id().protocol_id();
+            let rb_sub_id = rb_sub.id().protocol_id();
+            let rb_vp_id = rb_vp.id().protocol_id();
+            packets.lock().unwrap().clear();
+            let mut rb_vp_opt = Some(rb_vp);
+            destroy_subsurface_proxies(&mut rb_vp_opt, &rb_sub, &rb_surf);
+            assert!(rb_vp_opt.is_none());
+            queue.roundtrip(&mut st).unwrap();
+            let p_rb = packets.lock().unwrap().clone();
+            let rvp = p_rb
+                .iter()
+                .position(|p| p.object_id == rb_vp_id && p.opcode == 0)
+                .expect("rollback wp_viewport::destroy");
+            let rsub = p_rb
+                .iter()
+                .position(|p| p.object_id == rb_sub_id && p.opcode == 0)
+                .expect("rollback wl_subsurface::destroy");
+            let rsurf = p_rb
+                .iter()
+                .position(|p| p.object_id == rb_surf_id && p.opcode == 0)
+                .expect("rollback wl_surface::destroy");
+            assert!(rvp < rsub && rsub < rsurf);
+        }
 
         // unmount destroys wp_viewport < wl_subsurface < wl_surface.
         packets.lock().unwrap().clear();
@@ -2713,6 +2840,76 @@ fn wayland_text_input_delete_and_cursor() {
     let _ = ime.on_done(2);
     assert_eq!(ime.preedit_cursor_range(), None);
     assert_eq!(ime.take_preedit_cursor_updates(), vec![(win, None)]);
+
+    // Hidden cursor (-1, -1), mid-codepoint offsets, and UTF-16 surrogate pairs ("😀").
+    ime.on_preedit(Some("a😀b".to_owned()), -1, -1);
+    let _ = ime.on_done(3);
+    assert_eq!(ime.preedit_cursor_range(), None);
+    ime.on_preedit(Some("a😀b".to_owned()), 1, 5);
+    let _ = ime.on_done(4);
+    assert_eq!(ime.preedit_cursor_range(), Some((1, 3)));
+    // Mid-emoji byte 3 walks back to byte 1 (UTF-16 unit 1).
+    ime.on_preedit(Some("a😀b".to_owned()), 3, 5);
+    let _ = ime.on_done(5);
+    assert_eq!(ime.preedit_cursor_range(), Some((1, 3)));
+    // Mid-CJK offsets on "你好" (bytes 1, 5 -> boundaries 0, 3 -> UTF-16 0, 1).
+    ime.on_preedit(Some("你好".to_owned()), 1, 5);
+    let _ = ime.on_done(6);
+    assert_eq!(ime.preedit_cursor_range(), Some((0, 1)));
+    let _ = ime.take_preedit_cursor_updates();
+
+    // Leave while composing clears preedit_cursor_range and emits (win, None).
+    let _ = ime.on_leave(win);
+    assert_eq!(ime.preedit_cursor_range(), None);
+    assert_eq!(ime.take_preedit_cursor_updates(), vec![(win, None)]);
+
+    // Bounded cap (MAX_PENDING_IME_EXT_EVENTS = 256) drops oldest on both state and surface queues.
+    let mut del_q = std::collections::VecDeque::new();
+    let mut cur_q = std::collections::VecDeque::new();
+    let total = MAX_PENDING_IME_EXT_EVENTS as u32 + 20;
+    for i in 1..=total {
+        push_bounded_ime(
+            &mut del_q,
+            (
+                win,
+                WaylandDeleteSurrounding {
+                    before_bytes: i,
+                    after_bytes: 0,
+                },
+            ),
+        );
+        push_bounded_ime(&mut cur_q, (win, Some((i, i))));
+    }
+    assert_eq!(del_q.len(), MAX_PENDING_IME_EXT_EVENTS);
+    assert_eq!(del_q.front().unwrap().1.before_bytes, 21);
+    assert_eq!(del_q.back().unwrap().1.before_bytes, total);
+    assert_eq!(cur_q.len(), MAX_PENDING_IME_EXT_EVENTS);
+    assert_eq!(cur_q.front().unwrap().1, Some((21, 21)));
+    assert_eq!(cur_q.back().unwrap().1, Some((total, total)));
+
+    let mut bounded_surface = WaylandWindowSurface::new();
+    extend_bounded_ime(&mut bounded_surface.pending_delete_surrounding, del_q);
+    extend_bounded_ime(&mut bounded_surface.pending_preedit_cursor_updates, cur_q);
+    extend_bounded_ime(
+        &mut bounded_surface.pending_delete_surrounding,
+        (1..=5u32).map(|i| {
+            (
+                win,
+                WaylandDeleteSurrounding {
+                    before_bytes: 1000 + i,
+                    after_bytes: 0,
+                },
+            )
+        }),
+    );
+    let drained_del = bounded_surface.take_delete_surrounding_events();
+    assert_eq!(drained_del.len(), MAX_PENDING_IME_EXT_EVENTS);
+    assert_eq!(drained_del.first().unwrap().1.before_bytes, 26);
+    assert_eq!(drained_del.last().unwrap().1.before_bytes, 1005);
+    assert_eq!(
+        bounded_surface.take_preedit_cursor_updates().len(),
+        MAX_PENDING_IME_EXT_EVENTS
+    );
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     {

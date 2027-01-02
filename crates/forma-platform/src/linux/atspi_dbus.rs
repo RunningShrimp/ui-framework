@@ -1560,8 +1560,8 @@ mod transport {
 
     use crate::linux::dbus_wire::transport::{
         FrameReader, HANDSHAKE_IO_TIMEOUT, HANDSHAKE_TIMEOUT, WORKER_READ_TIMEOUT,
-        WORKER_WRITE_TIMEOUT, read_reply_for_serial, sasl_external_handshake, write_all_until,
-        write_frame_worker,
+        WORKER_WRITE_TIMEOUT, read_reply_for_serial, read_reply_for_serial_with_dispatch,
+        sasl_external_handshake, write_all_until, write_frame_worker,
     };
 
     use super::{
@@ -1570,7 +1570,7 @@ mod transport {
         DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER, DbusMessage, DbusMessageType, DbusValue, EXT,
         IFACE_SOCKET, invalid_op, is_valid_bus_name, parse_dbus_unix_path,
     };
-    use crate::linux::dbus_wire::is_valid_object_path;
+    use crate::linux::dbus_wire::{is_valid_object_path, is_valid_peer_bus_name};
 
     fn is_registry_absent_error(error_name: &str) -> bool {
         matches!(
@@ -1583,7 +1583,9 @@ mod transport {
         )
     }
 
-    fn parse_socket_embed_reply(msg: &DbusMessage) -> Result<(String, String), FormaError> {
+    pub(super) fn parse_socket_embed_reply(
+        msg: &DbusMessage,
+    ) -> Result<(String, String), FormaError> {
         if msg.msg_type == DbusMessageType::Error {
             return Err(capability_denied(
                 EXT,
@@ -1596,7 +1598,7 @@ mod transport {
         match msg.body.as_slice() {
             [DbusValue::Struct(fields)] => match fields.as_slice() {
                 [DbusValue::String(bus), DbusValue::ObjectPath(path)]
-                    if !bus.is_empty() && is_valid_object_path(path) =>
+                    if is_valid_peer_bus_name(bus) && is_valid_object_path(path) =>
                 {
                     Ok((bus.clone(), path.clone()))
                 }
@@ -1781,6 +1783,11 @@ mod transport {
             };
 
             let embed_serial = if acquired_bus_name.is_some() { 3 } else { 2 };
+            let mut tree = AtSpiTreeState::new(config.app_name);
+            tree.unique_name = unique_name.clone();
+            tree.next_serial = embed_serial + 1;
+            let state = Mutex::new(tree);
+
             let embed_call = DbusMessage::method_call(
                 embed_serial,
                 Some(ATSPI_REGISTRY_BUS_NAME.to_owned()),
@@ -1795,8 +1802,17 @@ mod transport {
             );
             let embed_bytes = embed_call.encode()?;
             write_all_until(&mut stream, &embed_bytes, deadline, EXT)?;
-            let embed_reply =
-                read_reply_for_serial(&mut reader, &mut stream, embed_serial, deadline, EXT)?;
+            let embed_reply = read_reply_for_serial_with_dispatch(
+                &mut reader,
+                &mut stream,
+                embed_serial,
+                deadline,
+                EXT,
+                |msg| {
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.dispatch(msg)
+                },
+            )?;
             let embedded_parent = if embed_reply.msg_type == DbusMessageType::Error
                 && !config.require_registry_embed
                 && embed_reply
@@ -1819,13 +1835,13 @@ mod transport {
                 capability_denied(EXT, format!("failed to clone D-Bus socket: {e}"))
             })?;
 
-            let mut tree = AtSpiTreeState::new(config.app_name);
-            tree.unique_name = unique_name.clone();
-            tree.parent_ref = embedded_parent.clone();
-            tree.next_serial = embed_serial + 1;
+            {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.parent_ref = embedded_parent.clone();
+            }
 
             let inner = Arc::new(AtSpiInner {
-                state: Mutex::new(tree),
+                state,
                 connected: AtomicBool::new(true),
                 shutdown: AtomicBool::new(false),
                 unique_name,
@@ -1941,6 +1957,8 @@ mod transport {
 
 #[cfg(all(unix, not(target_env = "ohos"), feature = "linux-atspi"))]
 pub use transport::AtSpiDbusBridge;
+#[cfg(all(test, unix, not(target_env = "ohos"), feature = "linux-atspi"))]
+use transport::parse_socket_embed_reply;
 
 #[cfg(not(all(unix, not(target_env = "ohos"), feature = "linux-atspi")))]
 mod stub {
@@ -3488,6 +3506,8 @@ mod tests {
             let embedded_seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
             let embedded_bg = Arc::clone(&embedded_seen);
             let reg_unique_bg = reg_unique.clone();
+            let callback_role = Arc::new(std::sync::Mutex::new(None::<u32>));
+            let callback_role_bg = Arc::clone(&callback_role);
             let reg_thread = thread::spawn(move || {
                 let mut children: Vec<(String, String)> = Vec::new();
                 let mut next_serial: u32 = 100;
@@ -3511,6 +3531,43 @@ mod tests {
                             else {
                                 panic!("expected Embed (so)");
                             };
+                            // Simulate synchronous at-spi2-registryd callback BEFORE replying to Embed.
+                            let cb_serial = next_serial;
+                            next_serial += 1;
+                            let cb = DbusMessage::method_call(
+                                cb_serial,
+                                Some(app_bus.clone()),
+                                ATSPI_ROOT_PATH,
+                                Some(IFACE_ACCESSIBLE.to_owned()),
+                                "GetRole",
+                                "",
+                                Vec::new(),
+                            );
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            write_all_until(
+                                &mut registry.stream,
+                                &cb.encode().unwrap(),
+                                deadline,
+                                EXT,
+                            )
+                            .unwrap();
+                            let cb_reply = loop {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "deadlock waiting for callback reply during Socket.Embed"
+                                );
+                                if let Some(frame) =
+                                    registry.reader.poll_frame(&mut registry.stream).unwrap()
+                                    && frame.reply_serial == Some(cb_serial)
+                                {
+                                    break frame;
+                                }
+                            };
+                            assert_eq!(cb_reply.msg_type, DbusMessageType::MethodReturn);
+                            if let [DbusValue::Uint32(role)] = cb_reply.body.as_slice() {
+                                *callback_role_bg.lock().unwrap() = Some(*role);
+                            }
+
                             children.push((app_bus.clone(), app_root.clone()));
                             embedded_bg
                                 .lock()
@@ -3599,6 +3656,7 @@ mod tests {
                 *embedded_seen.lock().unwrap(),
                 vec![(my_unique.clone(), ATSPI_ROOT_PATH.to_owned())]
             );
+            assert_eq!(*callback_role.lock().unwrap(), Some(ATSPI_ROLE_APPLICATION));
 
             // Verify Registry GetChildren discovers our root, and our root Parent points back to Registry.
             let (mut inspector, _) = TestRawClient::connect(&router.address);
@@ -3642,6 +3700,164 @@ mod tests {
             drop(bridge);
             reg_stop.store(true, Ordering::Release);
             let _ = reg_thread.join();
+
+            // Malformed Socket.Embed replies (including invalid bus names & paths) MUST fail closed.
+            for bad_reply in [
+                DbusMessage::method_return(
+                    1,
+                    1,
+                    None,
+                    "s",
+                    vec![DbusValue::String("not-a-struct".to_owned())],
+                ),
+                DbusMessage::method_return(
+                    1,
+                    1,
+                    None,
+                    "(so)",
+                    vec![DbusValue::Struct(vec![
+                        DbusValue::String("".to_owned()),
+                        DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                    ])],
+                ),
+                DbusMessage::method_return(
+                    1,
+                    1,
+                    None,
+                    "(so)",
+                    vec![DbusValue::Struct(vec![
+                        DbusValue::String("bad bus name".to_owned()),
+                        DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                    ])],
+                ),
+                DbusMessage::method_return(
+                    1,
+                    1,
+                    None,
+                    "(so)",
+                    vec![DbusValue::Struct(vec![
+                        DbusValue::String("nodot".to_owned()),
+                        DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                    ])],
+                ),
+                DbusMessage::method_return(
+                    1,
+                    1,
+                    None,
+                    "(so)",
+                    vec![DbusValue::Struct(vec![
+                        DbusValue::String(":bad".to_owned()),
+                        DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                    ])],
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        parse_socket_embed_reply(&bad_reply),
+                        Err(FormaError::CapabilityDenied { .. })
+                    ),
+                    "expected parse_socket_embed_reply to reject {bad_reply:?}"
+                );
+            }
+
+            // Absent org.a11y.atspi.Registry: optional succeeds honestly (Parent = NULL), required fails.
+            let bare_router = TestDbusRouter::start();
+            let opt_bridge = AtSpiDbusBridge::connect_address(
+                &bare_router.address,
+                AtSpiBridgeConfig::new()
+                    .with_bus_name(Some("org.formaui.TestOptEmbed".to_owned()))
+                    .with_require_registry_embed(false),
+            )
+            .expect("optional embed must succeed when registry daemon is absent");
+            assert_eq!(opt_bridge.embedded_parent(), None);
+            let opt_unique = opt_bridge.unique_name().unwrap();
+            let (mut bare_inspector, _) = TestRawClient::connect(&bare_router.address);
+            let opt_parent = bare_inspector.call(
+                &opt_unique,
+                ATSPI_ROOT_PATH,
+                IFACE_PROPERTIES,
+                "Get",
+                "ss",
+                vec![
+                    DbusValue::String(IFACE_ACCESSIBLE.to_owned()),
+                    DbusValue::String("Parent".to_owned()),
+                ],
+            );
+            assert_eq!(
+                opt_parent.body,
+                vec![DbusValue::Variant(Box::new(DbusValue::Struct(vec![
+                    DbusValue::String(String::new()),
+                    DbusValue::ObjectPath(ATSPI_NULL_PATH.to_owned()),
+                ])))]
+            );
+            assert!(matches!(
+                AtSpiDbusBridge::connect_address(
+                    &bare_router.address,
+                    AtSpiBridgeConfig::new()
+                        .with_bus_name(Some("org.formaui.TestReqEmbed".to_owned()))
+                        .with_require_registry_embed(true),
+                ),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            drop(opt_bridge);
+
+            // Live wire malformed Embed reply (invalid bus name) causes connect_address to fail closed.
+            let bad_router = TestDbusRouter::start();
+            let (mut bad_reg, _) = TestRawClient::connect(&bad_router.address);
+            let req = bad_reg.call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                "su",
+                vec![
+                    DbusValue::String(ATSPI_REGISTRY_BUS_NAME.to_owned()),
+                    DbusValue::Uint32(DBUS_NAME_FLAG_DO_NOT_QUEUE),
+                ],
+            );
+            assert_eq!(
+                req.body,
+                vec![DbusValue::Uint32(DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER)]
+            );
+            let bad_stop = Arc::new(AtomicBool::new(false));
+            let bad_stop_bg = Arc::clone(&bad_stop);
+            let bad_thread = thread::spawn(move || {
+                while !bad_stop_bg.load(Ordering::Acquire) {
+                    if let Ok(Some(msg)) = bad_reg.reader.poll_frame(&mut bad_reg.stream)
+                        && msg.msg_type == DbusMessageType::MethodCall
+                    {
+                        let reply = DbusMessage::method_return(
+                            1,
+                            msg.serial,
+                            msg.sender.clone(),
+                            "(so)",
+                            vec![DbusValue::Struct(vec![
+                                DbusValue::String("not valid bus".to_owned()),
+                                DbusValue::ObjectPath(ATSPI_ROOT_PATH.to_owned()),
+                            ])],
+                        );
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let _ = write_all_until(
+                            &mut bad_reg.stream,
+                            &reply.encode().unwrap(),
+                            deadline,
+                            EXT,
+                        );
+                        break;
+                    }
+                }
+            });
+            assert!(matches!(
+                AtSpiDbusBridge::connect_address(
+                    &bad_router.address,
+                    AtSpiBridgeConfig::new()
+                        .with_bus_name(Some("org.formaui.TestBadEmbed".to_owned()))
+                        .with_require_registry_embed(false),
+                ),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            bad_stop.store(true, Ordering::Release);
+            let _ = bad_thread.join();
         }
     }
 }

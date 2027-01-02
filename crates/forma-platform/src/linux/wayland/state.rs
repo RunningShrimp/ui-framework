@@ -1,6 +1,8 @@
 //! 跨平台 Wayland 协议状态机、输入映射与 SHM 缓冲池释放追踪。
 
 use std::collections::BTreeMap;
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 
 use forma_kernel::{
@@ -1542,14 +1544,21 @@ pub struct WaylandDeleteSurrounding {
 }
 
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-const MAX_PENDING_IME_EXT_EVENTS: usize = 256;
+pub(super) const MAX_PENDING_IME_EXT_EVENTS: usize = 256;
 
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-fn push_bounded_ime<T>(queue: &mut Vec<T>, item: T) {
+pub(super) fn push_bounded_ime<T>(queue: &mut VecDeque<T>, item: T) {
     if queue.len() >= MAX_PENDING_IME_EXT_EVENTS {
-        let _ = queue.remove(0);
+        let _ = queue.pop_front();
     }
-    queue.push(item);
+    queue.push_back(item);
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) fn extend_bounded_ime<T>(queue: &mut VecDeque<T>, items: impl IntoIterator<Item = T>) {
+    for item in items {
+        push_bounded_ime(queue, item);
+    }
 }
 
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
@@ -1629,8 +1638,8 @@ pub(super) struct WaylandTextInputState {
     pending_preedit_cursor_range: Option<(u32, u32)>,
     last_preedit_cursor_range: Option<(u32, u32)>,
     pending_delete_surrounding: Option<WaylandDeleteSurrounding>,
-    delete_surrounding_events: Vec<(WindowId, WaylandDeleteSurrounding)>,
-    preedit_cursor_updates: Vec<(WindowId, Option<(u32, u32)>)>,
+    delete_surrounding_events: VecDeque<(WindowId, WaylandDeleteSurrounding)>,
+    preedit_cursor_updates: VecDeque<(WindowId, Option<(u32, u32)>)>,
     pending_commit: Option<String>,
     cursor_rect: Option<ImeCursorRect>,
     last_serial: u32,
@@ -1648,8 +1657,8 @@ impl WaylandTextInputState {
             pending_preedit_cursor_range: None,
             last_preedit_cursor_range: None,
             pending_delete_surrounding: None,
-            delete_surrounding_events: Vec::new(),
-            preedit_cursor_updates: Vec::new(),
+            delete_surrounding_events: VecDeque::new(),
+            preedit_cursor_updates: VecDeque::new(),
             pending_commit: None,
             cursor_rect: None,
             last_serial: 0,
@@ -1787,11 +1796,11 @@ impl WaylandTextInputState {
     pub(super) fn take_delete_surrounding_events(
         &mut self,
     ) -> Vec<(WindowId, WaylandDeleteSurrounding)> {
-        core::mem::take(&mut self.delete_surrounding_events)
+        self.delete_surrounding_events.drain(..).collect()
     }
 
     pub(super) fn take_preedit_cursor_updates(&mut self) -> Vec<(WindowId, Option<(u32, u32)>)> {
-        core::mem::take(&mut self.preedit_cursor_updates)
+        self.preedit_cursor_updates.drain(..).collect()
     }
 
     #[cfg(test)]

@@ -144,17 +144,30 @@ struct LiveWaylandSubsurface {
     not(target_env = "ohos"),
     feature = "linux-wayland"
 ))]
+pub(super) fn destroy_subsurface_proxies(
+    viewport: &mut Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
+    subsurface: &wayland_client::protocol::wl_subsurface::WlSubsurface,
+    surface: &wayland_client::protocol::wl_surface::WlSurface,
+) {
+    // Destroy wp_viewport before wl_subsurface, and wl_subsurface strictly before wl_surface.
+    if let Some(vp) = viewport.take() {
+        vp.destroy();
+    }
+    subsurface.destroy();
+    surface.destroy();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-wayland"
+))]
 impl Drop for LiveWaylandSubsurface {
     fn drop(&mut self) {
         if !self.destroyed {
             self.surface.attach(None, 0, 0);
             self.surface.commit();
-            // Destroy wp_viewport before wl_subsurface, and wl_subsurface strictly before wl_surface.
-            if let Some(vp) = self.viewport.take() {
-                vp.destroy();
-            }
-            self.subsurface.destroy();
-            self.surface.destroy();
+            destroy_subsurface_proxies(&mut self.viewport, &self.subsurface, &self.surface);
             self.destroyed = true;
         }
     }
@@ -180,20 +193,38 @@ fn reject_unsupported_rounded_clip(clip_radius: f32) -> Result<(), FormaError> {
     not(target_env = "ohos"),
     feature = "linux-wayland"
 ))]
-fn checked_viewport_source(crop: Rect) -> Result<(f64, f64, f64, f64), FormaError> {
-    let x = f64::from(crop.x).max(0.0);
-    let y = f64::from(crop.y).max(0.0);
+pub(super) fn checked_viewport_source(crop: Rect) -> Result<(f64, f64, f64, f64), FormaError> {
+    const WL_FIXED_MAX: f64 = i32::MAX as f64 / 256.0;
+    let raw_x = f64::from(crop.x);
+    let raw_y = f64::from(crop.y);
     let w = f64::from(crop.width);
     let h = f64::from(crop.height);
-    if !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w * 256.0 < 1.0
-        || h * 256.0 < 1.0
-    {
+    if !raw_x.is_finite() || !raw_y.is_finite() || !w.is_finite() || !h.is_finite() {
         return Err(FormaError::InvalidOperation {
-            reason: "Wayland wp_viewport crop_rect must be finite and positive".to_owned(),
+            reason: "Wayland wp_viewport crop_rect must be finite".to_owned(),
+        });
+    }
+    if raw_x < 0.0 || raw_y < 0.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland wp_viewport crop_rect origin must be non-negative".to_owned(),
+        });
+    }
+    // Canonicalize -0.0 to +0.0 without masking negative origins.
+    let x = if raw_x == 0.0 { 0.0 } else { raw_x };
+    let y = if raw_y == 0.0 { 0.0 } else { raw_y };
+    if w * 256.0 < 1.0 || h * 256.0 < 1.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland wp_viewport crop_rect size must be >= 1/256".to_owned(),
+        });
+    }
+    if x > WL_FIXED_MAX || y > WL_FIXED_MAX || w > WL_FIXED_MAX || h > WL_FIXED_MAX {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland wp_viewport crop_rect exceeds wl_fixed_t 24.8 range".to_owned(),
+        });
+    }
+    if x + w > WL_FIXED_MAX || y + h > WL_FIXED_MAX {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland wp_viewport crop_rect bounds exceed wl_fixed_t 24.8 range".to_owned(),
         });
     }
     Ok((x, y, w, h))
@@ -544,11 +575,7 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                 &mut viewport_configured,
                 &plan,
             ) {
-                if let Some(vp) = viewport.take() {
-                    vp.destroy();
-                }
-                subsurface.destroy();
-                child_surface.destroy();
+                destroy_subsurface_proxies(&mut viewport, &subsurface, &child_surface);
                 return Err(err);
             }
             subsurface.set_desync();
@@ -558,11 +585,7 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                 child_surface.attach(None, 0, 0);
             }
             if let Err(err) = apply_input_region(compositor, &child_surface, &resolved, &plan) {
-                if let Some(vp) = viewport.take() {
-                    vp.destroy();
-                }
-                subsurface.destroy();
-                child_surface.destroy();
+                destroy_subsurface_proxies(&mut viewport, &subsurface, &child_surface);
                 return Err(err);
             }
             child_surface.commit();
@@ -694,12 +717,7 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
             };
             live.surface.attach(None, 0, 0);
             live.surface.commit();
-            // Destroy wp_viewport before wl_subsurface, and wl_subsurface strictly before wl_surface.
-            if let Some(vp) = live.viewport.take() {
-                vp.destroy();
-            }
-            live.subsurface.destroy();
-            live.surface.destroy();
+            destroy_subsurface_proxies(&mut live.viewport, &live.subsurface, &live.surface);
             live.destroyed = true;
             self.plans.remove(&view_id);
             if let (Some(compositor), Some(parent)) = (&self.compositor, &self.parent_surface) {
