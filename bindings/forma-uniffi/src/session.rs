@@ -300,7 +300,19 @@ impl ActorState {
         Ok(state)
     }
 
-    fn apply_theme(&mut self, theme: Arc<Theme>) -> Result<(), FormaFfiError> {
+    fn apply_theme(&mut self, mut theme: Arc<Theme>) -> Result<(), FormaFfiError> {
+        if self.reduced_motion {
+            // Re-zero DTCG-supplied or overlaid durations so `reduced_motion` stays enforced.
+            let next = Arc::make_mut(&mut theme);
+            next.tokens.motion.standard_ms = 0;
+            next.tokens.motion.emphasized_ms = 0;
+            let zero_spatial = forma_design::SpringSpec::from_milli(1000, 0);
+            next.tokens.physics.spatial = forma_design::Springs {
+                fast: zero_spatial,
+                default: zero_spatial,
+                slow: zero_spatial,
+            };
+        }
         let mut env = self.engine.adaptive_environment();
         env.platform = platform_slug(self.platform).to_owned();
         env.dlp = theme.id.clone();
@@ -2105,5 +2117,60 @@ mod tests {
         session.set_theme(FfiThemeMode::DarkHighContrast).unwrap();
         let legacy_dark_hc_tokens = session.resolve_tokens().unwrap();
         assert_eq!(legacy_dark_hc_tokens.background, dark_hc_tokens.background);
+    }
+
+    #[test]
+    fn load_dtcg_theme_json_preserves_appearance_and_zeroes_reduced_motion() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::Ios).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(state.handle(SessionCmd::SetAppearance {
+            color_scheme: FfiColorScheme::Dark,
+            contrast_mode: FfiContrastMode::High,
+            reduced_motion: true,
+            reply: tx,
+        }));
+        rx.recv().unwrap().unwrap();
+
+        let dtcg = r##"{
+            "$id": "custom-dtcg",
+            "color": {
+                "dark": {
+                    "primary": { "$value": "#3366ff" }
+                }
+            },
+            "motion": {
+                "standard_ms": { "$value": 240 },
+                "emphasized_ms": { "$value": 420 }
+            }
+        }"##;
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(state.handle(SessionCmd::LoadDtcgThemeJson {
+            json: dtcg.to_owned(),
+            reply: tx,
+        }));
+        assert_eq!(rx.recv().unwrap().unwrap(), "custom-dtcg");
+
+        let zero_spatial = forma_design::SpringSpec::from_milli(1000, 0);
+        let env = state.engine.adaptive_environment();
+        assert_eq!(env.color_scheme, ColorScheme::Dark);
+        assert_eq!(env.contrast_mode, ContrastMode::High);
+        assert!(env.reduced_motion);
+        assert_eq!(state.theme.tokens.motion.standard_ms, 0);
+        assert_eq!(state.theme.tokens.motion.emphasized_ms, 0);
+        assert_eq!(state.theme.tokens.physics.spatial.fast, zero_spatial);
+        assert_eq!(state.theme.tokens.physics.spatial.default, zero_spatial);
+        assert_eq!(state.theme.tokens.physics.spatial.slow, zero_spatial);
+
+        // Also confirm `apply_theme` re-zeroes non-zero durations/springs injected directly.
+        let mut dirty = state.theme.as_ref().clone();
+        dirty.tokens.motion.standard_ms = 240;
+        dirty.tokens.motion.emphasized_ms = 420;
+        dirty.tokens.physics.spatial.default = forma_design::SpringSpec::from_milli(860, 380);
+        state.apply_theme(Arc::new(dirty)).unwrap();
+        assert_eq!(state.theme.tokens.motion.standard_ms, 0);
+        assert_eq!(state.theme.tokens.motion.emphasized_ms, 0);
+        assert_eq!(state.theme.tokens.physics.spatial.fast, zero_spatial);
+        assert_eq!(state.theme.tokens.physics.spatial.default, zero_spatial);
+        assert_eq!(state.theme.tokens.physics.spatial.slow, zero_spatial);
     }
 }

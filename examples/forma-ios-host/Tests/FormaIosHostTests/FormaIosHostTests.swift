@@ -1030,6 +1030,44 @@ struct FormaIosHostTests {
         #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 21, actionName: "pin") == false)
         #expect(registry.scene(id: "ax-custom")?.activatedAxCustomActions.count == 1)
 
+        // Override hook must also be gated by eligibility before invocation.
+        var overrideCalls: [(UInt64, String)] = []
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "delete"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 21,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 999,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == false)
+        #expect(overrideCalls.isEmpty)
+        #expect(try registry.dispatchAxCustomActionOverride(
+            sceneId: "ax-custom",
+            nodeId: 10,
+            actionName: "pin"
+        ) { id, name in
+            overrideCalls.append((id, name))
+            return true
+        } == true)
+        #expect(overrideCalls.count == 1)
+        #expect(overrideCalls[0].0 == 10 && overrideCalls[0].1 == "pin")
+
         // Live UniFFI bridge dispatch: only mapped actions accepted by Rust return true and record.
         let bridge = try FormaUniffiBridge(width: 320, height: 160, platform: .ios)
         _ = try bridge.applyFuic(makeMinimalFuicTextInputBatch(text: "Hi", label: "Name"))
@@ -1152,6 +1190,27 @@ struct FormaIosHostTests {
         )
         #expect(registry.scene(id: "bidi")?.baseWritingDirection == nil)
         #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        // Explicit bidi marks (RLM/LRM) and Indic/Thai/Latin Extended Additional strong scalars.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 5, text: "\u{200F}123")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
+
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 6, text: "\u{200E}123")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        for (idx, sample) in ["नमस्ते", "สวัสดี", "\u{1EA0}\u{1EBF}"].enumerated() {
+            try registry.updateTextGeometry(
+                sceneId: "bidi",
+                snapshot: FormaTextGeometrySnapshot(nodeId: UInt64(10 + idx), text: sample)
+            )
+            #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+        }
     }
 
     @Test("Live characterRange queries Rust hit-testing and maps UTF-16 grapheme bounds")

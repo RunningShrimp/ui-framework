@@ -263,9 +263,13 @@ dir_bytes() {
   local total=0
   local f sz
   while IFS= read -r -d '' f; do
-    sz="$(wc -c < "$f" | tr -d ' ')"
+    if [[ -L "$f" ]]; then
+      sz="$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f")"
+    else
+      sz="$(wc -c < "$f" | tr -d ' ')"
+    fi
     total=$((total + sz))
-  done < <(find "$dir" -type f -print0)
+  done < <(find "$dir" \( -type f -o -type l \) -print0)
   printf '%s' "$total"
 }
 

@@ -69,6 +69,7 @@ pub struct MacWindow {
 /// macOS 表面:单进程多窗口,主线程驱动。
 pub struct MacSurface {
     mtm: MainThreadMarker,
+    surface_id: u64,
     app: Retained<NSApplication>,
     menu_target: Retained<ffi::FormaMenuTarget>,
     /// 本表面是否通过 `apply_menu` 接管过应用主菜单(`Drop` 时仅在此情况下清空)。
@@ -430,6 +431,7 @@ impl MacSurface {
         let menu_target = ffi::FormaMenuTarget::new(mtm);
         Self {
             mtm,
+            surface_id: ffi::alloc_surface_id(),
             app,
             menu_target,
             menu_installed: false,
@@ -1469,6 +1471,7 @@ impl Drop for MacSurface {
             ffi::clear_ime_state_for_window(window_id, idx + 1 == total);
             ffi::clear_drag_drop_events_for_window(window_id);
         }
+        ffi::remove_tray_shell_events_for_surface(self.surface_id);
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
             self.app.setMainMenu(None);
@@ -1806,7 +1809,7 @@ impl crate::shell::OsShell for MacSurface {
         spec: &crate::shell::TraySpec,
     ) -> Result<crate::shell::TrayHandle, FormaError> {
         let id = self.next_shell_id;
-        let tray = ffi::create_status_item(self.mtm, id, spec)?;
+        let tray = ffi::create_status_item(self.mtm, self.surface_id, id, spec)?;
         self.next_shell_id = self.next_shell_id.saturating_add(1);
         self.tray_items.insert(id, tray);
         Ok(crate::shell::TrayHandle::new(
@@ -1956,7 +1959,7 @@ impl crate::shell::OsShell for MacSurface {
     }
 
     fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
-        let mut events = ffi::drain_tray_shell_events();
+        let mut events = ffi::drain_tray_shell_events_for_surface(self.surface_id);
         for hotkey_id in self.pending_hotkey_triggers.drain(..) {
             events.push(crate::shell::ShellEvent::GlobalHotkeyTriggered { hotkey_id });
         }
@@ -1995,6 +1998,16 @@ impl MacSurface {
             return false;
         };
         ffi::trigger_status_item_menu_action(tray, index)
+    }
+
+    /// Expose `should_popup_tray_menu` to integration tests (`tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn should_popup_tray_menu_for_test(
+        is_right_mouse_up: bool,
+        has_control_modifier: bool,
+    ) -> bool {
+        ffi::should_popup_tray_menu(is_right_mouse_up, has_control_modifier)
     }
 
     /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
@@ -2673,6 +2686,7 @@ mod tests {
         assert!(!ffi::should_popup_tray_menu(false, false));
         assert!(ffi::should_popup_tray_menu(true, false));
         assert!(ffi::should_popup_tray_menu(false, true));
+        assert!(ffi::should_popup_tray_menu(true, true));
     }
 
     #[test]

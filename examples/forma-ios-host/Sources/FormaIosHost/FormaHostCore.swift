@@ -370,7 +370,8 @@ public struct FormaTextGeometrySnapshot: Equatable, Sendable {
         }
         for scalar in text[lineStart..<lineEnd].unicodeScalars {
             let v = scalar.value
-            if (0x0590...0x05FF).contains(v)
+            if v == 0x200F
+                || (0x0590...0x05FF).contains(v)
                 || (0x0600...0x065F).contains(v)
                 || (0x066E...0x06EF).contains(v)
                 || (0x06FA...0x08FF).contains(v)
@@ -378,10 +379,14 @@ public struct FormaTextGeometrySnapshot: Equatable, Sendable {
                 || (0xFE70...0xFEFC).contains(v) {
                 return true
             }
-            if (0x0041...0x005A).contains(v)
+            if v == 0x200E
+                || (0x0041...0x005A).contains(v)
                 || (0x0061...0x007A).contains(v)
                 || (0x00C0...0x02AF).contains(v)
                 || (0x0370...0x052F).contains(v)
+                || (0x0900...0x097F).contains(v)
+                || (0x0E00...0x0E7F).contains(v)
+                || (0x1E00...0x1EFF).contains(v)
                 || (0x3040...0x30FF).contains(v)
                 || (0x4E00...0x9FFF).contains(v)
                 || (0xAC00...0xD7AF).contains(v) {
@@ -1440,6 +1445,24 @@ public final class FormaSceneRegistry: @unchecked Sendable {
             throw FormaHostError.sceneNotFound(sceneId)
         }
         return session.isEligibleCustomAction(nodeId: nodeId, actionName: actionName)
+    }
+
+    /// Gates a host `onAccessibilityCustomAction` override behind `canPerformAxCustomAction`.
+    @discardableResult
+    public func dispatchAxCustomActionOverride(
+        sceneId: String,
+        nodeId: UInt64,
+        actionName: String,
+        overrideHandler: (UInt64, String) -> Bool
+    ) throws -> Bool {
+        guard try canPerformAxCustomAction(
+            sceneId: sceneId,
+            nodeId: nodeId,
+            actionName: actionName
+        ) else {
+            return false
+        }
+        return overrideHandler(nodeId, actionName)
     }
 
     /// Validates eligibility first, optionally runs `dispatch` outside the registry lock,

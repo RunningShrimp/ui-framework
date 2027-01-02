@@ -723,7 +723,12 @@ public final class FormaMetalView: UIView, UITextInput {
 
     private func dispatchAccessibilityCustomAction(nodeId: UInt64, actionName: String) -> Bool {
         if let custom = onAccessibilityCustomAction {
-            return custom(nodeId, actionName)
+            return (try? registry.dispatchAxCustomActionOverride(
+                sceneId: sceneId,
+                nodeId: nodeId,
+                actionName: actionName,
+                overrideHandler: custom
+            )) ?? false
         }
         let bridge = uniffiBridge
         let dispatch: ((UInt64, String) -> Bool)? = bridge.map { activeBridge in

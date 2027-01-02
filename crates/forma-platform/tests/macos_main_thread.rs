@@ -934,14 +934,28 @@ mod imp {
             .send_notification(&spec)
             .expect_err("unbundled send_notification must return CapabilityDenied, not abort");
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
-        let perm_err = surface
-            .request_permission(PermissionKind::Notifications)
-            .expect_err("unbundled request_permission must return CapabilityDenied");
-        assert!(matches!(perm_err, FormaError::CapabilityDenied { .. }));
-        let non_notif_err = surface
-            .request_permission(PermissionKind::Camera)
-            .expect_err("non-Notifications permission must return CapabilityDenied");
-        assert!(matches!(non_notif_err, FormaError::CapabilityDenied { .. }));
+        for kind in [
+            PermissionKind::Notifications,
+            PermissionKind::Microphone,
+            PermissionKind::Camera,
+            PermissionKind::Location,
+            PermissionKind::FileAccess,
+        ] {
+            let query_err = surface
+                .query_permission(kind)
+                .expect_err("query_permission must return CapabilityDenied");
+            assert!(
+                matches!(query_err, FormaError::CapabilityDenied { .. }),
+                "query_permission({kind:?}) returned {query_err:?}"
+            );
+            let req_err = surface
+                .request_permission(kind)
+                .expect_err("request_permission must return CapabilityDenied");
+            assert!(
+                matches!(req_err, FormaError::CapabilityDenied { .. }),
+                "request_permission({kind:?}) returned {req_err:?}"
+            );
+        }
     }
 
     fn mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(
@@ -979,6 +993,7 @@ mod imp {
 
     fn macos_status_item_icon_menu_click(mtm: MainThreadMarker) {
         use forma_platform::shell::{OsShell, ShellEvent as OsShellEvent, TrayMenuItem, TraySpec};
+        use objc2_app_kit::NSEventModifierFlags;
 
         // Valid 1x1 RGBA PNG.
         const PNG_1X1: &[u8] = &[
@@ -988,6 +1003,12 @@ mod imp {
             0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
+
+        // Pure helper truth table for right-click / control-click menu popup routing.
+        assert!(!MacSurface::should_popup_tray_menu_for_test(false, false));
+        assert!(MacSurface::should_popup_tray_menu_for_test(true, false));
+        assert!(MacSurface::should_popup_tray_menu_for_test(false, true));
+        assert!(MacSurface::should_popup_tray_menu_for_test(true, true));
 
         let mut surface = MacSurface::new(mtm);
         let spec = TraySpec {
@@ -1016,6 +1037,13 @@ mod imp {
                     separator: false,
                     shortcut: Some("Cmd+Q".to_owned()),
                 },
+                TrayMenuItem {
+                    id: 30,
+                    label: "Disabled".to_owned(),
+                    enabled: false,
+                    separator: false,
+                    shortcut: None,
+                },
             ],
         };
         let handle = surface.create_tray(&spec).expect("create tray");
@@ -1036,13 +1064,27 @@ mod imp {
         assert!(state.menu_entries[0].enabled);
         assert!(!state.menu_entries[0].is_separator);
         assert_eq!(state.menu_entries[0].key_equivalent, "o");
+        assert_eq!(
+            state.menu_entries[0].key_equivalent_modifier_mask,
+            NSEventModifierFlags::Command.bits()
+        );
         assert!(state.menu_entries[1].is_separator);
         assert_eq!(state.menu_entries[2].label, "Quit");
         assert_eq!(state.menu_entries[2].key_equivalent, "q");
+        assert_eq!(
+            state.menu_entries[2].key_equivalent_modifier_mask,
+            NSEventModifierFlags::Command.bits()
+        );
+        assert_eq!(state.menu_entries[3].label, "Disabled");
+        assert!(!state.menu_entries[3].enabled);
         assert!(state.has_button_action, "status button target/action wired");
 
         assert!(surface.trigger_tray_action_for_test(tray_id));
         assert!(surface.trigger_tray_menu_item_for_test(tray_id, 0));
+        // Separator click (index 1) and disabled item click (index 3) must emit no event.
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 1));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 2));
+        assert!(surface.trigger_tray_menu_item_for_test(tray_id, 3));
         let events = surface.drain_shell_events();
         assert_eq!(
             events,
@@ -1052,9 +1094,49 @@ mod imp {
                     tray_id,
                     item_id: 10,
                 },
+                OsShellEvent::MenuItemTriggered {
+                    tray_id,
+                    item_id: 20,
+                },
             ]
         );
         surface.remove_tray(handle).expect("remove tray");
+
+        // Per-surface event isolation between two independent MacSurface instances.
+        let mut surface_b = MacSurface::new(mtm);
+        let title_only = TraySpec {
+            tooltip: "Title Only".to_owned(),
+            title: Some("T".to_owned()),
+            icon: None,
+            menu: Vec::new(),
+        };
+        let handle_a = surface.create_tray(&title_only).expect("create tray a");
+        let handle_b = surface_b.create_tray(&title_only).expect("create tray b");
+        let title_state = surface
+            .tray_item_state_for_test(handle_a.id())
+            .expect("title-only snapshot");
+        assert!(!title_state.has_valid_image);
+        assert_eq!(title_state.title, "T");
+        assert!(surface.trigger_tray_action_for_test(handle_a.id()));
+        assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
+        assert_eq!(
+            surface.drain_shell_events(),
+            vec![OsShellEvent::TrayActivated {
+                tray_id: handle_a.id()
+            }]
+        );
+        assert_eq!(
+            surface_b.drain_shell_events(),
+            vec![OsShellEvent::TrayActivated {
+                tray_id: handle_b.id()
+            }]
+        );
+        // Queued event for a dropped surface must be discarded and never leak to another surface.
+        assert!(surface_b.trigger_tray_action_for_test(handle_b.id()));
+        surface_b.remove_tray(handle_b).expect("remove tray b");
+        drop(surface_b);
+        assert!(surface.drain_shell_events().is_empty());
+        surface.remove_tray(handle_a).expect("remove tray a");
 
         // Corrupt bytes must never panic and must safely fall back to title/no image.
         let corrupt = TraySpec {

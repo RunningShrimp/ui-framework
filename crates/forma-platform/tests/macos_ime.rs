@@ -472,6 +472,23 @@ mod imp {
             "expected replaced commit 你呀世界, got {commit_events:?}"
         );
 
+        // insertText with NSNotFound replacementRange replaces the whole active preedit and commits.
+        ime_probe_set_marked_text(&container, "旧组合", 1, false);
+        let _ = surface.poll();
+        ime_probe_insert_text_with_range(&container, "全量替换", NSNotFound as usize, 0);
+        assert!(
+            !ime_probe_has_marked_text(&container),
+            "NSNotFound insertText:replacementRange: must finish composition"
+        );
+        let ns_not_found_events = surface.poll();
+        assert!(
+            ns_not_found_events.contains(&ShellEvent::CompositionEnded {
+                id,
+                text: String::from("全量替换"),
+            }),
+            "expected NSNotFound full replacement commit, got {ns_not_found_events:?}"
+        );
+
         // Surrogate-pair interior zero-length range must not split emoji.
         ime_probe_set_marked_text(&container, "a😀b", 3, false);
         let (sub_e, actual_e) = ime_probe_attributed_substring(&container, 2, 0)

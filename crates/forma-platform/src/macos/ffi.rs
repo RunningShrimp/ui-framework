@@ -122,7 +122,7 @@ thread_local! {
     static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static MENU_TABLE: RefCell<MenuTable> = const { RefCell::new(MenuTable::new()) };
     static TRAY_MENU_TABLE: RefCell<TrayMenuTable> = const { RefCell::new(TrayMenuTable::new()) };
-    static TRAY_SHELL_EVENTS: RefCell<VecDeque<crate::shell::ShellEvent>> =
+    static TRAY_SHELL_EVENTS: RefCell<VecDeque<(u64, crate::shell::ShellEvent)>> =
         const { RefCell::new(VecDeque::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
     static AX_CUSTOM_ACTIONS: RefCell<VecDeque<(u64, String)>> =
@@ -138,6 +138,7 @@ thread_local! {
 }
 
 static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MAC_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -212,6 +213,11 @@ pub(crate) fn query_system_locale() -> Option<String> {
 /// 分配进程级唯一的 macOS 窗口 ID（避免多 `MacSurface` 实例共享线程局部表时冲突）。
 pub(crate) fn alloc_window_id() -> u64 {
     NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocate a process-unique macOS surface ID for per-surface tray event routing.
+pub(crate) fn alloc_surface_id() -> u64 {
+    NEXT_MAC_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) struct FormaAxCustomActionTargetIvars {
@@ -2354,12 +2360,16 @@ pub(crate) fn create_popup_panel(
 
 /// Returns whether a tray button action event should pop up the context menu rather than emit
 /// `TrayActivated` (right-click or control-click).
-pub(crate) fn should_popup_tray_menu(is_right_mouse_up: bool, control_pressed: bool) -> bool {
-    is_right_mouse_up || control_pressed
+pub(crate) const fn should_popup_tray_menu(
+    is_right_mouse_up: bool,
+    has_control_modifier: bool,
+) -> bool {
+    is_right_mouse_up || has_control_modifier
 }
 
 pub(crate) struct FormaTrayTargetIvars {
     mtm: MainThreadMarker,
+    surface_id: Cell<u64>,
     tray_id: Cell<u64>,
     // Weak reference to the menu owned by `MacTrayItem` prevents any retain cycle.
     menu: RefCell<Option<objc2::rc::Weak<NSMenu>>>,
@@ -2402,9 +2412,12 @@ define_class!(
                 );
                 return;
             }
-            push_tray_shell_event(crate::shell::ShellEvent::TrayActivated {
-                tray_id: ivars.tray_id.get(),
-            });
+            push_tray_shell_event(
+                ivars.surface_id.get(),
+                crate::shell::ShellEvent::TrayActivated {
+                    tray_id: ivars.tray_id.get(),
+                },
+            );
         }
 
         #[unsafe(method(formaTrayMenuItem:))]
@@ -2422,19 +2435,20 @@ define_class!(
                     .filter(|(owner, _)| *owner == expected_tray)
             });
             if let Some((tray_id, item_id)) = hit {
-                push_tray_shell_event(crate::shell::ShellEvent::MenuItemTriggered {
-                    tray_id,
-                    item_id,
-                });
+                push_tray_shell_event(
+                    self.ivars().surface_id.get(),
+                    crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id },
+                );
             }
         }
     }
 );
 
 impl FormaTrayTarget {
-    fn new(mtm: MainThreadMarker, tray_id: u64) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, surface_id: u64, tray_id: u64) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(FormaTrayTargetIvars {
             mtm,
+            surface_id: Cell::new(surface_id),
             tray_id: Cell::new(tray_id),
             menu: RefCell::new(None),
         });
@@ -2460,25 +2474,47 @@ pub(crate) struct MacTrayItem {
     menu: Option<Retained<NSMenu>>,
 }
 
-fn push_tray_shell_event(event: crate::shell::ShellEvent) {
+fn push_tray_shell_event(surface_id: u64, event: crate::shell::ShellEvent) {
     TRAY_SHELL_EVENTS.with(|queue| {
         if let Ok(mut q) = queue.try_borrow_mut() {
             if q.len() >= MAX_TRAY_SHELL_EVENTS {
                 let _ = q.pop_front();
             }
-            q.push_back(event);
+            q.push_back((surface_id, event));
         }
     });
 }
 
-/// Drain OS shell events emitted by live `NSStatusItem` buttons and menus.
-pub(crate) fn drain_tray_shell_events() -> Vec<crate::shell::ShellEvent> {
+/// Drain OS shell events emitted by live `NSStatusItem` buttons and menus owned by `surface_id`,
+/// preserving events belonging to other surfaces in FIFO order.
+pub(crate) fn drain_tray_shell_events_for_surface(
+    surface_id: u64,
+) -> Vec<crate::shell::ShellEvent> {
     TRAY_SHELL_EVENTS.with(|queue| {
-        queue
-            .try_borrow_mut()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default()
+        let Ok(mut q) = queue.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(q.len());
+        while let Some((owner, event)) = q.pop_front() {
+            if owner == surface_id {
+                matched.push(event);
+            } else {
+                remaining.push_back((owner, event));
+            }
+        }
+        *q = remaining;
+        matched
     })
+}
+
+/// Drop any queued tray shell events belonging to `surface_id` when that surface is torn down.
+pub(crate) fn remove_tray_shell_events_for_surface(surface_id: u64) {
+    TRAY_SHELL_EVENTS.with(|queue| {
+        if let Ok(mut q) = queue.try_borrow_mut() {
+            q.retain(|(owner, _)| *owner != surface_id);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2537,13 +2573,14 @@ pub(crate) fn decode_tray_icon(bytes: &[u8]) -> Option<Retained<NSImage>> {
 /// left/right-click target/action dispatch (leaves `item.menu()` as `None`).
 pub(crate) fn create_status_item(
     mtm: MainThreadMarker,
+    surface_id: u64,
     tray_id: u64,
     spec: &crate::shell::TraySpec,
 ) -> Result<MacTrayItem, FormaError> {
     const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
-    let target = FormaTrayTarget::new(mtm, tray_id);
+    let target = FormaTrayTarget::new(mtm, surface_id, tray_id);
     if let Some(button) = item.button(mtm) {
         if let Some(icon_bytes) = spec.icon.as_deref()
             && let Some(image) = decode_tray_icon(icon_bytes)
@@ -2569,8 +2606,33 @@ pub(crate) fn create_status_item(
     let menu = if spec.menu.is_empty() {
         None
     } else {
+        // Pre-allocate all non-separator menu tags atomically upfront so a borrow conflict
+        // cannot leave partially inserted orphan tags in `TRAY_MENU_TABLE`.
+        let non_sep_count = spec.menu.iter().filter(|e| !e.separator).count();
+        let mut allocated_tags = Vec::with_capacity(non_sep_count);
+        let alloc_res = TRAY_MENU_TABLE.with(|table| {
+            table.try_borrow_mut().map(|mut t| {
+                for entry in spec.menu.iter().filter(|e| !e.separator) {
+                    allocated_tags.push(t.insert(tray_id, entry.id));
+                }
+            })
+        });
+        if alloc_res.is_err() {
+            if let Some(button) = item.button(mtm) {
+                // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
+                unsafe {
+                    button.setTarget(None);
+                    button.setAction(None);
+                }
+            }
+            bar.removeStatusItem(&item);
+            return Err(FormaError::InvalidOperation {
+                reason: "macOS tray menu table is already borrowed".to_owned(),
+            });
+        }
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&spec.tooltip));
         menu.setAutoenablesItems(false);
+        let mut tag_iter = allocated_tags.into_iter();
         for entry in &spec.menu {
             if entry.separator {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -2585,36 +2647,9 @@ pub(crate) fn create_status_item(
                     &NSString::from_str(""),
                 )
             };
-            let tag = match TRAY_MENU_TABLE.with(|table| {
-                table
-                    .try_borrow_mut()
-                    .map(|mut t| t.insert(tray_id, entry.id))
-            }) {
-                Ok(tag) => tag,
-                Err(_) => {
-                    if let Some(button) = item.button(mtm) {
-                        // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
-                        unsafe {
-                            button.setTarget(None);
-                            button.setAction(None);
-                        }
-                    }
-                    for idx in 0..menu.numberOfItems() {
-                        if let Some(existing) = menu.itemAtIndex(idx) {
-                            // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
-                            unsafe {
-                                existing.setTarget(None);
-                                existing.setAction(None);
-                            }
-                        }
-                    }
-                    bar.removeStatusItem(&item);
-                    return Err(FormaError::InvalidOperation {
-                        reason: "macOS tray menu table is already borrowed".to_owned(),
-                    });
-                }
-            };
-            mi.setTag(tag);
+            if let Some(tag) = tag_iter.next() {
+                mi.setTag(tag);
+            }
             // SAFETY: `target` stays alive inside `MacTrayItem` and is cleared in `remove_status_item`.
             unsafe {
                 let target_obj: &AnyObject = target.as_ref();
@@ -2650,6 +2685,8 @@ pub struct MacTrayMenuEntrySnapshot {
     pub is_separator: bool,
     /// Assigned keyboard equivalent string (empty if none).
     pub key_equivalent: String,
+    /// Assigned `NSEventModifierFlags` raw bits for the keyboard equivalent.
+    pub key_equivalent_modifier_mask: usize,
 }
 
 /// Snapshot of live AppKit `NSStatusItem` state for tests (`SPEC-V6-04-R1`).
@@ -2680,7 +2717,11 @@ pub(crate) fn snapshot_status_item(
         if let Some(button) = tray.item.button(mtm) {
             let has_img = button.image().is_some_and(|img| {
                 let sz = img.size();
-                img.isValid() && sz.width > 0.0 && sz.height > 0.0
+                img.isValid()
+                    && sz.width.is_finite()
+                    && sz.height.is_finite()
+                    && sz.width > 0.0
+                    && sz.height > 0.0
             });
             let as_button: &NSButton = &button;
             let title = as_button.title().to_string();
@@ -2699,6 +2740,7 @@ pub(crate) fn snapshot_status_item(
                     enabled: mi.isEnabled(),
                     is_separator: mi.isSeparatorItem(),
                     key_equivalent: mi.keyEquivalent().to_string(),
+                    key_equivalent_modifier_mask: mi.keyEquivalentModifierMask().bits(),
                 });
             }
         }
@@ -4385,14 +4427,7 @@ pub(crate) fn configure_ax_relations(
         unsafe { el.setAccessibilityLinkedUIElements(None) };
         return;
     }
-    let retained: Vec<Retained<NSAccessibilityElement>> = linked_ui_elements
-        .iter()
-        .map(|item| {
-            use objc2::Message as _;
-            item.retain()
-        })
-        .collect();
-    let typed = objc2_foundation::NSArray::from_retained_slice(&retained);
+    let typed = objc2_foundation::NSArray::from_slice(linked_ui_elements);
     // SAFETY: `NSArray<NSAccessibilityElement>` and `NSArray<AnyObject>` share the same ObjC class.
     let array: Retained<objc2_foundation::NSArray> = unsafe { Retained::cast_unchecked(typed) };
     // SAFETY: all array entries are live `NSAccessibilityElement` instances on the main thread.
@@ -4641,10 +4676,17 @@ pub(crate) fn perform_ax_custom_action_by_identifier(
                     ),
                 });
             };
+            if selector != sel!(performCustomAction) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "custom action '{action_name}' unexpected selector '{}'",
+                        selector.name().to_string_lossy()
+                    ),
+                });
+            }
             // SAFETY: `forma_target` is verified to be a `FormaAxCustomActionTarget` and
-            // `selector` matches `performCustomAction` returning `bool` on the main thread.
+            // `selector` is verified equal to `sel!(performCustomAction)` returning `bool`.
             let ok: bool = unsafe { msg_send![&forma_target, performCustomAction] };
-            let _ = selector;
             if !ok {
                 return Err(FormaError::InvalidOperation {
                     reason: format!("custom action '{action_name}' returned false"),
