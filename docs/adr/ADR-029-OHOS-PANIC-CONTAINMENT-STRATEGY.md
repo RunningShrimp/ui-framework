@@ -84,7 +84,7 @@ Retaining `panic = "abort"` is acceptable for v6 only while all of the following
 
 ## Honest CI and Hardware Scope
 
-- **Local macOS DevEco SDK**: Verified real cross-compilation of `libforma_ohos_napi.so`, `libforma_ohos_host.so`, `es2abc`, `restool`, and `entry-unsigned.hap` (`exit 0`).
+- **Local macOS DevEco SDK**: Verified real cross-compilation of `libforma_ohos_napi.so`, `libforma_ohos_host.so`, `es2abc` (`scripts/build-ohos-host.sh`'s inline `EntryAbility.js`/`Index.js` stubs, not `EntryAbility.ets`), `restool`, and `entry-unsigned.hap` (`exit 0`).
 - **`PENDING-CI-OHOS-SDK` (GitHub-hosted `ubuntu-latest`)**: `.github/workflows/ci.yml:321,375-435` runs `aarch64-unknown-linux-ohos` `cargo check` unconditionally and executes the `libforma_ohos_napi.so <= 2,500,000 B` cdylib gate when `OHOS_NDK_HOME` is present; GitHub-hosted `ubuntu-latest` lacks `OHOS_NDK_HOME`, so remote PR CI skips the `.so` byte check explicitly rather than proxying with a host `.so`.
 - **`PENDING-HARDWARE-OHOS`**: No physical Mate 90 Pro (port `10002`) or MateBook Pro `2in1` (port `10003`) device or emulator boot was executed in Task 7. Runtime `OH_Vulkan` `VK_OHOS_surface` swapchain presentation, `IMEKit`/`AccessibilityProvider` IPC, `SYSTEM_FLOAT_WINDOW` permission behavior, and multi-window `XComponent` routing remain `PENDING-HARDWARE-OHOS`.
 
