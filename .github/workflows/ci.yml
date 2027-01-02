@@ -367,6 +367,73 @@ jobs:
           assert "exit 1" in gate_block, "scripts/build-ohos-host.sh size gate missing exit 1"
           print("PASS: binding size profiles, forma-uniffi unwind safety, and OHOS gate script intact")
           PY
+          if ! rustup target list --installed | grep -qx aarch64-unknown-linux-ohos; then
+            rustup target add aarch64-unknown-linux-ohos
+          fi
+          cargo check -p forma-platform --target aarch64-unknown-linux-ohos
+          cargo check -p forma-render --features gpu --target aarch64-unknown-linux-ohos
+          if [ -n "${OHOS_NDK_HOME:-}" ] && [ -d "${OHOS_NDK_HOME}" ]; then
+            ndk_root="${OHOS_NDK_HOME}"
+            if [ -d "${ndk_root}/native/llvm/bin" ] && [ -d "${ndk_root}/native/sysroot" ]; then
+              ndk_root="${ndk_root}/native"
+            fi
+            llvm_bin="${ndk_root}/llvm/bin"
+            sysroot="${ndk_root}/sysroot"
+            for tool in "${llvm_bin}/clang" "${llvm_bin}/clang++" "${llvm_bin}/llvm-ar" "${llvm_bin}/llvm-strip"; do
+              if [ ! -x "$tool" ]; then
+                echo "ERROR: OHOS_NDK_HOME missing executable: $tool" >&2
+                exit 1
+              fi
+            done
+            if [ ! -d "$sysroot" ]; then
+              echo "ERROR: OHOS_NDK_HOME missing sysroot directory: $sysroot" >&2
+              exit 1
+            fi
+            ohos_work_dir="$(mktemp -d)"
+            cleanup_ohos_build() {
+              rm -rf "$ohos_work_dir"
+              rm -f bindings/forma-ohos-napi/Cargo.lock
+            }
+            trap cleanup_ohos_build EXIT
+            cat > "${ohos_work_dir}/ohos-clang.sh" <<EOF
+          #!/usr/bin/env bash
+          exec "${llvm_bin}/clang" --target=aarch64-linux-ohos --sysroot="${sysroot}" "\$@"
+          EOF
+            chmod +x "${ohos_work_dir}/ohos-clang.sh"
+            cat > "${ohos_work_dir}/discard-eh.lds" <<'EOF'
+          SECTIONS {
+            /DISCARD/ : {
+              *(.eh_frame)
+              *(.eh_frame.*)
+              *(.eh_frame_hdr)
+              *(.gcc_except_table)
+              *(.gcc_except_table.*)
+            }
+          } INSERT AFTER .text;
+          EOF
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="${ohos_work_dir}/ohos-clang.sh"
+            export CC_aarch64_unknown_linux_ohos="${ohos_work_dir}/ohos-clang.sh"
+            export CXX_aarch64_unknown_linux_ohos="${llvm_bin}/clang++"
+            export AR_aarch64_unknown_linux_ohos="${llvm_bin}/llvm-ar"
+            RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
+            cargo rustc --manifest-path bindings/forma-ohos-napi/Cargo.toml \
+              --profile release-small --lib --crate-type cdylib \
+              --target aarch64-unknown-linux-ohos -- \
+              -C link-arg=-Wl,--no-eh-frame-hdr \
+              -C link-arg=-Wl,-T,"${ohos_work_dir}/discard-eh.lds"
+            so_src="bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release-small/libforma_ohos_napi.so"
+            so_stripped="${ohos_work_dir}/libforma_ohos_napi.so"
+            cp "$so_src" "$so_stripped"
+            "${llvm_bin}/llvm-strip" "$so_stripped"
+            so_bytes="$(wc -c < "$so_stripped" | tr -d '[:space:]')"
+            echo "libforma_ohos_napi.so stripped: ${so_bytes} / 2500000 B"
+            if [ "$so_bytes" -gt 2500000 ]; then
+              echo "ERROR: libforma_ohos_napi.so stripped (${so_bytes} B) > 2500000 B" >&2
+              exit 1
+            fi
+          else
+            echo "PENDING-CI-OHOS-SDK: OHOS_NDK_HOME not set or missing; skipping libforma_ohos_napi.so cdylib build & <= 2,500,000 B size gate (never proxy with host .so)"
+          fi
 
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
