@@ -24,7 +24,7 @@
 | **AC4** | `P1-3`, `FG-13`, `IC-08` | Linux portal `reduced-motion`, Workbench `explicit_theme`, Wayland `SceneDirect` fallback, desktop `OsShell` lifecycle | Podman `cargo test -p forma-platform --features linux-portal -- portal_reduced_motion`; `cargo test -p forma-workbench -- explicit_theme os_shell_lifecycle` | Task 4 (`800ce32..a2fbd75`): `portal_reduced_motion` + `linux_appearance_state` `2/2`, `forma-workbench` `explicit_theme` + `os_shell_lifecycle` `2/2` (`bin` `7/7`), `wasm32` `cpu` + `web-slim` checks exit `0` | `PASS_LOCAL` |
 | **AC5** | `P1-3`, `FG-04`, `PG-09` | Win32 `ADR-030` (Branch B), `IFileOpenDialog`, DWM error propagation, tray/hotkey/`hwnd == 0` guard, TSF geometry, live UIA probe | `cargo test -p forma-platform -- win32_`, `cargo check -p forma-platform --target x86_64-pc-windows-gnu --tests`, `windows-latest` `live_ax_attach_e2e` | Task 5 (`c8b8eb5..9a7a30f`): `ADR-030` Branch B locked, `0` `WebView2Loader` & `GetOpenFileNameW` hits, cross-target `x86_64-pc-windows-gnu --tests` PASS; Windows runtime UIA/COM execution deferred to runner | `PASS_LOCAL` / `PENDING-CI-WINDOWS` |
 | **AC6** | `P1-6`, `IC-10`, `PG-11` | Cross-7-platform `OsShell` honest `query_permission`/`request_permission` (zero fake `Granted`) + `parse_deep_link_uri`/`dispatch_deep_link` | `cargo test -p forma-platform -- os_shell_permission_query os_shell_deeplink_dispatch` | Task 6 verified on macOS (`2/2`, plus `forma-platform --lib` `330/330`, `macos_main_thread` `19/19`) and Podman Linux `--features linux-portal,linux-wayland,linux-x11` (`2/2`, `--all-targets` check exit `0`; `X11Surface` compile-checked only — needs live X11 socket) | `PASS_LOCAL` (hardware/OS prompt gates below) |
-| **AC7** | Exit Gate | Full Dual-OS workspace gate (`fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace`, `arch-lint`, `AGENTS.md <= 3,000`, Web E2E) | Dual-OS (`macOS` + `Podman Linux`) + Cross-Target + `scripts/check-web-e2e.sh` | Verified at `075263a` (see stamped summary below); covering checks re-ran after final review fix wave | `PASS_AT_075263A` (fix-wave checks re-run) |
+| **AC7** | Exit Gate | Full Dual-OS workspace gate (`fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace`, `arch-lint`, `AGENTS.md <= 3,000`, Web E2E) | Dual-OS (`macOS` + `Podman Linux`) + Cross-Target + `scripts/check-web-e2e.sh` | Full suites verified at `0cb04ab` (post-minors Batches A–C), targeted Dual-OS checks + Web E2E verified at `cc92354` (see stamped summary below) | `PASS` |
 
 ## Cross-7-Platform `OsShell` Permission & Deep-Link Matrix (Task 6)
 
@@ -88,25 +88,30 @@ Desktop platforms (`macOS` `NSAccessibility`, `Linux` `AT-SPI2`, `Windows` `UIA`
 3. **iOS (USB proxy tunnel)**: Forward loopback `LiveAxBridge` frames over `iproxy`/USB mux into `examples/forma-ios-host`, wired into `forma-inspect --attach usb://ios...` with `UIAccessibility` `@eN` snapshots.
 4. **HarmonyOS Mobile & PC (`hdc fport` / USB proxy)**: Tunnel `LiveAxBridge` frames over `hdc fport` / USB proxy into `examples/forma-ohos-host`, wired into `forma-inspect --attach usb://ohos...` with `OH_ArkUI_AccessibilityProvider` snapshots and `AuditJournal` verification.
 
-## Verified Exit Gate Stamp (`075263a`, pre-final-fix-wave)
+## Deferred Minor Review Findings & Post-Minors Cleanup (`c7f0ae9`..`cc92354`)
 
-> Full Dual-OS, Cross-Target, and Web E2E gates below ran and passed at commit `075263a`; covering tests and lint checks for the final review fix wave were re-run on top of this commit.
+All actionable Wave 51 deferred minors across Tasks 1–6 were resolved in 3 scoped batches plus a post-review fix commit:
+- **Batch A (`c7f0ae9`, macOS/iOS):** per-surface `TRAY_SHELL_EVENTS` routing + `Drop` cleanup, `snapshot_status_item` `is_finite()`, `NSArray::from_slice`, `selector == sel!(performCustomAction)`, atomic upfront `create_status_item` tag allocation, `should_popup_tray_menu`, fresh sub-region `backdrop.rs` test, `macos_ime.rs` `NSNotFound` + OOB coverage, expanded `macos_main_thread.rs` tray & 5-kind permission tests, `forma-uniffi` `apply_theme` re-zeroing motion/spatial when `reduced_motion == true`, `onAccessibilityCustomAction` eligibility gate, extended bidi scripts (`0x200E`/`0x200F`/`0x0900..=0x097F`/`0x0E00..=0x0E7F`/`0x1E00..=0x1EFF`), `dir_bytes` symlink sizing.
+- **Batch B (`b928f8d`, Android/Linux/Workbench/Shell):** accent alpha normalization before dedup, `split_native_events_chronological`, zero-alloc `nativeReadImeCursorRect(out4)` + `caretScratch` + `clearCaretRect()` + `screenMatrix` `getValues`/`setValues`, zero-delta `ACTION_SCROLL` returning `false`, `onCreateInputConnection` reset, single-connection `read_appearance_with_reduced_motion_*`, shared `query_linux_permission`, Wayland `sync_appearance_settings()` re-reading `reduced-motion`, `push_shell_event_bounded` on Wayland & X11 tray/hotkey, Workbench `init_changed` cleanup / `{normalized}` log / `apply_deep_link` setting `explicit_theme = true` / `ShellHandles::run_with_cleanup`, `parse_deep_link_uri` Unicode whitespace/bidi/empty-authority hardening.
+- **Batch C (`0cb04ab`, Win32):** `save_file_dialog` balanced `CoInitGuard::new_sta()?`, `UiaProviderGuard::drop` calling COM vtable slot 2 `release`, `compute_tsf_text_ext_logical` rejecting `width < 0.0` while keeping `width == 0.0`, `Win32TrayCmdIdAllocator` reclaiming IDs in `0x8000..=0xFFFF` with legacy `set_tray_menu` ID translation for both `drain_shell_events()` and `take_tray_events()`.
+- **Post-review fix (`cc92354`):** `Win32Surface::set_tray_menu` drains `TRAY_EVENTS` before reclaiming command IDs, macOS `TRAY_MENU_TABLE` keys entries by `(surface_id, tray_id, item_id)` with same-`tray_id` multi-surface test, `linux/portal.rs` gates `read_appearance_settings_until` under `feature = "linux-x11"` (0 Linux warnings), `// SAFETY:` added above `nativeReadImeCursorRect`, and `apply_deep_link` percent-decodes fragment keys (`%74heme=light`).
+- **Single architecture-frozen exception:** `ACTION_HOVER_EXIT` in `examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java` continues mapping to hover move (`MOTION_ACTION_HOVER`) with an inline explanatory comment because `forma_kernel::EventType` has no `PointerLeave` variant and `crates/forma-kernel` is frozen in Wave 51 (`SPEC-V6-04 §5`).
 
-- **macOS (`075263a`):**
-  - Workspace tests: `61 suites, 1864 passed, 0 failed, 3 ignored`
-  - Bindings: `forma-uniffi` `34/34`; `forma-ohos-napi` `23/23` (`Cargo.lock` absent)
-  - Gates: `fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `arch-lint` (`11` crates, `0` violations), `codegen-ir --check`, `forma-kernel --no-default-features`, `AGENTS.md = 2841 <= 3000`, `forma-kernel = 11693 < 15000` LOC
-  - Cross-target checks (all exit `0`): `aarch64-unknown-linux-ohos`, `aarch64-linux-android --tests`, `x86_64-pc-windows-gnu --tests`, `forma-cli --target x86_64-pc-windows-gnu --test live_ax_attach_e2e`, `wasm32-unknown-unknown`
-- **Podman Linux (`075263a`, `localhost/forma-wayland-vm:trixie`, `--offline --locked -j 1`):**
-  - Workspace tests: `61 suites, 1818 passed, 0 failed, 3 ignored`
-  - `portal_reduced_motion`: `1/1`
-  - `os_shell_permission_query` + `os_shell_deeplink_dispatch` (`linux-portal,linux-wayland,linux-x11`): `2/2` (`X11Surface` compile-checked via `--all-targets`; not instantiated in unit tests due to live X11 socket requirement)
-  - Feature check `linux-wayland,fbdev,gpu,linux-portal`: OK; `forma-kernel --no-default-features`: OK; `arch-lint`: clean
-- **Web E2E (`075263a`, `scripts/check-web-e2e.sh`):**
+## Verified Exit Gate Stamp (Post-Minors: `0cb04ab` full suites + `cc92354` targeted & Web E2E)
+
+- **macOS (`0cb04ab` full / `cc92354` targeted):**
+  - Workspace tests (`0cb04ab`): `61 suites, 1866 passed, 0 failed, 3 ignored`
+  - Bindings (`0cb04ab`): `forma-uniffi` `35/35` (18 unit + 9 `ir_parity` + 8 `uniffi_e2e`); `forma-ohos-napi` `23/23` (`Cargo.lock` absent)
+  - iOS (`0cb04ab`): `swift test` `25/25`; `arm64-apple-ios17.0-simulator` `swiftc -typecheck` exit `0`; `build-ios-xcframework.sh --budget-bytes 1` exit `1` (`archive_bytes=404,888,456`, `framework_slice_bytes=404,958,140`)
+  - Gates (`0cb04ab`): `fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `arch-lint` (`11` crates, `0` violations), `codegen-ir --check`, `forma-kernel --no-default-features`, `AGENTS.md = 2841 <= 3000`, `forma-kernel = 11693 < 15000` LOC
+  - Cross-target checks (`0cb04ab`, all exit `0`): `aarch64-unknown-linux-ohos`, `aarch64-linux-android --tests`, `x86_64-pc-windows-gnu --tests`, `forma-cli --target x86_64-pc-windows-gnu --test live_ax_attach_e2e`, `wasm32-unknown-unknown`
+  - Targeted post-fix (`cc92354`, all exit `0`): `fmt`, `clippy -p forma-platform -p forma-workbench -p forma-android-e2e --all-targets -- -D warnings`, `forma-platform` targeted `31/31`, `backdrop` `4/4`, `macos_ime` `5/5`, `macos_main_thread` `19/19`, `forma-workbench --bin forma-workbench` `7/7`, `windows-gnu --tests`, `arch-lint` (`11` crates, `0` violations)
+- **Podman Linux (`localhost/forma-wayland-vm:trixie`, `--offline --locked -j 1`):**
+  - Workspace tests (`0cb04ab`): `61 suites, 1820 passed, 0 failed, 3 ignored`; `portal_reduced_motion` `1/1`; `os_shell_permission_query` + `os_shell_deeplink_dispatch` (`linux-portal,linux-wayland,linux-x11`) `2/2`; `forma-kernel --no-default-features` OK; `arch-lint` clean
+  - Targeted post-fix (`cc92354`, 0 warnings): `linux-wayland,fbdev,gpu,linux-portal` check OK; `linux-portal,linux-wayland,linux-x11 --all-targets` check OK; `portal` `7/7`; `forma-workbench --bin forma-workbench` check OK + `os_shell_lifecycle` `1/1`
+- **Web E2E (`cc92354`, `scripts/check-web-e2e.sh`):**
   - PASS — `web_slim.total_gz9 = 428,089 B` (`ceiling = 1,192,755 B`, `headroom = 764,666 B`)
-  - `full_demo.total_gz9 = 1,226,239 B` (`internal_target = 1,228,800 B` PASS, `ceiling = 1,258,291 B`, `headroom = 32,052 B`)
+  - `full_demo.total_gz9 = 1,226,178 B` (`internal_target = 1,228,800 B` PASS, `ceiling = 1,258,291 B`, `headroom = 32,113 B`)
   - Pass 1 / Worker / A2 / A3 / Pass 1b / Pass 2 + `forma-ts` `20/20` PASS
 
-## Deferred Minor Review Findings (Tasks 1–5)
-
-Addressed in the final review fix wave (tracked in `.superpowers/sdd/2026-12-31-wave-51-desktop-mobile-shell-themes-and-live-a11y/final-fix-wave-report.md`); zero Critical or unaddressed Important findings remain open from Tasks 1–6.
+*(Historical note: prior pre-minors exit gate at `075263a` recorded macOS `1864 passed`, Podman `1818 passed`, `web_slim = 428,089 B`, `full_demo = 1,226,239 B`.)*
