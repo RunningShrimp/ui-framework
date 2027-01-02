@@ -574,14 +574,18 @@ impl WebSurface {
                 let height = Rc::clone(&height);
                 let scale = Rc::clone(&scale);
                 let metrics = Rc::clone(&metrics);
+                let watcher = Rc::clone(&resolution_watcher);
                 move |_event: web_sys::Event| {
-                    apply_surface_resize(&canvas, &metrics, &width, &height, &scale, &queues);
+                    apply_surface_resize(
+                        &canvas, &metrics, &watcher, &width, &height, &scale, &queues,
+                    );
                 }
             })?;
             resize_observer = attach_resize_observer(
                 &window,
                 &canvas,
                 Rc::clone(&metrics),
+                Rc::clone(&resolution_watcher),
                 Rc::clone(&width),
                 Rc::clone(&height),
                 Rc::clone(&scale),
@@ -1121,6 +1125,7 @@ fn reflect_fn(target: &wasm_bindgen::JsValue, name: &str) -> Option<js_sys::Func
 fn apply_surface_resize(
     canvas: &HtmlCanvasElement,
     metrics: &Rc<RefCell<crate::web::WebSurfaceMetrics>>,
+    watcher: &Rc<RefCell<ResolutionWatcherState>>,
     width: &Rc<Cell<u32>>,
     height: &Rc<Cell<u32>>,
     scale: &Rc<Cell<f64>>,
@@ -1129,11 +1134,20 @@ fn apply_surface_resize(
     let w = canvas.client_width().max(1) as u32;
     let h = canvas.client_height().max(1) as u32;
     let s = crate::web::sanitize_dpr(window_scale());
-    if let Some(ev) = metrics.borrow_mut().on_resize(w, h, s) {
+    let (ev, stale_query) = {
+        let mut m = metrics.borrow_mut();
+        let ev = m.on_resize(w, h, s);
+        let stale = m.take_stale_resolution_query();
+        (ev, stale)
+    };
+    if let Some(ev) = ev {
         width.set(w);
         height.set(h);
         scale.set(s);
         queues.borrow_mut().events.push(ev);
+    }
+    if let Some(next_query) = stale_query {
+        rearm_resolution_watcher(watcher, &next_query);
     }
 }
 
@@ -1205,6 +1219,7 @@ fn attach_resize_observer(
     window: &web_sys::Window,
     canvas: &HtmlCanvasElement,
     metrics: Rc<RefCell<crate::web::WebSurfaceMetrics>>,
+    watcher: Rc<RefCell<ResolutionWatcherState>>,
     width: Rc<Cell<u32>>,
     height: Rc<Cell<u32>>,
     scale: Rc<Cell<f64>>,
@@ -1213,7 +1228,9 @@ fn attach_resize_observer(
     let ctor = reflect_fn(window.as_ref(), "ResizeObserver")?;
     let canvas_cb = canvas.clone();
     let cb: JsValueClosure = Closure::wrap(Box::new(move |_entries: wasm_bindgen::JsValue| {
-        apply_surface_resize(&canvas_cb, &metrics, &width, &height, &scale, &queues);
+        apply_surface_resize(
+            &canvas_cb, &metrics, &watcher, &width, &height, &scale, &queues,
+        );
     }));
     let args = js_sys::Array::of1(cb.as_ref());
     let observer = js_sys::Reflect::construct(&ctor, &args).ok()?;
@@ -1233,6 +1250,26 @@ fn disconnect_resize_observer(slot: &mut Option<ResizeObserverHandle>) {
     }
 }
 
+fn rearm_resolution_watcher(watcher: &Rc<RefCell<ResolutionWatcherState>>, next_query: &str) {
+    if let Ok(mut st) = watcher.try_borrow_mut() {
+        if let (Some(old_mql), Some(cb_fn)) = (st.mql.take(), st.callback_fn.as_ref()) {
+            let old_target: &EventTarget = old_mql.as_ref();
+            let _ = old_target.remove_event_listener_with_callback("change", cb_fn);
+        }
+        if let (Some(win), Some(cb_fn)) = (web_sys::window(), st.callback_fn.as_ref())
+            && let Ok(Some(new_mql)) = win.match_media(next_query)
+        {
+            let new_target: &EventTarget = new_mql.as_ref();
+            if new_target
+                .add_event_listener_with_callback("change", cb_fn)
+                .is_ok()
+            {
+                st.mql = Some(new_mql);
+            }
+        }
+    }
+}
+
 fn attach_resolution_watcher(
     window: &web_sys::Window,
     initial_dpr: f64,
@@ -1244,27 +1281,22 @@ fn attach_resolution_watcher(
     let watcher_cb = Rc::clone(watcher);
     let cb: EventClosure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
         let next_dpr = crate::web::sanitize_dpr(window_scale());
-        let update = metrics.borrow_mut().on_dpr_change(next_dpr);
+        let (update, stale_query) = {
+            let mut m = metrics.borrow_mut();
+            let update = m.on_dpr_change(next_dpr);
+            let stale = if update.is_none() {
+                m.take_stale_resolution_query()
+            } else {
+                None
+            };
+            (update, stale)
+        };
         if let Some((ev, next_query)) = update {
             scale.set(next_dpr);
             queues.borrow_mut().events.push(ev);
-            if let Ok(mut st) = watcher_cb.try_borrow_mut() {
-                if let (Some(old_mql), Some(cb_fn)) = (st.mql.take(), st.callback_fn.as_ref()) {
-                    let old_target: &EventTarget = old_mql.as_ref();
-                    let _ = old_target.remove_event_listener_with_callback("change", cb_fn);
-                }
-                if let (Some(win), Some(cb_fn)) = (web_sys::window(), st.callback_fn.as_ref())
-                    && let Ok(Some(new_mql)) = win.match_media(&next_query)
-                {
-                    let new_target: &EventTarget = new_mql.as_ref();
-                    if new_target
-                        .add_event_listener_with_callback("change", cb_fn)
-                        .is_ok()
-                    {
-                        st.mql = Some(new_mql);
-                    }
-                }
-            }
+            rearm_resolution_watcher(&watcher_cb, &next_query);
+        } else if let Some(next_query) = stale_query {
+            rearm_resolution_watcher(&watcher_cb, &next_query);
         }
     }));
     let cb_fn = cb.as_ref().unchecked_ref::<js_sys::Function>().clone();

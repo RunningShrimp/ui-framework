@@ -897,21 +897,24 @@ fn push_u32_decimal(out: &mut String, mut val: u32) {
 
 /// Tracks canvas CSS size and sanitized DPR for `ResizeObserver` and
 /// `matchMedia('(resolution: ...dppx)')` callbacks (`SPEC-V6-05-R4`, `PG-07`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WebSurfaceMetrics {
     width: u32,
     height: u32,
     dpr: f64,
+    watched_query: String,
 }
 
 impl WebSurfaceMetrics {
     /// Construct initial sanitized surface metrics (width/height clamped to `>= 1`).
     #[must_use]
-    pub const fn new(width: u32, height: u32, raw_dpr: f64) -> Self {
+    pub fn new(width: u32, height: u32, raw_dpr: f64) -> Self {
+        let dpr = sanitize_dpr(raw_dpr);
         Self {
             width: if width == 0 { 1 } else { width },
             height: if height == 0 { 1 } else { height },
-            dpr: sanitize_dpr(raw_dpr),
+            dpr,
+            watched_query: format_resolution_media_query(dpr),
         }
     }
 
@@ -940,6 +943,18 @@ impl WebSurfaceMetrics {
         })
     }
 
+    /// Returns the updated `matchMedia` resolution query if `dpr` drifted ahead of the
+    /// currently armed listener (e.g. when `resize` raced ahead of `matchMedia` `change`).
+    pub fn take_stale_resolution_query(&mut self) -> Option<String> {
+        let next = format_resolution_media_query(self.dpr);
+        if next == self.watched_query {
+            None
+        } else {
+            self.watched_query = next.clone();
+            Some(next)
+        }
+    }
+
     /// Update DPR from `matchMedia('(resolution: ...dppx)')`, emitting
     /// `(ShellEvent::ScaleChanged, next_query)` when DPR changed.
     pub fn on_dpr_change(&mut self, raw_dpr: f64) -> Option<(forma_runtime::ShellEvent, String)> {
@@ -948,12 +963,14 @@ impl WebSurfaceMetrics {
             return None;
         }
         self.dpr = d;
+        let next_query = format_resolution_media_query(d);
+        self.watched_query = next_query.clone();
         Some((
             forma_runtime::ShellEvent::ScaleChanged {
                 id: forma_runtime::WindowId(1),
                 scale_factor: d as f32,
             },
-            format_resolution_media_query(d),
+            next_query,
         ))
     }
 }
@@ -1632,6 +1649,34 @@ mod tests {
                 String::from("(resolution: 2dppx)"),
             ))
         );
+        assert_eq!(metrics.on_dpr_change(2.0), None);
+        assert_eq!(
+            metrics.on_dpr_change(1.5),
+            Some((
+                ShellEvent::ScaleChanged {
+                    id: WindowId(1),
+                    scale_factor: 1.5,
+                },
+                String::from("(resolution: 1.5dppx)"),
+            ))
+        );
+
+        // Race regression: resize updates DPR 1.5 -> 2.0 before matchMedia change arrives.
+        assert_eq!(
+            metrics.on_resize(1024, 600, 2.0),
+            Some(ShellEvent::Resized {
+                id: WindowId(1),
+                width: 1024,
+                height: 600,
+                scale_factor: 2.0,
+            })
+        );
+        assert_eq!(
+            metrics.take_stale_resolution_query(),
+            Some(String::from("(resolution: 2dppx)"))
+        );
+        assert_eq!(metrics.take_stale_resolution_query(), None);
+        // Late matchMedia change for 2.0 emits no duplicate and leaves watcher armed on 2dppx.
         assert_eq!(metrics.on_dpr_change(2.0), None);
         assert_eq!(
             metrics.on_dpr_change(1.5),

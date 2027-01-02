@@ -8994,7 +8994,7 @@ fn glyph_cache_invalidates_on_bidi_and_locale() {
         "falling back to engine locale zh-CN must invalidate ja-JP"
     );
 
-    // Changing engine locale while leaf.locale is None invalidates the cache.
+    // Changing engine locale while leaf.locale is None invalidates the cache and updates TextSpec.locale.
     engine.set_locale("ja-JP");
     engine.tick(&graph, root).unwrap();
     let (h8, m8) = engine.glyph_outline_stats();
@@ -9002,5 +9002,58 @@ fn glyph_cache_invalidates_on_bidi_and_locale() {
         (h8 - h7, m8 - m7),
         (0, 1),
         "engine locale change must invalidate inherited glyph cache"
+    );
+    assert_eq!(
+        engine
+            .editor
+            .glyph_keys
+            .get(node)
+            .map(|k| k.locale.as_str()),
+        Some("ja-JP")
+    );
+
+    // Unnormalizable leaf.locale ("C") resolves identically to engine locale for both TextSpec and GlyphCacheKey.
+    engine.set_locale("zh-CN");
+    engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("zh-CN")),
+    );
+    engine.tick(&graph, root).unwrap();
+    let (h9, m9) = engine.glyph_outline_stats();
+    assert_eq!((h9 - h8, m9 - m8), (0, 1));
+    assert_eq!(
+        engine
+            .editor
+            .glyph_keys
+            .get(node)
+            .map(|k| k.locale.as_str()),
+        Some("zh-CN")
+    );
+    let leaf = engine.scene.leaf_texts.get(node).unwrap();
+    assert_eq!(
+        crate::bridge::text_spec_at_scale(leaf, 1.0, &engine.locale())
+            .locale
+            .as_deref(),
+        Some("zh-CN")
+    );
+    engine.set_leaf_text_bidi(
+        node,
+        forma_layout::LeafTextDirection::Ltr,
+        Some(String::from("C")),
+    );
+    engine.tick(&graph, root).unwrap();
+    let (h10, m10) = engine.glyph_outline_stats();
+    assert_eq!(
+        (h10 - h9, m10 - m9),
+        (1, 0),
+        "Some(\"C\") falls back to engine locale zh-CN identically in TextSpec and GlyphCacheKey"
+    );
+    let leaf_c = engine.scene.leaf_texts.get(node).unwrap();
+    assert_eq!(
+        crate::bridge::text_spec_at_scale(leaf_c, 1.0, &engine.locale())
+            .locale
+            .as_deref(),
+        Some("zh-CN")
     );
 }

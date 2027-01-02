@@ -187,8 +187,15 @@ impl ScaledCpuBackend {
             1.0
         };
         let (pw, ph) = physical_dims(logical_w, logical_h, eff);
+        #[cfg_attr(
+            not(all(feature = "cpu", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut inner = CpuBackend::new(pw, ph);
+        #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+        let _ = forma_platform::apply_display_subpixel_order(&mut inner, None);
         Self {
-            inner: CpuBackend::new(pw, ph),
+            inner,
             dpr: eff,
             scale_x: eff,
             scale_y: eff,
@@ -202,8 +209,15 @@ impl ScaledCpuBackend {
         scale_y: f32,
         dpr: f32,
     ) -> Self {
+        #[cfg_attr(
+            not(all(feature = "cpu", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut inner = CpuBackend::new(physical_w.max(1), physical_h.max(1));
+        #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+        let _ = forma_platform::apply_display_subpixel_order(&mut inner, None);
         Self {
-            inner: CpuBackend::new(physical_w.max(1), physical_h.max(1)),
+            inner,
             dpr,
             scale_x,
             scale_y,

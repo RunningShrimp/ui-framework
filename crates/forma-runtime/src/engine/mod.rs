@@ -2231,7 +2231,8 @@ impl FrameEngine {
             loop {
                 layout_passes += run_layout_passes(|_round| {
                     let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
-                        .with_text_scale(self.visual.adaptive_env.text_scale);
+                        .with_text_scale(self.visual.adaptive_env.text_scale)
+                        .with_locale(&self.locale);
                     if let Err(e) = forma_layout::run_layout_with_text_dpr_dir_overrides(
                         &self.scene.tree,
                         root,

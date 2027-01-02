@@ -20,6 +20,8 @@ pub struct TextBridgeAdapter<'a> {
     texts: &'a NodeTable<LeafText>,
     /// 动态字体倍率(platform-dlp §4.1 轴 4;AX-M17 详设 §2.3),默认 1.0。
     text_scale: f32,
+    /// 宿主引擎回退 locale(POSIX/BCP-47 原文,与 `GlyphCacheKey.locale` 共用归一化出口)。
+    engine_locale: &'a str,
 }
 
 impl<'a> TextBridgeAdapter<'a> {
@@ -29,6 +31,7 @@ impl<'a> TextBridgeAdapter<'a> {
             text,
             texts,
             text_scale: 1.0,
+            engine_locale: "",
         }
     }
 
@@ -36,6 +39,13 @@ impl<'a> TextBridgeAdapter<'a> {
     #[must_use]
     pub fn with_text_scale(mut self, text_scale: f32) -> Self {
         self.text_scale = text_scale;
+        self
+    }
+
+    /// 带宿主引擎回退 locale 组装,保证布局测量与塑形/缓存同源。
+    #[must_use]
+    pub fn with_locale(mut self, engine_locale: &'a str) -> Self {
+        self.engine_locale = engine_locale;
         self
     }
 }
@@ -48,7 +58,7 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
         // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高、对齐、溢出与 DPR 同源),
         // 并带上环境倍率(AX-M17);测量输出除回 DPR 保持 Taffy 始终工作在逻辑 dp。
-        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let spec = text_spec_at_scale(leaf, self.text_scale, self.engine_locale);
         let dpr = effective_scale(leaf.scale_factor);
         let spans = text_spans_at_scale(leaf, self.text_scale);
         let m = self
@@ -62,7 +72,7 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
     /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
-        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let spec = text_spec_at_scale(leaf, self.text_scale, self.engine_locale);
         let dpr = effective_scale(leaf.scale_factor);
         let spans = text_spans_at_scale(leaf, self.text_scale);
         let natural = self
@@ -76,7 +86,7 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     }
 
     fn measure_baseline(&mut self, leaf: &LeafText, available: Option<f32>) -> Option<f32> {
-        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let spec = text_spec_at_scale(leaf, self.text_scale, self.engine_locale);
         let dpr = effective_scale(leaf.scale_factor);
         let spans = text_spans_at_scale(leaf, self.text_scale);
         let m = self
@@ -84,6 +94,16 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
             .measure_spec_rich(&leaf.content, &spec, &spans, available);
         m.first_baseline.map(|bl| bl / dpr)
     }
+}
+
+/// 解析塑形与字形缓存共用的规范 locale(leaf 优先,无法归一化时回退引擎 locale)。
+pub(crate) fn resolve_effective_locale(
+    leaf_locale: Option<&str>,
+    engine_locale: &str,
+) -> Option<String> {
+    leaf_locale
+        .and_then(crate::engine::normalize_posix_locale)
+        .or_else(|| crate::engine::normalize_posix_locale(engine_locale))
 }
 
 /// 生效倍率:有限且 > 0 才采用,否则按 1.0(非法环境值不应把文本量成 0)。
@@ -96,7 +116,11 @@ pub(crate) fn effective_scale(text_scale: f32) -> f32 {
 }
 
 /// 叶子文本 → 完整 [`TextSpec`] 的唯一出口(含对齐/溢出/最大行/斜体/字体族/DPR)。
-pub(crate) fn text_spec_at_scale(leaf: &LeafText, text_scale: f32) -> TextSpec {
+pub(crate) fn text_spec_at_scale(
+    leaf: &LeafText,
+    text_scale: f32,
+    engine_locale: &str,
+) -> TextSpec {
     let scale = effective_scale(text_scale);
     let embedded_noto = matches!(leaf.font_family, LeafFontFamily::EmbeddedNotoSans);
     let font_family = match &leaf.font_family {
@@ -136,7 +160,7 @@ pub(crate) fn text_spec_at_scale(leaf: &LeafText, text_scale: f32) -> TextSpec {
             LeafTextDirection::Ltr => TextDirection::Ltr,
             LeafTextDirection::Rtl => TextDirection::Rtl,
         },
-        locale: leaf.locale.clone(),
+        locale: resolve_effective_locale(leaf.locale.as_deref(), engine_locale),
     }
 }
 
@@ -307,14 +331,17 @@ mod tests {
             let mut item = leaf("x", 14.0, 400);
             item.line_height_px = Some(bad);
             assert_eq!(
-                text_spec_at_scale(&item, 1.0).line_height_px,
+                text_spec_at_scale(&item, 1.0, "").line_height_px,
                 None,
                 "line height {bad}"
             );
         }
         let mut item = leaf("x", 14.0, 400);
         item.line_height_px = Some(30.0);
-        assert_eq!(text_spec_at_scale(&item, 1.0).line_height_px, Some(30.0));
+        assert_eq!(
+            text_spec_at_scale(&item, 1.0, "").line_height_px,
+            Some(30.0)
+        );
     }
 
     // AX-M17 §2.3:倍率同时作用于字号、行高与 span 字号;偏移与字重不变。
@@ -324,7 +351,7 @@ mod tests {
         item.line_height_px = Some(20.0);
         item.spans
             .push(forma_layout::LeafSpan::plain(0, 1, 700, 28.0));
-        let spec = text_spec_at_scale(&item, 1.5);
+        let spec = text_spec_at_scale(&item, 1.5, "");
         assert_eq!(spec.font_size, 21.0);
         assert_eq!(spec.line_height_px, Some(30.0));
         let spans = text_spans_at_scale(&item, 1.5);
@@ -337,7 +364,7 @@ mod tests {
     fn invalid_text_scale_falls_back_to_one() {
         let item = leaf("x", 14.0, 400);
         for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(text_spec_at_scale(&item, bad).font_size, 14.0);
+            assert_eq!(text_spec_at_scale(&item, bad, "").font_size, 14.0);
         }
     }
 
@@ -399,9 +426,24 @@ mod tests {
             let mut item = leaf("مرحبا", 16.0, 400);
             item.direction = leaf_dir;
             item.locale = Some("ar-SA".to_owned());
-            let spec = text_spec_at_scale(&item, 1.0);
+            let spec = text_spec_at_scale(&item, 1.0, "");
             assert_eq!(spec.direction, expected_dir);
             assert_eq!(spec.locale.as_deref(), Some("ar-SA"));
         }
+        let mut fallback_c = leaf("中文", 16.0, 400);
+        fallback_c.locale = Some("C".to_owned());
+        assert_eq!(
+            text_spec_at_scale(&fallback_c, 1.0, "zh_cn")
+                .locale
+                .as_deref(),
+            Some("zh-CN")
+        );
+        let fallback_none = leaf("日本語", 16.0, 400);
+        assert_eq!(
+            text_spec_at_scale(&fallback_none, 1.0, "ja_jp")
+                .locale
+                .as_deref(),
+            Some("ja-JP")
+        );
     }
 }

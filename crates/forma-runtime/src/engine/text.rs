@@ -1106,7 +1106,7 @@ impl FrameEngine {
             if available <= 0.0 {
                 continue;
             }
-            let spec = text_spec_at_scale(leaf, self.visual.adaptive_env.text_scale);
+            let spec = text_spec_at_scale(leaf, self.visual.adaptive_env.text_scale, &self.locale);
             let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
                 spec.scale_factor
             } else {
@@ -1260,18 +1260,14 @@ impl FrameEngine {
             let x = geom.world_rect.x + geom.content_inset.0;
             let y = geom.world_rect.y + geom.content_inset.1;
             let available = geom.content_width;
-            let spec = text_spec_at_scale(leaf, text_scale);
+            let spec = text_spec_at_scale(leaf, text_scale, &self.locale);
             let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
                 spec.scale_factor
             } else {
                 1.0
             };
             let span_specs = text_spans_at_scale(leaf, text_scale);
-            let locale = leaf
-                .locale
-                .as_deref()
-                .and_then(super::normalize_posix_locale)
-                .unwrap_or_else(|| super::normalize_posix_locale(&self.locale).unwrap_or_default());
+            let locale = spec.locale.clone().unwrap_or_default();
             let key = GlyphCacheKey {
                 content: leaf.content.clone(),
                 font_size_bits: leaf.font_size.to_bits(),
@@ -1711,7 +1707,7 @@ impl FrameEngine {
             && let Some(geom) = self.geometry.get(node)
         {
             let text_scale = self.visual.adaptive_env.text_scale;
-            let spec = text_spec_at_scale(&leaf, text_scale);
+            let spec = text_spec_at_scale(&leaf, text_scale, &self.locale);
             let span_specs = text_spans_at_scale(&leaf, text_scale);
             let len = leaf.content.len();
             let current = self.editor.caret.get(node).copied().unwrap_or(0).min(len);
@@ -1748,7 +1744,7 @@ impl FrameEngine {
             };
             let available = geom.content_width;
             let text_scale = self.visual.adaptive_env.text_scale;
-            let spec = text_spec_at_scale(&leaf, text_scale);
+            let spec = text_spec_at_scale(&leaf, text_scale, &self.locale);
             let span_specs = text_spans_at_scale(&leaf, text_scale);
             let len = leaf.content.len();
             let current = self.editor.caret.get(node).copied().unwrap_or(0).min(len);
@@ -1973,7 +1969,7 @@ impl FrameEngine {
         let origin_y = geom.world_rect.y + geom.content_inset.1;
         let available = geom.content_width;
         let text_scale = self.visual.adaptive_env.text_scale;
-        let spec = text_spec_at_scale(&leaf, text_scale);
+        let spec = text_spec_at_scale(&leaf, text_scale, &self.locale);
         let span_specs = text_spans_at_scale(&leaf, text_scale);
         let lines =
             self.text
@@ -2107,7 +2103,7 @@ impl FrameEngine {
             let y = geom.world_rect.y + geom.content_inset.1;
             let available = geom.content_width;
             let text_scale = self.visual.adaptive_env.text_scale;
-            let spec = text_spec_at_scale(&leaf, text_scale);
+            let spec = text_spec_at_scale(&leaf, text_scale, &self.locale);
             let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
                 spec.scale_factor
             } else {
@@ -2166,7 +2162,7 @@ impl FrameEngine {
         let origin_y = geom.world_rect.y + geom.content_inset.1;
         let available = geom.content_width;
         let text_scale = self.visual.adaptive_env.text_scale;
-        let spec = text_spec_at_scale(&leaf, text_scale);
+        let spec = text_spec_at_scale(&leaf, text_scale, &self.locale);
         let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
             spec.scale_factor
         } else {

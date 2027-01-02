@@ -188,23 +188,31 @@ step "graph checks PASS: full_demo=${FULL_CRATES} entries, web_slim=${SLIM_CRATE
 
 WASM_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$REPO_ROOT=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=c"
 RUSTFLAGS="$WASM_RUSTFLAGS" cargo build -p forma-shell-web-demo --example web_slim_probe --no-default-features --features web-slim-probe --profile release-small --target wasm32-unknown-unknown
+RUSTFLAGS="$WASM_RUSTFLAGS" cargo build -p forma-shell-web-demo --example bidi_text_probe --no-default-features --profile release-small --target wasm32-unknown-unknown
 RUSTFLAGS="$WASM_RUSTFLAGS" cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
 
 SLIM_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/examples/web_slim_probe.wasm"
+BIDI_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/examples/bidi_text_probe.wasm"
 FULL_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
 [[ -f "$SLIM_RAW_IN" ]] || die "built web-slim wasm missing: $SLIM_RAW_IN"
+[[ -f "$BIDI_RAW_IN" ]] || die "built bidi_text_probe wasm missing: $BIDI_RAW_IN"
 [[ -f "$FULL_RAW_IN" ]] || die "built full_demo wasm missing: $FULL_RAW_IN"
 
 # ── 2. wasm-bindgen + wasm-opt -O1 + gzip-9 dual budget & JSON report (ADR-026) ──
 step "2/6 wasm-bindgen + wasm-opt -O1 + gzip-9 dual budgets (web-slim <= $TARGET_HEADROOM_GZ_BYTES, full_demo <= $MAX_GZ_BYTES)"
-mkdir -p "$WORK/slim-pkg" "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
+mkdir -p "$WORK/slim-pkg" "$WORK/bidi-pkg" "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/slim-pkg" "$SLIM_RAW_IN"
+"$WASM_BINDGEN" --target web --out-dir "$WORK/bidi-pkg" "$BIDI_RAW_IN"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$FULL_RAW_IN"
 
 SLIM_BG_WASM="$WORK/slim-pkg/web_slim_probe_bg.wasm"
 SLIM_BG_JS="$WORK/slim-pkg/web_slim_probe.js"
 SLIM_OPT_WASM="$WORK/web_slim_probe_opt.wasm"
 run_wasm_opt_o1 "$SLIM_BG_WASM" "$SLIM_OPT_WASM"
+
+BIDI_BG_WASM="$WORK/bidi-pkg/bidi_text_probe_bg.wasm"
+BIDI_OPT_WASM="$WORK/bidi_text_probe_opt.wasm"
+run_wasm_opt_o1 "$BIDI_BG_WASM" "$BIDI_OPT_WASM"
 
 BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
 BG_JS="$WORK/pkg/forma_shell_web_demo.js"
@@ -331,7 +339,7 @@ PY
 jq -e '(.full_demo.total_gz9 | type == "number") and (.web_slim.total_gz9 | type == "number") and .full_demo.total_gz9 <= 1228800 and .web_slim.total_gz9 <= 1192755' "$SIZE_REPORT_PATH" >/dev/null \
   || die "wasm-size-report.json failed AC5 jq gate"
 
-cp "$SLIM_OPT_WASM" "$SLIM_BG_WASM"
+cp "$BIDI_OPT_WASM" "$BIDI_BG_WASM"
 cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
 cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
@@ -688,8 +696,8 @@ try {
   const bidiProbe = await evaluate(
     fontTab.sessionId,
     `(async () => {
-      const mod = await import('./slim-pkg/web_slim_probe.js');
-      await mod.default('./slim-pkg/web_slim_probe_bg.wasm');
+      const mod = await import('./bidi-pkg/bidi_text_probe.js');
+      await mod.default('./bidi-pkg/bidi_text_probe_bg.wasm');
       const fontBytes = new Uint8Array(await (await fetch('./fonts/NotoSans-Regular.ttf')).arrayBuffer());
       return JSON.parse(mod.probe_bidi_text(fontBytes));
     })()`,

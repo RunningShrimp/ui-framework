@@ -21,6 +21,11 @@ path = "examples/web_slim_probe.rs"
 crate-type = ["cdylib"]
 required-features = ["web-slim-probe"]
 
+[[example]]
+name = "bidi_text_probe"
+path = "examples/bidi_text_probe.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
