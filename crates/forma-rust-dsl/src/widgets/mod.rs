@@ -36,6 +36,12 @@ pub(crate) static VIRTUAL_LIST_HEIGHTS_KEY: NodeStateKey<Arc<[f32]>> =
 /// 虚拟化滚动列表钳制后的粘滞表头 Y 偏移键(`VirtualWindowState::sticky_header_y`)。
 pub static VIRTUAL_STICKY_HEADER_Y_KEY: NodeStateKey<f32> =
     NodeStateKey::new("forma.widget.virtual_window.sticky_header_y");
+/// 虚拟化滚动列表粘滞表头目标元数据键 `(header_height, header_node, divider_node)`。
+pub(crate) static VIRTUAL_STICKY_HEADER_TARGET_KEY: NodeStateKey<(
+    f32,
+    Option<forma_kernel::NodeId>,
+    Option<forma_kernel::NodeId>,
+)> = NodeStateKey::new("forma.widget.virtual_window.sticky_header_target");
 
 /// 批量生成 `From<T> for View` 实现(委托至 `T::to_element`)。
 macro_rules! impl_view_from {

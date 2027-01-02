@@ -53,6 +53,7 @@ export const {
   Chip,
   CodeView,
   CollectionView,
+  createVirtualHeightIndex,
   Combobox,
   CommandPalette,
   ConfirmPopover,

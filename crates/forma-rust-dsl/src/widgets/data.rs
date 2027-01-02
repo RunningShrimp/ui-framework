@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use forma_design::{IconId, RecycledSlot, VirtualAnchor, VirtualWindow, VirtualWindowState};
 use forma_kernel::{AxStates, ColorRole, NodeId, Role};
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, LengthPercentageAuto, Position};
 
 use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::Divider;
-use crate::widgets::{Icon, VIRTUAL_STICKY_HEADER_Y_KEY, VIRTUAL_WINDOW_STATE_KEY};
+use crate::widgets::{
+    Icon, VIRTUAL_STICKY_HEADER_TARGET_KEY, VIRTUAL_STICKY_HEADER_Y_KEY, VIRTUAL_WINDOW_STATE_KEY,
+};
 
 /// 持久化虚拟列表内核(`DataTable` 与 `LogViewer` 共用):
 /// 状态存储于 `FrameEngine::state_store_mut()`,卸载时自动逐出。
@@ -79,11 +81,15 @@ impl VirtualList {
         index: usize,
         height: f32,
     ) -> Option<f32> {
-        let st = engine
-            .state_store_mut()
-            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
-        st.record_height(index, height);
-        Some(st.total_height())
+        let total = {
+            let st = engine
+                .state_store_mut()
+                .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+            st.record_height(index, height);
+            st.total_height()
+        };
+        Self::sync_sticky_header(engine, node);
+        Some(total)
     }
 
     /// 读取持久化的钳制粘滞表头内容空间 Y 偏移。
@@ -92,6 +98,128 @@ impl VirtualList {
             .state_store()
             .get(node, &VIRTUAL_STICKY_HEADER_Y_KEY)
             .copied()
+    }
+
+    fn apply_sticky_node_offset(engine: &mut FrameEngine, node: NodeId, offset: Option<f32>) {
+        if engine.tree().parent(node).is_err() {
+            return;
+        }
+        let desired_top = match offset {
+            Some(y) if y.is_finite() && y > 0.0 => LengthPercentageAuto::length(y),
+            _ => LengthPercentageAuto::auto(),
+        };
+        let desired_z = offset.map(|_| 1_i16);
+        let needs_style = engine
+            .style(node)
+            .is_none_or(|s| s.position != Position::Relative || s.inset.top != desired_top);
+        if needs_style {
+            let _ = engine.set_style_mut(node, |s| {
+                s.position = Position::Relative;
+                s.inset.top = desired_top;
+            });
+        }
+        engine.set_z_index(node, desired_z);
+    }
+
+    /// 写入或清除粘滞表头 Y 偏移,并将位移与层级同步到直属 `header`/`header-divider` 子节点。
+    pub(crate) fn set_sticky_header(
+        engine: &mut FrameEngine,
+        node: NodeId,
+        header_height: Option<f32>,
+        header_node: Option<NodeId>,
+        divider_node: Option<NodeId>,
+        clamped: Option<f32>,
+    ) {
+        let prev = engine
+            .state_store()
+            .get(node, &VIRTUAL_STICKY_HEADER_TARGET_KEY)
+            .copied();
+        if let (Some(h), Some(y)) = (header_height, clamped) {
+            let safe_y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+            if let Some((_, prev_h, prev_d)) = prev {
+                if let Some(old) = prev_h
+                    && Some(old) != header_node
+                {
+                    Self::apply_sticky_node_offset(engine, old, None);
+                }
+                if let Some(old) = prev_d
+                    && Some(old) != divider_node
+                {
+                    Self::apply_sticky_node_offset(engine, old, None);
+                }
+            }
+            if let Ok(slot) = engine.state_store_mut().get_or_insert_with(
+                node,
+                &VIRTUAL_STICKY_HEADER_Y_KEY,
+                || safe_y,
+            ) {
+                *slot = safe_y;
+            }
+            if let Ok(target) = engine.state_store_mut().get_or_insert_with(
+                node,
+                &VIRTUAL_STICKY_HEADER_TARGET_KEY,
+                || (h, header_node, divider_node),
+            ) {
+                *target = (h, header_node, divider_node);
+            }
+            if let Some(hn) = header_node {
+                Self::apply_sticky_node_offset(engine, hn, Some(safe_y));
+            }
+            if let Some(dn) = divider_node {
+                Self::apply_sticky_node_offset(engine, dn, Some(safe_y));
+            }
+        } else {
+            if let Some((_, prev_h, prev_d)) = prev {
+                if let Some(old) = prev_h {
+                    Self::apply_sticky_node_offset(engine, old, None);
+                }
+                if let Some(old) = prev_d {
+                    Self::apply_sticky_node_offset(engine, old, None);
+                }
+            }
+            if let Some(hn) = header_node {
+                Self::apply_sticky_node_offset(engine, hn, None);
+            }
+            if let Some(dn) = divider_node {
+                Self::apply_sticky_node_offset(engine, dn, None);
+            }
+            engine
+                .state_store_mut()
+                .remove(node, &VIRTUAL_STICKY_HEADER_Y_KEY);
+            engine
+                .state_store_mut()
+                .remove(node, &VIRTUAL_STICKY_HEADER_TARGET_KEY);
+        }
+    }
+
+    /// 在运行时直接滚动、改高或变长后,按缓存的表头元数据重算钳制 Y 并同步布局偏移。
+    pub(crate) fn sync_sticky_header(engine: &mut FrameEngine, node: NodeId) {
+        let Some((header_h, header_node, divider_node)) = engine
+            .state_store()
+            .get(node, &VIRTUAL_STICKY_HEADER_TARGET_KEY)
+            .copied()
+        else {
+            return;
+        };
+        let clamped = engine
+            .state_store()
+            .get(node, &VIRTUAL_WINDOW_STATE_KEY)
+            .and_then(|st| st.sticky_header_y(0, None, header_h))
+            .filter(|y| y.is_finite())
+            .map_or(0.0, |y| y.max(0.0));
+        if let Ok(slot) =
+            engine
+                .state_store_mut()
+                .get_or_insert_with(node, &VIRTUAL_STICKY_HEADER_Y_KEY, || clamped)
+        {
+            *slot = clamped;
+        }
+        if let Some(hn) = header_node {
+            Self::apply_sticky_node_offset(engine, hn, Some(clamped));
+        }
+        if let Some(dn) = divider_node {
+            Self::apply_sticky_node_offset(engine, dn, Some(clamped));
+        }
     }
 
     /// 先清理 `active_slots` 与 `free_slots` 中已被释放的 `NodeId`,再执行槽位协调。
@@ -150,7 +278,7 @@ impl VirtualList {
 
     /// 将持久化虚拟列表滚动到底部并恢复贴底粘滞(`BottomSticky`)。
     pub(crate) fn scroll_to_bottom(engine: &mut FrameEngine, node: NodeId) -> bool {
-        if let Some(st) = engine
+        let updated = if let Some(st) = engine
             .state_store_mut()
             .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)
         {
@@ -158,16 +286,24 @@ impl VirtualList {
             true
         } else {
             false
+        };
+        if updated {
+            Self::sync_sticky_header(engine, node);
         }
+        updated
     }
 
     /// 按增量调整持久化虚拟列表滚动偏移(dp)。
     pub(crate) fn scroll_by(engine: &mut FrameEngine, node: NodeId, dy: f32) -> Option<f32> {
-        let st = engine
-            .state_store_mut()
-            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
-        st.set_scroll_offset(st.scroll_offset() + dy);
-        Some(st.scroll_offset())
+        let next = {
+            let st = engine
+                .state_store_mut()
+                .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+            st.set_scroll_offset(st.scroll_offset() + dy);
+            st.scroll_offset()
+        };
+        Self::sync_sticky_header(engine, node);
+        Some(next)
     }
 
     /// 更新持久化虚拟列表总行数(`BottomSticky` 且贴底时自动滚动至新底部)。
@@ -176,11 +312,15 @@ impl VirtualList {
         node: NodeId,
         count: usize,
     ) -> Option<bool> {
-        let st = engine
-            .state_store_mut()
-            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
-        st.set_item_count(count);
-        Some(st.is_stuck_to_bottom())
+        let stuck = {
+            let st = engine
+                .state_store_mut()
+                .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+            st.set_item_count(count);
+            st.is_stuck_to_bottom()
+        };
+        Self::sync_sticky_header(engine, node);
+        Some(stuck)
     }
 }
 
@@ -946,6 +1086,145 @@ mod tests {
                 .abs()
                 < 0.01
         );
+        unmount(&mut engine, mounted).unwrap();
+        assert_eq!(engine.table_counts().state_store_entries, 0);
+    }
+
+    #[test]
+    fn sticky_header_offset_applied() {
+        use crate::mount::{unmount, update};
+        use crate::widgets::VIRTUAL_STICKY_HEADER_Y_KEY;
+        use forma_design::clamp_sticky_header_y;
+        use forma_kernel::ReactiveGraph;
+        let row_h = 28.0_f32;
+        let heights = vec![24.0, 48.0, 36.0, 60.0, 44.0, 52.0, 40.0, 56.0];
+        let total: f32 = heights.iter().sum();
+        let viewport_h = 96.0_f32;
+        let rows: Vec<Vec<String>> = (0..heights.len())
+            .map(|i| vec![format!("Row {i}")])
+            .collect();
+        let build = |sticky: bool, offset: f32| -> View {
+            DataTable::new("StickyTable", ["Name"], rows.clone())
+                .compact(true)
+                .sticky_header(sticky)
+                .row_heights(heights.clone())
+                .viewport_height(viewport_h)
+                .scroll_offset(offset)
+                .into()
+        };
+        let graph = ReactiveGraph::new();
+
+        // 1. Direct mount across valid & boundary scroll offsets.
+        for offset in [
+            0.0_f32,
+            120.0,
+            total - viewport_h,
+            999_999.0,
+            -50.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            let mut engine = FrameEngine::new(Size {
+                width: 480.0,
+                height: 320.0,
+            });
+            let mounted = mount(&mut engine, None, &build(true, offset)).unwrap();
+            engine.tick(&graph, mounted.root).unwrap();
+            let grid = mounted.root;
+            let children = engine.tree().children(grid).unwrap();
+            let header = children
+                .iter()
+                .copied()
+                .find(|&n| mounted.key_of_node(n) == Some("header"))
+                .expect("header child");
+            let divider = children
+                .iter()
+                .copied()
+                .find(|&n| mounted.key_of_node(n) == Some("header-divider"))
+                .expect("header-divider child");
+            let st = engine
+                .state_store()
+                .get(grid, &VIRTUAL_WINDOW_STATE_KEY)
+                .unwrap();
+            let expected = clamp_sticky_header_y(0.0, st.scroll_offset(), total, row_h);
+            let stored = DataTable::sticky_header_offset(&engine, grid).unwrap();
+            assert!((stored - expected).abs() < 0.01, "offset={offset}");
+            assert!(stored.is_finite());
+
+            let border_top = engine.cache().final_layout(grid).unwrap().border.top;
+            let header_y = engine.cache().final_layout(header).unwrap().location.y;
+            let divider_y = engine.cache().final_layout(divider).unwrap().location.y;
+            assert!(
+                (header_y - (border_top + stored)).abs() < 0.01,
+                "offset={offset}: expected header_y={}, got {header_y}",
+                border_top + stored
+            );
+            assert!(
+                (divider_y - (border_top + row_h + stored)).abs() < 0.01,
+                "offset={offset}: expected divider_y={}, got {divider_y}",
+                border_top + row_h + stored
+            );
+            assert_eq!(engine.z_index(header), Some(1));
+            assert_eq!(engine.z_index(divider), Some(1));
+            unmount(&mut engine, mounted).unwrap();
+            assert_eq!(engine.table_counts().state_store_entries, 0);
+        }
+
+        // 2. Live scroll_by (without update), update(), and disabling sticky_header.
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let mut mounted = mount(&mut engine, None, &build(true, 0.0)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+        let grid = mounted.root;
+        let children = engine.tree().children(grid).unwrap();
+        let header = children
+            .iter()
+            .copied()
+            .find(|&n| mounted.key_of_node(n) == Some("header"))
+            .unwrap();
+        let border_top = engine.cache().final_layout(grid).unwrap().border.top;
+        assert!(
+            (engine.cache().final_layout(header).unwrap().location.y - border_top).abs() < 0.01
+        );
+
+        DataTable::scroll_by(&mut engine, grid, 120.0);
+        engine.tick(&graph, mounted.root).unwrap();
+        assert_eq!(DataTable::sticky_header_offset(&engine, grid), Some(120.0));
+        assert!(
+            (engine.cache().final_layout(header).unwrap().location.y - (border_top + 120.0)).abs()
+                < 0.01
+        );
+
+        DataTable::scroll_by(&mut engine, grid, 5000.0);
+        update(&mut engine, &mut mounted, &build(true, 0.0)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+        let max_scroll = total - viewport_h;
+        assert!(
+            (DataTable::sticky_header_offset(&engine, grid).unwrap() - max_scroll).abs() < 0.01
+        );
+        assert!(
+            (engine.cache().final_layout(header).unwrap().location.y - (border_top + max_scroll))
+                .abs()
+                < 0.01
+        );
+
+        // Turning sticky_header off clears VIRTUAL_STICKY_HEADER_Y_KEY, offset, and z_index.
+        update(&mut engine, &mut mounted, &build(false, 0.0)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+        assert_eq!(
+            engine
+                .state_store()
+                .get(grid, &VIRTUAL_STICKY_HEADER_Y_KEY)
+                .copied(),
+            None
+        );
+        assert!(
+            (engine.cache().final_layout(header).unwrap().location.y - border_top).abs() < 0.01
+        );
+        assert_eq!(engine.z_index(header), None);
+
         unmount(&mut engine, mounted).unwrap();
         assert_eq!(engine.table_counts().state_store_entries, 0);
     }

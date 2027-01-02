@@ -523,7 +523,7 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value" | "on
   lineDiagnostics?: ReadonlyArray<readonly [number, ColorInput | string]>;
   viewportHeight?: number;
   rowHeight?: number;
-  rowHeights?: ReadonlyArray<number>;
+  rowHeights?: ReadonlyArray<number> | VirtualHeightIndex;
   overscan?: number;
   sortCol?: readonly [number, boolean] | null;
   selectedRows?: ReadonlyArray<number> | ReadonlySet<number>;
@@ -593,13 +593,29 @@ export interface IconProps extends VNodeProps {
   customPaint?: SceneItem[] | number | { kind: "Static"; items: SceneItem[] } | { kind: "DynamicRef"; callback: number };
 }
 
+export interface VirtualHeightIndex {
+  readonly length: number;
+  readonly buildCount: number;
+  readonly defaultHeight: number;
+  heightAt(index: number): number;
+  offsetOf(index: number): number;
+  totalHeight(total?: number): number;
+  findOffset(y: number, total?: number): number;
+  findOffsetStrict(y: number, total?: number): number;
+  update(index: number, height: number): void;
+  rebuild(nextHeights?: ReadonlyArray<number>): void;
+}
+
 export interface CollectionViewProps extends VNodeProps {
   total: number;
   height?: number;
   rowHeight?: number;
+  rowHeights?: ReadonlyArray<number> | VirtualHeightIndex;
   scrollOffset?: number;
   overscan?: number;
 }
+
+export function createVirtualHeightIndex(rowHeights?: ReadonlyArray<number>, defaultHeight?: number): VirtualHeightIndex;
 
 export function Accordion(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function AdaptiveShell(props?: WidgetProps, ...children: VNodeChild[]): VNode;

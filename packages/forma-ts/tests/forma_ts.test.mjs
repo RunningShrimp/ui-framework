@@ -1549,3 +1549,152 @@ test("layout_nav_and_tree_widgets_cover_structure_recursion_and_guards", () => {
   const flexOp = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Flex);
   assert.equal(flexOp.wrap, true);
 });
+
+test("datatable_and_logviewer_emit_variable_row_heights_clamp_invalid_and_cache_index", () => {
+  assert.equal(typeof FormaTS.createVirtualHeightIndex, "function");
+
+  // Exact per-row variable heights in DataTable and LogViewer.
+  const rowHeights = [24, 48, 36];
+  const dt = FormaTS.DataTable({
+    name: "VarTable",
+    columns: ["Item"],
+    rows: [["A"], ["B"], ["C"]],
+    viewportHeight: 160,
+    rowHeights,
+    overscan: 0,
+  });
+  assert.deepEqual(
+    [0, 1, 2].map((i) => findVNode(dt, (n) => n.props && n.props.key === `r-${i}`).props.height),
+    [24, 48, 36]
+  );
+
+  const lvEntries = [
+    { id: "log-0", level: "INFO", message: "first" },
+    { id: "log-1", level: "WARN", message: "second" },
+    { id: "log-2", level: "ERROR", message: "third" },
+  ];
+  const lv = FormaTS.LogViewer({
+    name: "VarLogs",
+    entries: lvEntries,
+    viewportHeight: 160,
+    rowHeight: 24,
+    rowHeights,
+    stickyBottom: false,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.deepEqual(
+    [0, 1, 2].map((i) => findVNode(lv, (n) => n.props && n.props.key === `log-${i}`).props.height),
+    [24, 48, 36]
+  );
+
+  // Filtered LogViewer preserves original entry heights (rows 1 and 2 -> 48, 36).
+  const lvFiltered = FormaTS.LogViewer({
+    name: "FilteredVarLogs",
+    entries: lvEntries,
+    minLevel: "WARN",
+    viewportHeight: 160,
+    rowHeight: 24,
+    rowHeights,
+    stickyBottom: false,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.equal(findVNode(lvFiltered, (n) => n.props && n.props.key === "log-0"), null);
+  assert.deepEqual(
+    [1, 2].map((i) => findVNode(lvFiltered, (n) => n.props && n.props.key === `log-${i}`).props.height),
+    [48, 36]
+  );
+
+  // Review Focus #2: 0, NaN, negative, and Infinity heights + scroll beyond total height clamp safely.
+  const badHeights = [24, 0, -12, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 36];
+  const badRows = badHeights.map((_, i) => [`Row ${i}`]);
+  const badEntries = badHeights.map((_, i) => ({ id: `b-${i}`, level: "INFO", message: `m-${i}` }));
+  for (const scrollOffset of [-50, 0, 120, 999999, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const dtBad = FormaTS.DataTable({
+      name: "BadDT",
+      columns: ["Name"],
+      rows: badRows,
+      rowHeight: 30,
+      rowHeights: badHeights,
+      viewportHeight: 90,
+      scrollOffset,
+      overscan: 0,
+    });
+    const spacersAndRows = collectVNodes(
+      dtBad,
+      (n) => n.props && (/^r-\d+$/.test(String(n.props.key)) || String(n.props.key).startsWith("__spacer_"))
+    );
+    assert.ok(spacersAndRows.length > 0);
+    for (const node of spacersAndRows) {
+      assert.ok(Number.isFinite(node.props.height) && node.props.height >= 0, `bad DT height on ${node.props.key}: ${node.props.height}`);
+    }
+
+    const lvBad = FormaTS.LogViewer({
+      name: "BadLV",
+      entries: badEntries,
+      rowHeight: 20,
+      rowHeights: badHeights,
+      viewportHeight: 60,
+      scrollOffset,
+      stickyBottom: false,
+      overscan: 0,
+    });
+    const lvNodes = collectVNodes(
+      lvBad,
+      (n) => n.props && (/^b-\d+$/.test(String(n.props.key)) || String(n.props.key).startsWith("__spacer_"))
+    );
+    assert.ok(lvNodes.length > 0);
+    for (const node of lvNodes) {
+      assert.ok(Number.isFinite(node.props.height) && node.props.height >= 0, `bad LV height on ${node.props.key}: ${node.props.height}`);
+    }
+  }
+
+  // Standalone createVirtualHeightIndex caches prefix sums across scroll ticks and supports O(log N) update.
+  const manyHeights = Array.from({ length: 200 }, (_, i) => (i % 3 === 0 ? 24 : i % 3 === 1 ? 48 : 36));
+  const manyRows = manyHeights.map((_, i) => [`R${i}`]);
+  const index = FormaTS.createVirtualHeightIndex(manyHeights, 36);
+  assert.equal(index.buildCount, 1);
+  assert.equal(index.offsetOf(0), 0);
+  assert.equal(index.offsetOf(3), 24 + 48 + 36);
+  assert.equal(index.findOffset(24, 200), 1);
+  assert.equal(index.findOffset(72, 200), 2);
+  for (let tick = 0; tick < 20; tick += 1) {
+    const view = FormaTS.DataTable({
+      name: "CachedDT",
+      columns: ["K"],
+      rows: manyRows,
+      rowHeight: 36,
+      rowHeights: index,
+      viewportHeight: 120,
+      scrollOffset: tick * 90,
+      overscan: 1,
+    });
+    assert.ok(findVNode(view, (n) => n.props && n.props.key === "dt-rows"));
+  }
+  assert.equal(index.buildCount, 1, "scroll ticks must reuse cached Fenwick/prefix index without O(N) rebuild");
+
+  // Point update mutates Fenwick tree in O(log N) without rebuilding, and DataTable reflects new height.
+  const prevTotal = index.totalHeight();
+  index.update(1, 80);
+  assert.equal(index.buildCount, 1);
+  assert.equal(index.heightAt(1), 80);
+  assert.equal(index.totalHeight(), prevTotal + 32);
+  const updatedDt = FormaTS.DataTable({
+    name: "UpdatedDT",
+    columns: ["K"],
+    rows: manyRows,
+    rowHeight: 36,
+    rowHeights: index,
+    viewportHeight: 120,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.equal(findVNode(updatedDt, (n) => n.props && n.props.key === "r-1").props.height, 80);
+
+  // Zero-default standalone index handles 0/NaN/negative safely without infinite loops or NaN.
+  const zeroIdx = FormaTS.createVirtualHeightIndex([0, Number.NaN, -5]);
+  assert.equal(zeroIdx.totalHeight(), 0);
+  assert.equal(zeroIdx.findOffset(10, 3), 2);
+  assert.equal(zeroIdx.findOffsetStrict(10, 3), 2);
+});

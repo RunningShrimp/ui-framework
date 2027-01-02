@@ -2705,6 +2705,152 @@
   }
 
   // Shared internal helpers for virtualized lists, calendars, tracks, and steppers.
+  const virtualHeightIndexCache = new WeakMap();
+
+  function isVirtualHeightIndex(value) {
+    return Boolean(value && value.__formaVirtualHeightIndex === true);
+  }
+
+  // Cached Fenwick tree index for variable row heights (O(log N) prefix sum, update, and seek).
+  // Plain arrays are cached by reference + length + defaultHeight in a WeakMap; call .update()
+  // on an index returned by createVirtualHeightIndex for in-place O(log N) height updates.
+  function createVirtualHeightIndex(rowHeights, defaultHeight) {
+    const fallback = Number.isFinite(defaultHeight) && defaultHeight > 0 ? defaultHeight : 0;
+    let values = [];
+    let tree = [0];
+    let buildCount = 0;
+
+    function sanitize(raw) {
+      return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+    }
+
+    function rebuildFrom(source) {
+      const len = Array.isArray(source) ? source.length : 0;
+      values = new Array(len);
+      tree = new Array(len + 1);
+      tree[0] = 0;
+      for (let i = 0; i < len; i += 1) {
+        const hVal = sanitize(source[i]);
+        values[i] = hVal;
+        tree[i + 1] = hVal;
+      }
+      for (let i = 1; i <= len; i += 1) {
+        const parent = i + (i & -i);
+        if (parent <= len) tree[parent] += tree[i];
+      }
+      buildCount += 1;
+    }
+
+    function fenwickPrefix(count) {
+      const n = values.length;
+      if (count <= 0) return 0;
+      const clamped = Math.min(count, n);
+      let sum = 0;
+      for (let i = clamped; i > 0; i -= i & -i) {
+        sum += tree[i];
+      }
+      if (count > n) {
+        sum += (count - n) * fallback;
+      }
+      return Math.max(0, sum);
+    }
+
+    function findOffsetWith(y, total, inclusive) {
+      const safeTotal = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : values.length;
+      if (safeTotal <= 0 || !Number.isFinite(y)) {
+        return y === Infinity && safeTotal > 0 ? safeTotal - 1 : 0;
+      }
+      if (y <= 0) return 0;
+      const n = values.length;
+      if (n === 0) {
+        if (fallback <= 0) return 0;
+        const idx = inclusive ? Math.floor(y / fallback) : Math.floor((y - 1e-9) / fallback);
+        return Math.max(0, Math.min(safeTotal - 1, idx));
+      }
+      let pos = 0;
+      let sum = 0;
+      let bit = 1;
+      while (bit * 2 <= n) bit *= 2;
+      while (bit > 0) {
+        const next = pos + bit;
+        if (next <= n) {
+          const candidate = sum + tree[next];
+          if (inclusive ? candidate <= y : candidate < y) {
+            pos = next;
+            sum = candidate;
+          }
+        }
+        bit = Math.floor(bit / 2);
+      }
+      if (pos < n) {
+        return Math.min(pos, safeTotal - 1);
+      }
+      if (safeTotal <= n || fallback <= 0) {
+        return safeTotal - 1;
+      }
+      const rem = Math.max(0, y - sum);
+      const extra = inclusive ? Math.floor(rem / fallback) : Math.ceil(rem / fallback) - 1;
+      return Math.max(n, Math.min(safeTotal - 1, n + Math.max(0, extra)));
+    }
+
+    rebuildFrom(rowHeights);
+
+    return {
+      __formaVirtualHeightIndex: true,
+      get length() { return values.length; },
+      get buildCount() { return buildCount; },
+      get defaultHeight() { return fallback; },
+      heightAt(index) {
+        if (!Number.isFinite(index) || index < 0) return fallback;
+        const i = Math.floor(index);
+        return i < values.length ? values[i] : fallback;
+      },
+      offsetOf(index) {
+        if (!Number.isFinite(index) || index <= 0) return 0;
+        return fenwickPrefix(Math.floor(index));
+      },
+      totalHeight(total) {
+        if (total === undefined) return fenwickPrefix(values.length);
+        const safeTotal = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
+        return fenwickPrefix(safeTotal);
+      },
+      findOffset(y, total) {
+        return findOffsetWith(y, total, true);
+      },
+      findOffsetStrict(y, total) {
+        return findOffsetWith(y, total, false);
+      },
+      update(index, height) {
+        if (!Number.isFinite(index) || index < 0) return;
+        const i = Math.floor(index);
+        if (i >= values.length) return;
+        const next = sanitize(height);
+        const delta = next - values[i];
+        if (delta === 0) return;
+        values[i] = next;
+        for (let k = i + 1; k <= values.length; k += k & -k) {
+          tree[k] += delta;
+        }
+      },
+      rebuild(nextHeights) {
+        rebuildFrom(nextHeights);
+      },
+    };
+  }
+
+  function getOrCreateVirtualHeightIndex(rowHeights, defaultHeight) {
+    if (isVirtualHeightIndex(rowHeights)) return rowHeights;
+    if (!Array.isArray(rowHeights) || rowHeights.length === 0) return null;
+    const safeDefault = Number.isFinite(defaultHeight) && defaultHeight > 0 ? defaultHeight : 0;
+    const cached = virtualHeightIndexCache.get(rowHeights);
+    if (cached && cached.defaultHeight === safeDefault && cached.length === rowHeights.length) {
+      return cached;
+    }
+    const created = createVirtualHeightIndex(rowHeights, safeDefault);
+    virtualHeightIndexCache.set(rowHeights, created);
+    return created;
+  }
+
   function computeVirtualWindow(total, rowHeight, viewportHeight, scrollOffset, overscan, stickyBottom, rowHeights) {
     const safeTotal = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
     const safeRowH = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : 0;
@@ -2722,18 +2868,8 @@
       };
     }
 
-    let totalHeight = safeTotal * safeRowH;
-    let prefix = null;
-    if (Array.isArray(rowHeights) && rowHeights.length > 0) {
-      prefix = new Array(safeTotal + 1);
-      prefix[0] = 0;
-      for (let i = 0; i < safeTotal; i += 1) {
-        const hVal = rowHeights[i];
-        const sanitized = Number.isFinite(hVal) && hVal > 0 ? hVal : safeRowH;
-        prefix[i + 1] = prefix[i] + sanitized;
-      }
-      totalHeight = prefix[safeTotal];
-    }
+    const heightIndex = getOrCreateVirtualHeightIndex(rowHeights, safeRowH);
+    const totalHeight = heightIndex ? heightIndex.totalHeight(safeTotal) : safeTotal * safeRowH;
 
     const maxScroll = Math.max(0, totalHeight - safeViewH);
     const hasExplicitOffset = Number.isFinite(scrollOffset);
@@ -2747,23 +2883,15 @@
     let end;
     let topPx;
     let bottomPx;
-    if (prefix) {
-      let lo = 0;
-      let hi = safeTotal;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (prefix[mid + 1] <= effectiveOffset) lo = mid + 1;
-        else hi = mid;
-      }
-      first = Math.max(0, lo - safeOver);
-      let visEnd = lo;
+    if (heightIndex) {
+      const firstVis = heightIndex.findOffset(effectiveOffset, safeTotal);
       const limitY = effectiveOffset + safeViewH;
-      while (visEnd < safeTotal && prefix[visEnd] < limitY) {
-        visEnd += 1;
-      }
+      const visLast = limitY <= 0 ? firstVis : heightIndex.findOffsetStrict(limitY, safeTotal);
+      const visEnd = Math.min(safeTotal, Math.max(firstVis, visLast + 1));
+      first = Math.max(0, firstVis - safeOver);
       end = Math.min(safeTotal, visEnd + safeOver);
-      topPx = prefix[first];
-      bottomPx = Math.max(0, totalHeight - prefix[end]);
+      topPx = heightIndex.offsetOf(first);
+      bottomPx = Math.max(0, totalHeight - heightIndex.offsetOf(end));
     } else {
       const visibleStart = Math.floor(effectiveOffset / safeRowH);
       const visibleCount = Math.ceil(safeViewH / safeRowH);
@@ -3516,9 +3644,10 @@
     const compact = Boolean(p.compact);
     const pad = compact ? 4 : 8;
     const rowH = Number.isFinite(p.rowHeight) && p.rowHeight > 0 ? p.rowHeight : (compact ? 28 : 36);
+    const heightIndex = getOrCreateVirtualHeightIndex(p.rowHeights, rowH);
     const viewportH = Number.isFinite(p.viewportHeight) && p.viewportHeight > 0
       ? p.viewportHeight
-      : Math.max(rowH, rows.length * rowH);
+      : Math.max(rowH, heightIndex ? heightIndex.totalHeight(rows.length) : rows.length * rowH);
     const hasSelection = p.selectedRows != null;
     const selectedSet = new Set();
     if (p.selectedRows instanceof Set) {
@@ -3585,7 +3714,7 @@
         p.scrollOffset,
         p.overscan,
         false,
-        p.rowHeights
+        heightIndex
       );
       const rowKids = [];
       if (win.topPx > 0) {
@@ -3614,7 +3743,7 @@
             role: "ListItem",
             name: "Row " + (r + 1),
             gap: pad,
-            height: rowH,
+            height: heightIndex ? heightIndex.heightAt(r) : rowH,
             align: "center",
             selected: isSelected,
             background: r % 2 === 1 ? "Surface" : undefined,
@@ -3924,12 +4053,25 @@
         const hay = (ts + " " + sev.label + " " + src + " " + msg).toLowerCase();
         if (hay.indexOf(q) < 0) continue;
       }
-      filtered.push({ id: item.id != null ? String(item.id) : ("log-" + i), ts, sev, src, msg });
+      filtered.push({ origIndex: i, id: item.id != null ? String(item.id) : ("log-" + i), ts, sev, src, msg });
     }
 
     const rowH = Number.isFinite(p.rowHeight) && p.rowHeight > 0 ? p.rowHeight : 24;
     const viewportH = Number.isFinite(p.viewportHeight) && p.viewportHeight > 0 ? p.viewportHeight : 180;
     const stickyBottom = p.stickyBottom !== undefined ? Boolean(p.stickyBottom) : true;
+    const sourceHeightIndex = getOrCreateVirtualHeightIndex(p.rowHeights, rowH);
+    let heightIndex = null;
+    if (sourceHeightIndex) {
+      if (filtered.length === entries.length) {
+        heightIndex = sourceHeightIndex;
+      } else {
+        const filteredHeights = new Array(filtered.length);
+        for (let fi = 0; fi < filtered.length; fi += 1) {
+          filteredHeights[fi] = sourceHeightIndex.heightAt(filtered[fi].origIndex);
+        }
+        heightIndex = getOrCreateVirtualHeightIndex(filteredHeights, rowH);
+      }
+    }
     const win = computeVirtualWindow(
       filtered.length,
       rowH,
@@ -3937,7 +4079,7 @@
       p.scrollOffset,
       p.overscan,
       stickyBottom,
-      p.rowHeights
+      heightIndex
     );
     const tailActive = stickyBottom && win.atBottom;
 
@@ -3982,7 +4124,7 @@
           name: entry.sev.label + " " + entry.msg,
           align: "center",
           gap: 6,
-          height: rowH,
+          height: heightIndex ? heightIndex.heightAt(i) : rowH,
         }, rowKids));
       }
       if (win.bottomPx > 0) {
@@ -5110,6 +5252,7 @@
     Chip,
     CodeView,
     CollectionView,
+    createVirtualHeightIndex,
     Combobox,
     CommandPalette,
     ConfirmPopover,

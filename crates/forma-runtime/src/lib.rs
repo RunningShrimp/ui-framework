@@ -59,7 +59,7 @@ pub use forma_design::{
     SafeAreaInsets, SpringSpec, Springs, Theme, ThemeAppearance, ThemeProvider,
 };
 pub use forma_kernel::{FoldPosture, FoldState, RenderBackend};
-pub use forma_layout::{LeafSpan, LeafTextDirection, Point, Size};
+pub use forma_layout::{LeafSpan, LeafTextDirection, LengthPercentageAuto, Point, Position, Size};
 pub use forma_text::GlyphRenderConfig;
 pub use headless::HeadlessShell;
 pub use hitl::{

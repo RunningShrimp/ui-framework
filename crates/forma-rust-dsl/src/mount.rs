@@ -1291,34 +1291,41 @@ fn apply_post_batch(
                     }
                     (win, sticky)
                 };
-                if let Some(clamped) = clamped_sticky
-                    && let Ok(slot) = engine.state_store_mut().get_or_insert_with(
-                        node,
-                        &crate::widgets::VIRTUAL_STICKY_HEADER_Y_KEY,
-                        || clamped,
-                    )
-                {
-                    *slot = clamped;
-                }
                 // Scoped lookup strictly within direct children of `node` filtered by `node_keys`.
                 let mut child_row_nodes: Vec<(usize, NodeId)> = Vec::new();
+                let mut header_node: Option<NodeId> = None;
+                let mut divider_node: Option<NodeId> = None;
                 if let Ok(children) = engine.tree().children(node) {
                     for child in children {
-                        if let Some(key) = node_keys.get(pack_node_ord(child))
-                            && let Some(idx) = key
+                        if let Some(key) = node_keys.get(pack_node_ord(child)) {
+                            if key == "header" {
+                                header_node = Some(child);
+                            } else if key == "header-divider" {
+                                divider_node = Some(child);
+                            } else if let Some(idx) = key
                                 .strip_prefix("row-")
                                 .or_else(|| key.strip_prefix("log-"))
                                 .and_then(|s| s.parse::<usize>().ok())
-                        {
-                            if let Some(entry) = child_row_nodes.iter_mut().find(|(k, _)| *k == idx)
                             {
-                                entry.1 = child;
-                            } else {
-                                child_row_nodes.push((idx, child));
+                                if let Some(entry) =
+                                    child_row_nodes.iter_mut().find(|(k, _)| *k == idx)
+                                {
+                                    entry.1 = child;
+                                } else {
+                                    child_row_nodes.push((idx, child));
+                                }
                             }
                         }
                     }
                 }
+                crate::widgets::data::VirtualList::set_sticky_header(
+                    engine,
+                    node,
+                    sticky_header_height,
+                    header_node,
+                    divider_node,
+                    clamped_sticky,
+                );
                 let mut live_child_set = U64Set::default();
                 for &(_, child) in &child_row_nodes {
                     live_child_set.insert(pack_node_ord(child));

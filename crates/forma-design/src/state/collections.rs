@@ -828,13 +828,33 @@ impl VirtualWindowState {
             Some(idx) => self.offset_of_f64(idx.min(self.item_count)),
             None => self.total_height_f64(),
         };
+        let safe_section = if section_y.is_finite() {
+            section_y
+        } else {
+            0.0
+        };
+        let safe_next = if next_section_y.is_finite() {
+            next_section_y
+        } else {
+            safe_section
+        };
         let safe_h = if header_height.is_finite() {
             f64::from(header_height).max(0.0)
         } else {
             0.0
         };
-        let max_y = (next_section_y - safe_h).max(section_y);
-        Some(f64::from(self.scroll_offset).clamp(section_y, max_y) as f32)
+        let safe_scroll = if self.scroll_offset.is_nan() {
+            safe_section
+        } else {
+            f64::from(self.scroll_offset)
+        };
+        let max_y = (safe_next - safe_h).max(safe_section);
+        let clamped = safe_scroll.clamp(safe_section, max_y) as f32;
+        Some(if clamped.is_finite() {
+            clamped.max(0.0)
+        } else {
+            0.0
+        })
     }
 }
 
