@@ -18,7 +18,7 @@ use crate::{guard_clipboard_payload_write, guard_clipboard_write};
 
 use super::wire::{
     ATOM_ATOM, ATOM_NONE, ATOM_STRING, EV_PROPERTY_NOTIFY, EV_SELECTION_NOTIFY,
-    EV_SELECTION_REQUEST, EXT, PROPERTY_NEW_VALUE, X11Connection, invalid_op,
+    EV_SELECTION_REQUEST, EXT, PROPERTY_DELETE, PROPERTY_NEW_VALUE, X11Connection, invalid_op,
     push_bounded_deferred,
 };
 
@@ -593,7 +593,9 @@ fn read_property_or_incr_bounded(
     let mut deferred = VecDeque::new();
     let result = (|| -> Result<Vec<u8>, FormaError> {
         loop {
-            let got_new_value = wait_for_property_new_value(
+            // Drain any stale `NewValue` queued before our own `DeleteProperty` completes
+            // (e.g. the initial `INCR` marker notification queued prior to `SelectionNotify`).
+            let got_new_value = wait_for_property_after_delete(
                 clipboard,
                 conn,
                 atoms,
@@ -648,7 +650,7 @@ fn read_property_or_incr_bounded(
     result
 }
 
-fn wait_for_property_new_value(
+fn wait_for_property_after_delete(
     clipboard: &X11ClipboardState,
     conn: &mut X11Connection,
     atoms: ClipboardAtoms,
@@ -657,6 +659,7 @@ fn wait_for_property_new_value(
     deadline: Instant,
     deferred: &mut VecDeque<[u8; 32]>,
 ) -> Result<bool, FormaError> {
+    let mut awaiting_delete = true;
     while Instant::now() < deadline {
         conn.drain_available_nonblocking()?;
         while let Some(pkt) = conn.pop_event() {
@@ -665,8 +668,18 @@ fn wait_for_property_new_value(
                 let ev_win = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
                 let ev_prop = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 let ev_state = pkt[16];
-                if ev_win == window && ev_prop == property && ev_state == PROPERTY_NEW_VALUE {
-                    return Ok(true);
+                if ev_win == window && ev_prop == property {
+                    if ev_state == PROPERTY_DELETE {
+                        awaiting_delete = false;
+                        continue;
+                    }
+                    if ev_state == PROPERTY_NEW_VALUE {
+                        if awaiting_delete {
+                            // Stale notification from before our `DeleteProperty` took effect.
+                            continue;
+                        }
+                        return Ok(true);
+                    }
                 }
             } else if code == EV_SELECTION_REQUEST {
                 let _ = clipboard.handle_selection_request(conn, atoms, &pkt);

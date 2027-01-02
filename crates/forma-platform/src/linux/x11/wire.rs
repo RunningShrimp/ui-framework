@@ -88,6 +88,7 @@ pub(crate) const EV_EXPOSE: u8 = 12;
 pub(crate) const EV_CONFIGURE_NOTIFY: u8 = 22;
 pub(crate) const EV_PROPERTY_NOTIFY: u8 = 28;
 pub(crate) const PROPERTY_NEW_VALUE: u8 = 0;
+pub(crate) const PROPERTY_DELETE: u8 = 1;
 pub(crate) const EV_SELECTION_CLEAR: u8 = 29;
 pub(crate) const EV_SELECTION_REQUEST: u8 = 30;
 pub(crate) const EV_SELECTION_NOTIFY: u8 = 31;
@@ -495,14 +496,16 @@ pub(crate) fn select_randr_monitor_for_center(
     center_x: i32,
     center_y: i32,
 ) -> Option<&RandrMonitor> {
+    let cx = i64::from(center_x);
+    let cy = i64::from(center_y);
     monitors
         .iter()
         .find(|m| {
-            let right =
-                m.x.saturating_add(i32::try_from(m.width).unwrap_or(i32::MAX));
-            let bottom =
-                m.y.saturating_add(i32::try_from(m.height).unwrap_or(i32::MAX));
-            center_x >= m.x && center_x < right && center_y >= m.y && center_y < bottom
+            let x0 = i64::from(m.x);
+            let y0 = i64::from(m.y);
+            let x1 = x0 + i64::from(m.width);
+            let y1 = y0 + i64::from(m.height);
+            cx >= x0 && cx < x1 && cy >= y0 && cy < y1
         })
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first())

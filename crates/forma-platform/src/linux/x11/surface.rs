@@ -286,7 +286,6 @@ struct X11WindowEntry {
     last_root_pointer: (i16, i16),
     is_popup: bool,
     popup_parent: Option<WindowId>,
-    has_pointer_grab: bool,
     has_focus: bool,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     shm: Option<ShmState>,
@@ -303,6 +302,7 @@ pub struct X11Surface {
     core: SurfaceCore<u32>,
     windows: BTreeMap<WindowId, X11WindowEntry>,
     popup_children: BTreeMap<WindowId, Vec<WindowId>>,
+    active_pointer_grab: Option<WindowId>,
     conn: X11Connection,
     display_str: String,
     scale_factor: f32,
@@ -429,6 +429,7 @@ impl X11Surface {
             core: SurfaceCore::new(),
             windows: BTreeMap::new(),
             popup_children: BTreeMap::new(),
+            active_pointer_grab: None,
             conn,
             display_str,
             scale_factor,
@@ -1761,10 +1762,10 @@ impl X11Surface {
 
 impl Surface for X11Surface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let scale = if spec.scale_factor.is_finite()
+        let explicit_scale = spec.scale_factor.is_finite()
             && spec.scale_factor > 0.0
-            && (spec.scale_factor - 1.0).abs() > f32::EPSILON
-        {
+            && (spec.scale_factor - 1.0).abs() > f32::EPSILON;
+        let scale = if explicit_scale {
             spec.scale_factor.clamp(0.5, 4.0)
         } else {
             self.scale_factor
@@ -1861,7 +1862,6 @@ impl Surface for X11Surface {
                 last_root_pointer: (0, 0),
                 is_popup: false,
                 popup_parent: None,
-                has_pointer_grab: false,
                 has_focus: false,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 shm: None,
@@ -1873,6 +1873,9 @@ impl Surface for X11Surface {
                 gpu_dims: (0, 0),
             },
         );
+        if !explicit_scale {
+            self.refresh_window_monitor_dpi(id);
+        }
         Ok(id)
     }
 
@@ -1961,7 +1964,8 @@ impl Surface for X11Surface {
                     let _ = self.conn.set_input_focus(parent_wid, self.last_server_time);
                 }
             }
-            if entry.has_pointer_grab {
+            if self.active_pointer_grab == Some(id) {
+                self.active_pointer_grab = None;
                 let _ = self.conn.ungrab_pointer(0);
             }
             self.cancel_window_touches(id, entry.window_id);
@@ -2169,7 +2173,6 @@ impl crate::shell::OsShell for X11Surface {
                 last_root_pointer: (root_x, root_y),
                 is_popup: true,
                 popup_parent: Some(parent),
-                has_pointer_grab: spec.grab,
                 has_focus: false,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 shm: None,
@@ -2181,6 +2184,9 @@ impl crate::shell::OsShell for X11Surface {
                 gpu_dims: (0, 0),
             },
         );
+        if spec.grab {
+            self.active_pointer_grab = Some(id);
+        }
         self.popup_children.entry(parent).or_default().push(id);
         Ok(crate::shell::NativePopupHandle { window: id, parent })
     }
@@ -2840,8 +2846,7 @@ impl Drop for X11Surface {
             std::mem::take(&mut self.windows).into_values().collect();
         self.popup_children.clear();
         self.drag_trackers.clear();
-        let any_grab = entries.iter().any(|e| e.has_pointer_grab);
-        if any_grab {
+        if self.active_pointer_grab.take().is_some() {
             let _ = self.conn.ungrab_pointer(0);
         }
         // Destroy popup windows before non-popup parents so transient hierarchy unwinds cleanly.

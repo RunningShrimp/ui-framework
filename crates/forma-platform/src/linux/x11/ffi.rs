@@ -806,10 +806,37 @@ mod xim_x11 {
         window_xid: u32,
     }
 
+    /// Owns a heap-allocated `XimCallbackCtx` via raw pointer so moving the wrapper into
+    /// `XimIcEntry` never retags `Box` provenance under Stacked Borrows.
+    struct CallbackCtxPtr(*mut XimCallbackCtx);
+
+    impl CallbackCtxPtr {
+        fn new(ctx: XimCallbackCtx) -> Self {
+            Self(Box::into_raw(Box::new(ctx)))
+        }
+
+        fn as_client_data(&self) -> *mut c_char {
+            self.0.cast::<c_char>()
+        }
+    }
+
+    impl Drop for CallbackCtxPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` originated from `Box::into_raw` in `CallbackCtxPtr::new` and
+                // `XimIcEntry` drops strictly after `XDestroyIC` completes.
+                unsafe {
+                    drop(Box::from_raw(self.0));
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
     struct XimIcEntry {
         xic: *mut c_void,
         mode: IcPreeditMode,
-        _callback_ctx: Option<Box<XimCallbackCtx>>,
+        _callback_ctx: Option<CallbackCtxPtr>,
     }
 
     // Separate mutex from `XIM_REGISTRY` so synchronous XIM callbacks triggered inside
@@ -1214,8 +1241,8 @@ mod xim_x11 {
         let wid_ul = c_ulong::from(window_xid);
 
         // 1. Prefer `XIMPreeditCallbacks` so preedit updates drive FormaUI inline IME directly.
-        let mut cb_ctx = Box::new(XimCallbackCtx { handle, window_xid });
-        let client_data = (&mut *cb_ctx as *mut XimCallbackCtx).cast::<c_char>();
+        let cb_ctx = CallbackCtxPtr::new(XimCallbackCtx { handle, window_xid });
+        let client_data = cb_ctx.as_client_data();
         let cb_start = XimCallback {
             client_data,
             callback: preedit_start_cb as *const () as *mut c_void,
@@ -1582,11 +1609,11 @@ mod xim_x11 {
 
         let handle = 0xFFFF_0001u64;
         let wid = 0xDEAD_BEEFu32;
-        let mut ctx = Box::new(XimCallbackCtx {
+        let ctx = CallbackCtxPtr::new(XimCallbackCtx {
             handle,
             window_xid: wid,
         });
-        let client_data = (&mut *ctx as *mut XimCallbackCtx).cast::<c_char>();
+        let client_data = ctx.as_client_data();
         let mut mb_bytes = b"\xE4\xBD\xA0\xE5\xA5\xBD\0".to_vec(); // "你好\0"
         let mut wc_chars: Vec<u32> = vec!['世' as u32, '界' as u32];
         let mut xtext_mb = XimText {

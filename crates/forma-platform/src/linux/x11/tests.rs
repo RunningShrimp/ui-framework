@@ -412,6 +412,7 @@ impl MockX11Server {
             let mut get_prop_calls = 0usize;
             let mut incr_active_prop: Option<(u32, u32, String, usize)> = None;
             let mut incr_current_chunk: Option<Vec<u8>> = None;
+            let mut incr_deleted = false;
 
             loop {
                 flush_queued_events(&mut stream, &cfg.queued_events);
@@ -581,6 +582,14 @@ impl MockX11Server {
                             && *ip == prop
                             && *iname == prop_name
                         {
+                            // Real X11 emits PropertyDelete before the owner writes the next chunk.
+                            let mut del_ev = [0u8; 32];
+                            del_ev[0] = 28; // PropertyNotify
+                            del_ev[4..8].copy_from_slice(&wid.to_le_bytes());
+                            del_ev[8..12].copy_from_slice(&prop.to_le_bytes());
+                            del_ev[16] = 1; // PropertyDelete
+                            let _ = stream.write_all(&del_ev);
+
                             let next_data = if *step < script.chunks.len() {
                                 let d = script.chunks[*step].clone();
                                 *step += 1;
@@ -593,6 +602,7 @@ impl MockX11Server {
                             };
                             if let Some(chunk) = next_data {
                                 incr_current_chunk = Some(chunk);
+                                incr_deleted = false;
                                 let mut ev = [0u8; 32];
                                 ev[0] = 28; // PropertyNotify
                                 ev[4..8].copy_from_slice(&wid.to_le_bytes());
@@ -601,8 +611,16 @@ impl MockX11Server {
                                 let _ = stream.write_all(&ev);
                             } else {
                                 incr_current_chunk = None;
+                                incr_deleted = true;
                                 incr_active_prop = None;
                             }
+                        } else if matches!(cfg.get_property_mode, GetPropertyMode::Incr) {
+                            let mut del_ev = [0u8; 32];
+                            del_ev[0] = 28; // PropertyNotify
+                            del_ev[4..8].copy_from_slice(&wid.to_le_bytes());
+                            del_ev[8..12].copy_from_slice(&prop.to_le_bytes());
+                            del_ev[16] = 1; // PropertyDelete
+                            let _ = stream.write_all(&del_ev);
                         }
                     }
                     20 => {
@@ -623,6 +641,9 @@ impl MockX11Server {
                         {
                             if let Some(chunk) = incr_current_chunk.as_ref() {
                                 (utf8_atom, 0u32, chunk.clone())
+                            } else if incr_deleted {
+                                // Property was deleted and no replacement chunk exists yet.
+                                (0u32, 0u32, Vec::new())
                             } else {
                                 incr_active_prop = Some((wid, prop, prop_name.clone(), 0));
                                 (incr_atom, 0u32, script.hint_bytes.to_le_bytes().to_vec())
@@ -723,6 +744,17 @@ impl MockX11Server {
                             ev[24..28].copy_from_slice(&prop.to_le_bytes());
                             let _ = stream.write_all(&ev);
                         } else {
+                            // Real X11 emits PropertyNotify(NewValue) for the initial INCR write
+                            // strictly BEFORE SelectionNotify arrives.
+                            if cfg.incr_script.is_some() && sel_name == "CLIPBOARD" && prop != 0 {
+                                incr_deleted = false;
+                                let mut pn = [0u8; 32];
+                                pn[0] = 28; // PropertyNotify
+                                pn[4..8].copy_from_slice(&req_win.to_le_bytes());
+                                pn[8..12].copy_from_slice(&prop.to_le_bytes());
+                                pn[16] = 0; // NewValue
+                                let _ = stream.write_all(&pn);
+                            }
                             let mut ev = [0u8; 32];
                             ev[0] = 31; // SelectionNotify
                             ev[8..12].copy_from_slice(&req_win.to_le_bytes());
@@ -4126,7 +4158,7 @@ fn x11_popup_and_resize() {
     );
 
     // Parent close cascade-closes active grab popup.
-    let popup2 = x11
+    let popup_a = x11
         .open_popup(
             parent,
             &NativePopupSpec {
@@ -4143,7 +4175,30 @@ fn x11_popup_and_resize() {
             },
         )
         .unwrap();
-    let popup2_xid = x11.window_xid(popup2.window).unwrap();
+    let popup_b = x11
+        .open_popup(
+            parent,
+            &NativePopupSpec {
+                kind: NativePopupKind::Menu,
+                anchor: Rect {
+                    x: 12.0,
+                    y: 12.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                width: 80,
+                height: 60,
+                grab: true,
+            },
+        )
+        .unwrap();
+    let popup_b_xid = x11.window_xid(popup_b.window).unwrap();
+    // Closing earlier popup A must NOT release popup B's newer active pointer grab.
+    x11.close(popup_a.window).unwrap();
+    x11.conn_mut().sync_input_focus().unwrap();
+    assert_eq!(srv.state.lock().unwrap().ungrab_pointer_calls, 1);
+
+    let popup2_xid = popup_b_xid;
 
     // Verify all 8 _NET_WM_MOVERESIZE resize direction constants.
     let expected = [
@@ -4278,16 +4333,74 @@ fn x11_randr_per_monitor_dpi() {
     let _ = x11.poll();
     assert!((x11.scale_factor(id).unwrap() - 2.0).abs() < 0.05);
 
-    // Overflow safety on extreme coordinates.
-    let edge_mon = [super::wire::RandrMonitor {
-        output_id: 1,
-        x: i32::MAX - 10,
-        y: 0,
-        width: 1000,
-        height: 1000,
-        scale_factor: 1.5,
-        refresh_hz: None,
-        is_primary: true,
-    }];
-    assert!(super::wire::select_randr_monitor_for_center(&edge_mon, i32::MAX, 50).is_some());
+    // Opening a new window directly on secondary monitor 20 (1.0x) resolves DPI immediately in open().
+    let mut cfg_left = default_mock_config();
+    cfg_left.randr_monitors = Some(vec![
+        MockRandrMonitor {
+            output_id: 20,
+            crtc_id: 10,
+            mode_id: 90,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            mm_w: 508, // ~1.0x
+            dot_clock: 148_500_000,
+            h_total: 2200,
+            v_total: 1125,
+            is_primary: false,
+        },
+        MockRandrMonitor {
+            output_id: 21,
+            crtc_id: 11,
+            mode_id: 91,
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            mm_w: 254, // ~2.0x
+            dot_clock: 297_000_000,
+            h_total: 2200,
+            v_total: 1125,
+            is_primary: true,
+        },
+    ]);
+    let srv_left = MockX11Server::start(cfg_left);
+    let mut x11_left = srv_left.connect();
+    let id_left = x11_left
+        .open(&WindowSpec::new("OpenLeft", 100, 100))
+        .unwrap();
+    assert!(
+        (x11_left.scale_factor(id_left).unwrap() - 1.0).abs() < 0.05,
+        "open() at origin (0,0) must pick left monitor 20 (~1.0x), got {:?}",
+        x11_left.scale_factor(id_left)
+    );
+
+    // Overflow safety on extreme coordinates MUST match non-primary edge monitor rather than fallback.
+    let edge_mons = [
+        super::wire::RandrMonitor {
+            output_id: 99,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            scale_factor: 1.0,
+            refresh_hz: None,
+            is_primary: true,
+        },
+        super::wire::RandrMonitor {
+            output_id: 1,
+            x: i32::MAX - 10,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_factor: 1.5,
+            refresh_hz: None,
+            is_primary: false,
+        },
+    ];
+    assert_eq!(
+        super::wire::select_randr_monitor_for_center(&edge_mons, i32::MAX, 50).map(|m| m.output_id),
+        Some(1)
+    );
 }
