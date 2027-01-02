@@ -213,6 +213,106 @@ pub(crate) fn query_system_locale() -> Option<String> {
     result
 }
 
+const TASK_VM_INFO: u32 = 22;
+const TASK_VM_INFO_REV7_WORDS: usize = 93;
+const TASK_VM_INFO_RESIDENT_SIZE_WORD: usize = 4; // offset 16 (rev0)
+const TASK_VM_INFO_RESIDENT_SIZE_PEAK_WORD: usize = 6; // offset 24 (rev0)
+const TASK_VM_INFO_PHYS_FOOTPRINT_WORD: usize = 36; // offset 144 (rev1)
+const TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD: usize = 42; // offset 168 (rev3)
+const KERN_SUCCESS: i32 = 0;
+const RUSAGE_SELF: std::ffi::c_int = 0;
+
+/// 64-bit Darwin `struct rusage` storage (`sizeof == 144`, `align == 8`, `ru_maxrss` at byte 32).
+#[repr(C)]
+struct MacRusage {
+    words: [i64; 18],
+}
+
+const _: () = assert!(core::mem::size_of::<MacRusage>() == 144);
+const _: () = assert!(core::mem::align_of::<MacRusage>() == 8);
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn task_info(
+        target_task: u32,
+        flavor: u32,
+        task_info_out: *mut u32,
+        task_info_out_cnt: *mut u32,
+    ) -> i32;
+    fn getrusage(who: std::ffi::c_int, usage: *mut MacRusage) -> std::ffi::c_int;
+}
+
+fn read_u64_pair(
+    words: &[u32; TASK_VM_INFO_REV7_WORDS],
+    count: u32,
+    word_idx: usize,
+) -> Option<u64> {
+    if usize::try_from(count).ok()? < word_idx.checked_add(2)? {
+        return None;
+    }
+    let lo = u64::from(words[word_idx]);
+    let hi = u64::from(words[word_idx + 1]);
+    Some(if cfg!(target_endian = "little") {
+        lo | (hi << 32)
+    } else {
+        (lo << 32) | hi
+    })
+}
+
+fn query_task_vm_info() -> Option<([u32; TASK_VM_INFO_REV7_WORDS], u32)> {
+    let mut words = [0u32; TASK_VM_INFO_REV7_WORDS];
+    let mut count = TASK_VM_INFO_REV7_WORDS as u32;
+    // SAFETY: `mach_task_self_` names the calling task; `words` holds `count` `natural_t` (u32)
+    // slots matching `#pragma pack(push, 4)` XNU `task_vm_info` layout.
+    let kr = unsafe {
+        task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            words.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    (kr == KERN_SUCCESS).then_some((words, count))
+}
+
+/// Query current macOS process physical footprint (falling back to `resident_size`) via
+/// `mach task_info(TASK_VM_INFO)` (`SPEC-V6-05-R2`). Using `phys_footprint` excludes clean
+/// shared/executable mmap pages, matching Activity Monitor and Jetsam reporting.
+#[must_use]
+pub fn resident_bytes() -> Option<u64> {
+    let (words, count) = query_task_vm_info()?;
+    read_u64_pair(&words, count, TASK_VM_INFO_PHYS_FOOTPRINT_WORD)
+        .filter(|&b| b > 0)
+        .or_else(|| {
+            read_u64_pair(&words, count, TASK_VM_INFO_RESIDENT_SIZE_WORD).filter(|&b| b > 0)
+        })
+}
+
+/// Query peak macOS process physical footprint via `mach task_info(TASK_VM_INFO)` (`ledger_phys_footprint_peak`),
+/// falling back to `resident_size_peak` and `getrusage(RUSAGE_SELF)` (`ru_maxrss` is bytes on Darwin, `SPEC-V6-05-R2`).
+#[must_use]
+pub fn peak_resident_bytes() -> Option<u64> {
+    if let Some((words, count)) = query_task_vm_info() {
+        if let Some(peak) =
+            read_u64_pair(&words, count, TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD).filter(|&b| b > 0)
+        {
+            return Some(peak);
+        }
+        if let Some(peak) =
+            read_u64_pair(&words, count, TASK_VM_INFO_RESIDENT_SIZE_PEAK_WORD).filter(|&b| b > 0)
+        {
+            return Some(peak);
+        }
+    }
+    let mut usage = MacRusage { words: [0; 18] };
+    // SAFETY: `usage` is a zeroed 144-byte, 8-byte-aligned buffer matching Darwin 64-bit `struct rusage`.
+    let rc = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return None;
+    }
+    u64::try_from(usage.words[4]).ok().filter(|&b| b > 0)
+}
+
 /// 分配进程级唯一的 macOS 窗口 ID（避免多 `MacSurface` 实例共享线程局部表时冲突）。
 pub(crate) fn alloc_window_id() -> u64 {
     NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)

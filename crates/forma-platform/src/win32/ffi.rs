@@ -73,6 +73,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PeekNamedPipe,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Variant::{
@@ -256,6 +257,35 @@ pub(crate) fn query_system_locale() -> Option<String> {
     let slice = &buf[..(len as usize).saturating_sub(1)];
     let raw = String::from_utf16_lossy(slice);
     (!raw.is_empty()).then_some(raw)
+}
+
+fn process_memory_counters() -> Option<PROCESS_MEMORY_COUNTERS> {
+    let cb = u32::try_from(core::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain-old-data Win32 struct; `cb` is set before call.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { core::mem::zeroed() };
+    counters.cb = cb;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `K32GetProcessMemoryInfo`,
+    // and `counters` holds `cb` writable bytes.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
+    (ok != 0).then_some(counters)
+}
+
+/// Query current Windows process working set bytes via `K32GetProcessMemoryInfo` (`SPEC-V6-05-R2`).
+#[must_use]
+pub fn resident_bytes() -> Option<u64> {
+    let counters = process_memory_counters()?;
+    u64::try_from(counters.WorkingSetSize)
+        .ok()
+        .filter(|&b| b > 0)
+}
+
+/// Query peak Windows process working set bytes via `K32GetProcessMemoryInfo` (`SPEC-V6-05-R2`).
+#[must_use]
+pub fn peak_resident_bytes() -> Option<u64> {
+    let counters = process_memory_counters()?;
+    u64::try_from(counters.PeakWorkingSetSize)
+        .ok()
+        .filter(|&b| b > 0)
 }
 
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_0046);

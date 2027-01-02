@@ -26,17 +26,17 @@ forma-rust-dsl = { version = "0.1.0", path = "../forma-rust-dsl" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
+
 [dev-dependencies]
 forma-runtime-ts = { version = "0.1.0", path = "../forma-runtime-ts" }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dev-dependencies]
 forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false, features = ["linux-atspi"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
-
-[target.'cfg(windows)'.dev-dependencies]
-forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
 
 [[test]]
 name = "live_ax_attach_e2e"

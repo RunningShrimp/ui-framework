@@ -263,7 +263,8 @@ pub(crate) fn active_atlas_map_to_btree(
     out
 }
 
-/// Preheat `glifo`'s internal shelf atlas strictly in sorted `GlyphAtlasKey` order.
+/// Preheat `glifo`'s internal shelf atlas strictly in sorted `GlyphAtlasKey` order
+/// (called only when `deterministic_atlas` is enabled for golden parity).
 pub(crate) fn preheat_resources(
     resources: &mut Resources,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,

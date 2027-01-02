@@ -6,15 +6,20 @@
 
 use std::time::Instant;
 
-use forma_design::VirtualWindowState;
-use forma_kernel::{FormaError, ReactiveGraph};
+use forma_design::{VirtualWindow, VirtualWindowState};
+use forma_kernel::{FormaError, ReactiveGraph, Role};
 use forma_runtime::{FrameEngine, Size};
-use forma_rust_dsl::{CollectionView, Text, View, mount, sync_semantics, update};
+use forma_rust_dsl::{
+    CollectionView, Direction, Element, Text, View, mount, sync_semantics, update,
+};
 use serde::Serialize;
 
 const VIEWPORT_W: f32 = 800.0;
 const VIEWPORT_H: f32 = 600.0;
 const ROW_HEIGHT: f32 = 40.0;
+const VAR_ROW_TALL_HEIGHT: f32 = 104.0;
+const VAR_ROW_SHORT_HEIGHT: f32 = 24.0;
+const VAR_OVERSCAN: usize = 2;
 const SCROLL_STEP_PX: f32 = 40.0;
 /// Minimum full iterations enforced by `SPEC-01-AC8`.
 pub const MIN_RUNS: usize = 3;
@@ -23,8 +28,10 @@ pub const MIN_RUNS: usize = 3;
 pub const DEFAULT_MAX_P95_MS: f64 = 250.0;
 /// Default cold-start TTFF ceiling aligned with `PHASE-3-HARNESS-H4-BENCH-GATE.md` (ms).
 pub const DEFAULT_MAX_TTFF_MS: f64 = 150.0;
-/// Default peak RSS ceiling (128 MiB; measured Linux `collection-view` `VmHWM` is ~78.2 MiB).
-pub const DEFAULT_MAX_PEAK_RSS_BYTES: u64 = 128 * 1024 * 1024;
+/// Default steady-state RSS ceiling (20 MiB, `SPEC-V6-05-R1`/`AC4`).
+pub const DEFAULT_MAX_RSS_BYTES: u64 = 20 * 1024 * 1024;
+/// Default peak RSS ceiling (48 MiB, `SPEC-V6-05-R1`/`AC4`).
+pub const DEFAULT_MAX_PEAK_RSS_BYTES: u64 = 48 * 1024 * 1024;
 
 /// `forma bench` configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,9 +117,9 @@ pub struct BenchReport {
     pub p95_ms: f64,
     /// Aggregate p99 across all frame samples (ms).
     pub p99_ms: f64,
-    /// Process resident set size in bytes (Linux `/proc/self/smaps_rollup`; `null` elsewhere).
+    /// Process resident set size in bytes (Linux `/proc/self/smaps_rollup`, macOS `mach task_info`, Windows `K32GetProcessMemoryInfo`; `null` elsewhere).
     pub rss_bytes: Option<u64>,
-    /// Process peak resident set size high-water mark in bytes (Linux `/proc/self/status` `VmHWM`; `null` elsewhere).
+    /// Process peak resident set size high-water mark in bytes (Linux `VmHWM`, macOS `mach task_info`/`getrusage`, Windows `PeakWorkingSetSize`; `null` elsewhere).
     pub peak_rss_bytes: Option<u64>,
     /// Current CLI executable size in bytes.
     pub artifact_bytes: Option<u64>,
@@ -164,6 +171,21 @@ pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<()
             report.max_ttff_ms
         ));
     }
+    if report.backend == "headless-state-machine" {
+        return Err("bench gate failed: backend must not be headless-state-machine".into());
+    }
+    let has_desktop_rss = cfg!(any(target_os = "linux", target_os = "macos", windows));
+    match report.rss_bytes {
+        Some(rss) if rss > DEFAULT_MAX_RSS_BYTES => {
+            return Err(format!(
+                "bench gate failed: rss_bytes={rss} exceeds max_rss_bytes={DEFAULT_MAX_RSS_BYTES}"
+            ));
+        }
+        None if has_desktop_rss => {
+            return Err("bench gate failed: rss_bytes unavailable on desktop OS".into());
+        }
+        _ => {}
+    }
     let rss_ceiling = config
         .max_peak_rss_bytes
         .unwrap_or(DEFAULT_MAX_PEAK_RSS_BYTES);
@@ -173,8 +195,8 @@ pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<()
                 "bench gate failed: peak_rss_bytes={peak} exceeds max_peak_rss_bytes={rss_ceiling}"
             ));
         }
-        None if cfg!(target_os = "linux") => {
-            return Err("bench gate failed: peak_rss_bytes unavailable on Linux".into());
+        None if has_desktop_rss => {
+            return Err("bench gate failed: peak_rss_bytes unavailable on desktop OS".into());
         }
         _ => {}
     }
@@ -203,18 +225,32 @@ pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
     sorted.get(rank - 1).copied()
 }
 
-/// Read resident set size on Linux; returns `None` safely on platforms without `/proc`.
+/// Read resident set size on Linux (`/proc/self/smaps_rollup`), macOS (`mach task_info`),
+/// and Windows (`K32GetProcessMemoryInfo`); returns `None` safely elsewhere (`SPEC-V6-05-R2`).
 #[must_use]
 pub fn resident_bytes() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+        let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
+        let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
+        kib.checked_mul(1024)
     }
-    let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
-    let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
-    let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
+    #[cfg(target_os = "macos")]
+    {
+        forma_platform::macos::resident_bytes()
+    }
+    #[cfg(windows)]
+    {
+        forma_platform::win32::resident_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_status_vmhwm_bytes(text: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.starts_with("VmHWM:"))?;
     let mut parts = line.split_whitespace();
@@ -228,14 +264,27 @@ fn parse_proc_status_vmhwm_bytes(text: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// Read peak resident set size (`VmHWM`) on Linux; returns `None` safely elsewhere.
+/// Read peak resident set size on Linux (`VmHWM`), macOS (`mach task_info` / `getrusage`),
+/// and Windows (`PeakWorkingSetSize`); returns `None` safely elsewhere (`SPEC-V6-05-R2`).
 #[must_use]
 pub fn peak_resident_bytes() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_vmhwm_bytes(&text)
     }
-    let text = std::fs::read_to_string("/proc/self/status").ok()?;
-    parse_proc_status_vmhwm_bytes(&text)
+    #[cfg(target_os = "macos")]
+    {
+        forma_platform::macos::peak_resident_bytes()
+    }
+    #[cfg(windows)]
+    {
+        forma_platform::win32::peak_resident_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
 }
 
 /// Read current CLI binary size in bytes.
@@ -309,26 +358,78 @@ fn measure_run(
     ))
 }
 
+fn variable_window_view(vw: &VirtualWindowState, win: VirtualWindow) -> View {
+    let mut list = Element::new(Role::List, "bench-variable-list")
+        .key("bench-variable-list")
+        .direction(Direction::Column)
+        .height(VIEWPORT_H)
+        .scroll_offset(vw.scroll_offset().max(0.0))
+        .clip();
+    if win.top_spacer > 0.0 {
+        list = list.push(
+            Element::new(Role::Generic, "")
+                .key("__spacer_top")
+                .height(win.top_spacer)
+                .no_shrink(),
+        );
+    }
+    for index in win.start..win.end {
+        let row_h = vw.item_height(index);
+        list = list.push(
+            Element::new(Role::ListItem, format!("Row {}", index + 1))
+                .key(format!("row-{index}"))
+                .height(row_h)
+                .no_shrink()
+                .push(View::from(Text::new(format!("Row {}", index + 1)))),
+        );
+    }
+    if win.bottom_spacer > 0.0 {
+        list = list.push(
+            Element::new(Role::Generic, "")
+                .key("__spacer_bottom")
+                .height(win.bottom_spacer)
+                .no_shrink(),
+        );
+    }
+    View::Element(list)
+}
+
 fn measure_variable_window_run(
     run_index: usize,
     config: &BenchConfig,
     all_samples: &mut Vec<f64>,
-) -> (BenchRun, &'static str) {
+) -> Result<(BenchRun, &'static str), FormaError> {
     let run_start = Instant::now();
-    let mut vw = VirtualWindowState::new(config.items, ROW_HEIGHT, VIEWPORT_H).with_overscan(2);
+    let mut vw =
+        VirtualWindowState::new(config.items, ROW_HEIGHT, VIEWPORT_H).with_overscan(VAR_OVERSCAN);
     for idx in 0..config.items {
         if idx % 7 == 0 {
-            vw.record_height(idx, 104.0);
+            vw.record_height(idx, VAR_ROW_TALL_HEIGHT);
         } else if idx % 5 == 0 {
-            vw.record_height(idx, 24.0);
+            vw.record_height(idx, VAR_ROW_SHORT_HEIGHT);
         }
     }
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: VIEWPORT_W,
+        height: VIEWPORT_H,
+    });
+    let (backend, backend_name) =
+        forma_render::make_backend_named(VIEWPORT_W as u16, VIEWPORT_H as u16, config.gpu);
+    engine.set_backend(backend);
+
+    let initial_win = vw.window();
     let _warm = vw.reconcile_slots();
+    let initial_view = variable_window_view(&vw, initial_win);
+    let mut mounted = mount(&mut engine, None, &initial_view)?;
+    sync_semantics(&mut engine, &mounted.semantics)?;
+    engine.tick(&graph, mounted.root)?;
     let ttff_ms = run_start.elapsed().as_secs_f64() * 1000.0;
 
     let max_scroll = vw.max_scroll();
     let next_section = Some(config.items.min(50));
     let mut samples = Vec::with_capacity(config.frames);
+    let mut window_rows = vw.active_slot_count();
     for frame in 1..=config.frames {
         let offset = if max_scroll > 0.0 {
             ((frame as f64) / (config.frames as f64) * f64::from(max_scroll)) as f32
@@ -337,15 +438,20 @@ fn measure_variable_window_run(
         };
         let frame_start = Instant::now();
         vw.set_scroll_offset(offset);
-        let _win = vw.window();
+        let win = vw.window();
         let _slots = vw.reconcile_slots();
         let _sticky = vw.sticky_header_y(0, next_section, 32.0);
+        window_rows = vw.active_slot_count();
+        let view = variable_window_view(&vw, win);
+        update(&mut engine, &mut mounted, &view)?;
+        sync_semantics(&mut engine, &mounted.semantics)?;
+        engine.tick(&graph, mounted.root)?;
         let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         samples.push(ms);
         all_samples.push(ms);
     }
 
-    (
+    Ok((
         BenchRun {
             run_index,
             ttff_ms,
@@ -353,10 +459,10 @@ fn measure_variable_window_run(
             p95_ms: percentile(&samples, 0.95).unwrap_or(0.0),
             p99_ms: percentile(&samples, 0.99).unwrap_or(0.0),
             duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,
-            window_rows: vw.active_slot_count(),
+            window_rows,
         },
-        "headless-state-machine",
-    )
+        backend_name,
+    ))
 }
 
 /// Execute all benchmark iterations and aggregate honestly across every sample.
@@ -374,7 +480,7 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
     };
     for i in 0..config.runs {
         let (run, name) = if config.variable_height {
-            measure_variable_window_run(i, config, &mut all_samples)
+            measure_variable_window_run(i, config, &mut all_samples)?
         } else {
             measure_run(i, config, &mut all_samples)?
         };
@@ -612,7 +718,7 @@ mod tests {
             ..report
         };
         let no_rss_res = check_thresholds(&ok_cfg, &no_rss);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             let err = no_rss_res.unwrap_err();
             assert!(err.contains("peak_rss_bytes"), "{err}");
         } else {
@@ -653,10 +759,67 @@ mod tests {
         };
         let report = run_bench(&config).unwrap();
         assert_eq!(report.workload, "virtual-window-variable");
-        assert_eq!(report.backend, "headless-state-machine");
+        assert_ne!(report.backend, "headless-state-machine");
         assert_eq!(report.runs.len(), 3);
+        let max_window_rows = (VIEWPORT_H / 24.0).ceil() as usize + 2 * 2;
         for run in &report.runs {
-            assert!(run.window_rows > 0 && run.window_rows < 60);
+            assert!(
+                run.window_rows > 0 && run.window_rows <= max_window_rows,
+                "window_rows={} must be within 1..={max_window_rows}",
+                run.window_rows
+            );
         }
+    }
+
+    #[test]
+    fn peak_resident_bytes_returns_nonzero_on_desktop_os() {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            let rss = resident_bytes().expect("resident_bytes() must be Some on desktop OS");
+            let peak =
+                peak_resident_bytes().expect("peak_resident_bytes() must be Some on desktop OS");
+            assert!(rss > 0, "resident_bytes must be > 0");
+            assert!(peak > 0, "peak_resident_bytes must be > 0");
+            assert!(
+                (1024 * 1024..16 * 1024 * 1024 * 1024).contains(&peak),
+                "peak_resident_bytes={peak} out of sane byte range"
+            );
+        }
+    }
+
+    #[test]
+    fn default_max_peak_rss_ceiling_is_48_mib() {
+        assert_eq!(DEFAULT_MAX_PEAK_RSS_BYTES, 48 * 1024 * 1024);
+        let report = BenchReport {
+            workload: "collection-view",
+            backend: "vello_cpu_headless",
+            items: 100_000,
+            frames_per_run: 500,
+            runs: vec![BenchRun {
+                run_index: 0,
+                ttff_ms: 10.0,
+                p50_ms: 1.0,
+                p95_ms: 2.0,
+                p99_ms: 3.0,
+                duration_ms: 50.0,
+                window_rows: 17,
+            }],
+            cold_ttff_ms: 10.0,
+            max_ttff_ms: 10.0,
+            p50_ms: 1.0,
+            p95_ms: 2.0,
+            p99_ms: 3.0,
+            rss_bytes: Some(15 * 1024 * 1024),
+            peak_rss_bytes: Some(48 * 1024 * 1024 + 1),
+            artifact_bytes: Some(1),
+        };
+        let err = check_thresholds(
+            &BenchConfig {
+                check: true,
+                ..BenchConfig::default()
+            },
+            &report,
+        )
+        .unwrap_err();
+        assert!(err.contains("peak_rss_bytes"), "{err}");
     }
 }

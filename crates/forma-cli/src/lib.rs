@@ -473,9 +473,12 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             } else {
                 bench::render_text(&report)
             };
-            if cfg.check && report.peak_rss_bytes.is_none() && !cfg!(target_os = "linux") {
+            if cfg.check
+                && report.peak_rss_bytes.is_none()
+                && !cfg!(any(target_os = "linux", target_os = "macos", windows))
+            {
                 eprintln!(
-                    "forma: note: peak_rss_bytes unavailable on non-Linux platform ({})",
+                    "forma: note: peak_rss_bytes unavailable on platform ({})",
                     std::env::consts::OS
                 );
             }

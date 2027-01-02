@@ -464,6 +464,7 @@ mod cpu_backend {
             image_cache: &mut ImageSourceCache,
             fonts: &mut ByteBudgetLru<u64, CachedFont>,
             missing_font_count: &mut u64,
+            use_atlas_cache: bool,
             item: &SceneItem,
         ) -> bool {
             match item {
@@ -679,10 +680,13 @@ mod cpu_backend {
                         ctx.push_clip_rect(&clip_rect);
                     }
                     ctx.set_paint(common::to_color(run.rgba));
+                    // Only enable `vello_cpu`'s hardcoded 4096x4096 (64 MiB) internal atlas pixmap
+                    // in `deterministic_atlas` mode (used by golden snapshot verification); regular
+                    // rendering uses `glyph_prep_cache` outlines to avoid a 64 MiB RSS spike.
                     let _ = ctx
                         .glyph_run(resources, &font)
                         .font_size(run.font_size)
-                        .atlas_cache(true)
+                        .atlas_cache(use_atlas_cache)
                         .normalized_coords(&coords)
                         .fill_glyphs(glyphs.into_iter());
                     if clip_rect.is_some() {
@@ -705,6 +709,7 @@ mod cpu_backend {
                         image_cache,
                         fonts,
                         missing_font_count,
+                        use_atlas_cache,
                         &SceneItem::RoundedRect {
                             rect: *rect,
                             radii: *radii,
@@ -787,30 +792,11 @@ mod cpu_backend {
                 scratch.deterministic_frame_sig = Some(sig);
                 return true;
             }
-            let mut unseen: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
             for (k, v) in frame_map {
                 if scratch.active_atlas_map.get(&k).is_none() {
                     let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
-                    if scratch
-                        .active_atlas_map
-                        .insert_with_bytes(k.clone(), v, cost)
-                    {
-                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut unseen, k, v);
-                    }
+                    let _ = scratch.active_atlas_map.insert_with_bytes(k, v, cost);
                 }
-            }
-            if !unseen.is_empty() {
-                let mut retained: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
-                for (k, v) in unseen {
-                    if scratch.active_atlas_map.peek(&k).is_some() {
-                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut retained, k, v);
-                    }
-                }
-                crate::glyph_atlas::preheat_resources(
-                    &mut scratch.resources,
-                    &mut scratch.fonts,
-                    &retained,
-                );
             }
             true
         }
@@ -910,6 +896,7 @@ mod cpu_backend {
                                 &mut scratch.image_cache,
                                 &mut scratch.fonts,
                                 &mut scratch.missing_font_count,
+                                scratch.deterministic_atlas,
                                 item,
                             ) {
                                 draw_calls = draw_calls.saturating_add(1);
@@ -926,6 +913,7 @@ mod cpu_backend {
                             &mut scratch.image_cache,
                             &mut scratch.fonts,
                             &mut scratch.missing_font_count,
+                            scratch.deterministic_atlas,
                             other,
                         ) {
                             draw_calls = draw_calls.saturating_add(1);
@@ -1041,6 +1029,7 @@ mod cpu_backend {
                         &mut scratch.image_cache,
                         &mut scratch.fonts,
                         &mut scratch.missing_font_count,
+                        scratch.deterministic_atlas,
                         item,
                     ) {
                         draw_calls = draw_calls.saturating_add(1);

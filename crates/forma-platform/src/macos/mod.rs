@@ -33,6 +33,8 @@ pub use ffi::{
     make_metal_layer, pasteboard_probe_decode_bitmap_rep, pasteboard_probe_roundtrip_unique,
 };
 #[cfg(target_os = "macos")]
+pub use ffi::{peak_resident_bytes, resident_bytes};
+#[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};
 pub use vsync::{MacVsyncDriver, MacVsyncFfi};
 

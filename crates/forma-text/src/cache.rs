@@ -3,10 +3,15 @@
 //! [SPEC-03-R2.1](docs/sdd/SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md))。
 
 use core::hash::{Hash, Hasher};
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::sync::Arc;
 
 use crate::spec::TextCacheKey;
+
+/// Maximum full `parley::Layout` objects retained in `ShapeCache` (`SPEC-V6-05-R1`).
+/// All `MAX_SHAPE_CACHE_ENTRIES` lightweight `TextMeasurement` summaries remain cached.
+const MAX_CACHED_LAYOUTS: usize = 128;
 
 /// 一次文本度量的全部产物(owned `Copy`,守红线 4)。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -91,19 +96,24 @@ pub(crate) struct ShapeCache {
     head: Option<usize>,
     tail: Option<usize>,
     capacity: usize,
+    max_layouts: usize,
+    layout_lru: VecDeque<usize>,
     stats: CacheStats,
 }
 
 impl ShapeCache {
     /// 以给定容量建缓存(生产面用 [`MAX_SHAPE_CACHE_ENTRIES`])。
     pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             buckets: Vec::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
             tail: None,
-            capacity: capacity.max(1),
+            capacity,
+            max_layouts: capacity.min(MAX_CACHED_LAYOUTS),
+            layout_lru: VecDeque::new(),
             stats: CacheStats::default(),
         }
     }
@@ -211,6 +221,33 @@ impl ShapeCache {
         (*cached_width == width_bits).then(|| Arc::clone(layout))
     }
 
+    fn set_node_layout(
+        &mut self,
+        idx: usize,
+        width_bits: Option<u32>,
+        layout: Arc<parley::Layout<[u8; 4]>>,
+    ) {
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        let was_present = node.entry.layout.is_some();
+        node.entry.layout = Some((width_bits, layout));
+        if was_present {
+            self.layout_lru.retain(|&slot| slot != idx);
+            self.layout_lru.push_back(idx);
+            return;
+        }
+        self.layout_lru.push_back(idx);
+        while self.layout_lru.len() > self.max_layouts {
+            let Some(old_idx) = self.layout_lru.pop_front() else {
+                break;
+            };
+            if let Some(old_node) = self.nodes.get_mut(old_idx).and_then(Option::as_mut) {
+                old_node.entry.layout = None;
+            }
+        }
+    }
+
     /// 缓存未截断的 Parley 布局(供测量/轮廓跨阶段复用,不扰动度量统计)。
     pub(crate) fn store_layout(
         &mut self,
@@ -219,9 +256,7 @@ impl ShapeCache {
         layout: Arc<parley::Layout<[u8; 4]>>,
     ) {
         let idx = self.slot_for(key);
-        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
-            node.entry.layout = Some((width.map(f32::to_bits), layout));
-        }
+        self.set_node_layout(idx, width.map(f32::to_bits), layout);
     }
 
     /// 写入不限宽测量;键不存在则插入(容量满先 O(1) 淘汰最旧)。
@@ -234,9 +269,9 @@ impl ShapeCache {
         let idx = self.slot_for(key);
         if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
             node.entry.unconstrained = Some(m);
-            if let Some(layout) = layout {
-                node.entry.layout = Some((None, layout));
-            }
+        }
+        if let Some(layout) = layout {
+            self.set_node_layout(idx, None, layout);
         }
     }
 
@@ -257,7 +292,7 @@ impl ShapeCache {
         node.entry.filled = node.entry.filled.min(2).max((cursor + 1) as u8);
         node.entry.cursor = (cursor + 1) % 2;
         if let Some(layout) = layout {
-            node.entry.layout = Some((Some(width.to_bits()), layout));
+            self.set_node_layout(idx, Some(width.to_bits()), layout);
         }
     }
 
@@ -362,6 +397,9 @@ impl ShapeCache {
             }
         } else {
             self.tail = None;
+        }
+        if removed.entry.layout.is_some() {
+            self.layout_lru.retain(|&slot| slot != head_idx);
         }
         self.remove_bucket_slot(text_key_hash(&removed.key), head_idx);
         self.free.push(head_idx);
@@ -506,5 +544,27 @@ mod tests {
         assert_eq!(cache.unconstrained(&b).unwrap().width, 20.0);
         assert_eq!(cache.unconstrained(&c).unwrap().width, 30.0);
         assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn shape_cache_bounds_retained_layouts_while_keeping_measurements() {
+        let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
+        let shared = Arc::new(parley::Layout::<[u8; 4]>::new());
+        for n in 0..(MAX_CACHED_LAYOUTS as u64 + 32) {
+            cache.store_unconstrained(
+                key(n),
+                measurement(10.0 + n as f32),
+                Some(Arc::clone(&shared)),
+            );
+        }
+        assert_eq!(cache.len(), MAX_CACHED_LAYOUTS + 32);
+        assert_eq!(cache.layout_lru.len(), MAX_CACHED_LAYOUTS);
+        assert!(cache.unconstrained(&key(0)).is_some());
+        assert!(cache.layout(&key(0), None).is_none());
+        assert!(
+            cache
+                .layout(&key(MAX_CACHED_LAYOUTS as u64 + 31), None)
+                .is_some()
+        );
     }
 }
