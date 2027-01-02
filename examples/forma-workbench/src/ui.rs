@@ -57,6 +57,7 @@ pub const WORKBENCH_HEIGHT: u32 = 700;
 
 const DESKTOP_MIN_W: u32 = 960;
 const TABLET_MIN_W: u32 = 640;
+const PREVIEW_CLICK_SLOP_DP: f32 = 8.0;
 #[cfg(not(target_arch = "wasm32"))]
 const INSPECTOR_TAB_COUNT: usize = 5;
 #[cfg(target_arch = "wasm32")]
@@ -335,6 +336,7 @@ pub struct WorkbenchApp {
     height: u32,
     physical_size: (u16, u16),
     scale_factor: f32,
+    preview_primary_press: Option<(f32, f32)>,
 }
 
 impl WorkbenchApp {
@@ -492,6 +494,7 @@ impl WorkbenchApp {
             height: h,
             physical_size,
             scale_factor: 1.0,
+            preview_primary_press: None,
         };
         app.rebind_shell_actions();
         Ok(app)
@@ -1237,21 +1240,59 @@ impl WorkbenchApp {
         let fired: Vec<String> = self.pending_actions.borrow_mut().drain(..).collect();
 
         let mut needs_sync = false;
-        if !fired.is_empty() {
+        if !fired.is_empty() || self.command_palette_open {
+            // Drop any pending press state if shell chrome or command palette consumed the gesture.
+            if self.command_palette_open
+                || inputs
+                    .iter()
+                    .any(|i| i.event_type == forma_kernel::EventType::PointerUp)
+                || extended.iter().any(|e| match e {
+                    ExtendedEngineInput::PointerEvent {
+                        event_type: forma_kernel::EventType::PointerUp,
+                        sample,
+                        ..
+                    } => {
+                        sample.pointer_id == 0
+                            && sample.button == Some(forma_kernel::MouseButton::Primary)
+                    }
+                    ExtendedEngineInput::CancelPointer { pointer_id: 0 } => true,
+                    _ => false,
+                })
+            {
+                self.preview_primary_press = None;
+            }
             for action in fired {
                 if self.execute_action(&action)? {
                     needs_sync = true;
                 }
             }
-        } else if !self.command_palette_open {
+        } else {
             let legacy_consumed = self.shell_engine.last_legacy_wheel_consumed();
             let extended_consumed = self.shell_engine.last_extended_scroll_consumed();
             let mut wheel_idx = 0usize;
-            // Forward clicks and unconsumed wheel events inside the Preview Frame rect.
+            // Forward primary taps (within click slop) and unconsumed wheel events inside Preview Frame.
             for input in inputs {
                 match input.event_type {
+                    forma_kernel::EventType::PointerDown => {
+                        self.preview_primary_press =
+                            if preview_rect.is_some_and(|r| point_in_rect(input.at, r)) {
+                                Some((input.at.x, input.at.y))
+                            } else {
+                                None
+                            };
+                    }
+                    forma_kernel::EventType::PointerMove => {
+                        if let Some((px, py)) = self.preview_primary_press
+                            && (input.at.x - px).hypot(input.at.y - py) > PREVIEW_CLICK_SLOP_DP
+                        {
+                            self.preview_primary_press = None;
+                        }
+                    }
                     forma_kernel::EventType::PointerUp => {
-                        if let Some(rect) = preview_rect
+                        let press = self.preview_primary_press.take();
+                        if let Some((px, py)) = press
+                            && (input.at.x - px).hypot(input.at.y - py) <= PREVIEW_CLICK_SLOP_DP
+                            && let Some(rect) = preview_rect
                             && point_in_rect(input.at, rect)
                             && rect.width > 1.0
                             && rect.height > 1.0
@@ -1282,27 +1323,67 @@ impl WorkbenchApp {
             for item in extended {
                 match item {
                     ExtendedEngineInput::PointerEvent {
+                        event_type: forma_kernel::EventType::PointerDown,
+                        sample,
+                        ..
+                    } => {
+                        if sample.pointer_id == 0
+                            && sample.button == Some(forma_kernel::MouseButton::Primary)
+                        {
+                            let at = Point {
+                                x: sample.x,
+                                y: sample.y,
+                            };
+                            self.preview_primary_press =
+                                if preview_rect.is_some_and(|r| point_in_rect(at, r)) {
+                                    Some((sample.x, sample.y))
+                                } else {
+                                    None
+                                };
+                        }
+                    }
+                    ExtendedEngineInput::PointerEvent {
+                        event_type: forma_kernel::EventType::PointerMove,
+                        sample,
+                        ..
+                    } => {
+                        if sample.pointer_id == 0
+                            && let Some((px, py)) = self.preview_primary_press
+                            && (sample.x - px).hypot(sample.y - py) > PREVIEW_CLICK_SLOP_DP
+                        {
+                            self.preview_primary_press = None;
+                        }
+                    }
+                    ExtendedEngineInput::PointerEvent {
                         event_type: forma_kernel::EventType::PointerUp,
                         sample,
                         ..
                     } => {
-                        if let Some(rect) = preview_rect
-                            && point_in_rect(
-                                Point {
-                                    x: sample.x,
-                                    y: sample.y,
-                                },
-                                rect,
-                            )
-                            && rect.width > 1.0
-                            && rect.height > 1.0
+                        if sample.pointer_id == 0
+                            && sample.button == Some(forma_kernel::MouseButton::Primary)
                         {
-                            let (pw, ph) = self.preview.dimensions();
-                            let local_x = ((sample.x - rect.x) / rect.width) * pw as f32;
-                            let local_y = ((sample.y - rect.y) / rect.height) * ph as f32;
-                            self.preview.click(local_x, local_y)?;
-                            needs_sync = true;
+                            let press = self.preview_primary_press.take();
+                            let at = Point {
+                                x: sample.x,
+                                y: sample.y,
+                            };
+                            if let Some((px, py)) = press
+                                && (sample.x - px).hypot(sample.y - py) <= PREVIEW_CLICK_SLOP_DP
+                                && let Some(rect) = preview_rect
+                                && point_in_rect(at, rect)
+                                && rect.width > 1.0
+                                && rect.height > 1.0
+                            {
+                                let (pw, ph) = self.preview.dimensions();
+                                let local_x = ((sample.x - rect.x) / rect.width) * pw as f32;
+                                let local_y = ((sample.y - rect.y) / rect.height) * ph as f32;
+                                self.preview.click(local_x, local_y)?;
+                                needs_sync = true;
+                            }
                         }
+                    }
+                    ExtendedEngineInput::CancelPointer { pointer_id: 0 } => {
+                        self.preview_primary_press = None;
                     }
                     ExtendedEngineInput::Scroll { at, delta, .. } => {
                         let consumed = extended_consumed.get(scroll_idx).copied().unwrap_or(false);
@@ -3320,5 +3401,125 @@ mod tests {
             assert_eq!(app.dimensions(), (411, 914));
             assert!((app.scale_factor() - 2.625).abs() <= f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn extended_pointer_click_ignores_secondary_finger_non_primary_and_drag() {
+        use forma_kernel::{
+            EventType, InputSource, Modifiers, MouseButton, PointerKind, PointerSample,
+        };
+
+        let make_ev = |event_type: EventType,
+                       pointer_id: u32,
+                       button: Option<MouseButton>,
+                       x: f32,
+                       y: f32| ExtendedEngineInput::PointerEvent {
+            event_type,
+            sample: PointerSample {
+                pointer_id,
+                kind: PointerKind::Touch,
+                button,
+                buttons_mask: if event_type == EventType::PointerUp {
+                    0
+                } else {
+                    1
+                },
+                x,
+                y,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::NONE,
+            source: InputSource::Human,
+        };
+
+        let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).unwrap();
+        let rect = app.preview_frame_world_rect().unwrap();
+        let (pw, ph) = app.preview().dimensions();
+        let (ax, ay) = app
+            .preview()
+            .action_center("btn:primary")
+            .or_else(|| {
+                app.preview()
+                    .overlay_entries()
+                    .into_iter()
+                    .find(|e| e.interactive)
+                    .map(|e| {
+                        (
+                            e.rect.x + e.rect.width * 0.5,
+                            e.rect.y + e.rect.height * 0.5,
+                        )
+                    })
+            })
+            .unwrap();
+        let sx = rect.x + (ax / pw as f32) * rect.width;
+        let sy = rect.y + (ay / ph as f32) * rect.height;
+
+        // Secondary finger lift and non-primary button release must not trigger preview.click.
+        app.dispatch_shell_frame_inputs(
+            &[],
+            &[
+                make_ev(
+                    EventType::PointerDown,
+                    0,
+                    Some(MouseButton::Primary),
+                    sx,
+                    sy,
+                ),
+                make_ev(EventType::PointerDown, 1, None, sx, sy),
+                make_ev(EventType::PointerUp, 1, None, sx, sy),
+                make_ev(
+                    EventType::PointerUp,
+                    0,
+                    Some(MouseButton::Secondary),
+                    sx,
+                    sy,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(app.preview().interactive_clicks(), 0);
+
+        // Dragging past click slop cancels the pending primary tap.
+        app.dispatch_shell_frame_inputs(
+            &[],
+            &[
+                make_ev(EventType::PointerMove, 0, None, sx + 20.0, sy),
+                make_ev(
+                    EventType::PointerUp,
+                    0,
+                    Some(MouseButton::Primary),
+                    sx + 20.0,
+                    sy,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(app.preview().interactive_clicks(), 0);
+
+        // Clean primary tap within slop triggers preview.click once.
+        app.dispatch_shell_frame_inputs(
+            &[],
+            &[
+                make_ev(
+                    EventType::PointerDown,
+                    0,
+                    Some(MouseButton::Primary),
+                    sx,
+                    sy,
+                ),
+                make_ev(
+                    EventType::PointerUp,
+                    0,
+                    Some(MouseButton::Primary),
+                    sx + 2.0,
+                    sy,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(app.preview().interactive_clicks(), 1);
     }
 }

@@ -40,6 +40,9 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private FrameLayout hybridContainer;
     private boolean hybridBridgeAttached;
     private final AccessibilityNodeProvider axProvider;
+    private FormaInputConnection activeInputConnection;
+    private boolean imeActive;
+    private float[] lastCaretRect;
 
     public FormaSurfaceView(Activity hostActivity) {
         super(hostActivity);
@@ -103,15 +106,43 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         }
         hybridContainer = null;
         hostActivity = null;
+        activeInputConnection = null;
+        imeActive = false;
+        lastCaretRect = null;
     }
 
     boolean onVsync(long frameTimeNanos) {
         boolean keepRunning = nativeTick(frameTimeNanos);
         applyPendingHybridOps();
+        syncImeCursorAndVisibility();
         if (hostActivity instanceof FormaActivity) {
             ((FormaActivity) hostActivity).applyClipboardOps();
         }
         return keepRunning;
+    }
+
+    private void syncImeCursorAndVisibility() {
+        float[] caret = nativeGetImeCursorRect();
+        if (caret == null || caret.length != 4) {
+            imeActive = false;
+            lastCaretRect = null;
+            return;
+        }
+        if (activeInputConnection == null) {
+            return;
+        }
+        if (!imeActive) {
+            imeActive = true;
+            activeInputConnection.showSoftInput();
+        }
+        if (lastCaretRect == null
+                || lastCaretRect[0] != caret[0]
+                || lastCaretRect[1] != caret[1]
+                || lastCaretRect[2] != caret[2]
+                || lastCaretRect[3] != caret[3]) {
+            lastCaretRect = caret.clone();
+            activeInputConnection.updateCursorAnchorInfo(caret[0], caret[1], caret[2], caret[3]);
+        }
     }
 
     void applyPendingHybridOps() {
@@ -332,7 +363,9 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
-        return new FormaInputConnection(this, outAttrs);
+        FormaInputConnection conn = new FormaInputConnection(this, outAttrs);
+        this.activeInputConnection = conn;
+        return conn;
     }
 
     @Override
@@ -550,6 +583,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     static native void nativeOnDeleteSurrounding(int beforeUtf16, int afterUtf16);
     static native void nativeOnSetSelection(int startUtf16, int endUtf16);
     static native void nativeOnEditorAction(int actionId);
+    private static native float[] nativeGetImeCursorRect();
     static native void nativeOnClipboardSnapshot(String plainText, String html, String[] uris);
     static native String[] nativeDrainClipboardOps();
     private static native void nativeOnDragDrop(

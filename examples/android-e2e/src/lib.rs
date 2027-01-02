@@ -38,8 +38,50 @@ mod session {
     pub(crate) const MAX_PENDING_CLIPBOARD_OPS: usize = 64;
     /// Upper bound for pointers accepted in a single Android `MotionEvent` JNI batch.
     pub(crate) const MAX_MOTION_POINTERS: usize = 32;
+    /// Upper bound for queued native input events awaiting `nativeTick` (matches `AndroidSurface`).
+    pub(crate) const MAX_PENDING_NATIVE_EVENTS: usize =
+        forma_platform::android::MAX_ANDROID_EVENT_QUEUE;
     /// Logical dp per Android `AXIS_VSCROLL` / `AXIS_HSCROLL` wheel notch.
     pub(crate) const ANDROID_SCROLL_STEP_DP: f32 = 48.0;
+
+    /// Append native events into `queue` while keeping `queue.len() <= max_len` (evicting oldest).
+    pub(crate) fn push_pending_events_bounded(
+        queue: &mut Vec<forma_runtime::native::NativeEvent>,
+        incoming: impl IntoIterator<Item = forma_runtime::native::NativeEvent>,
+        max_len: usize,
+    ) {
+        if max_len == 0 {
+            queue.clear();
+            return;
+        }
+        queue.extend(incoming);
+        if queue.len() > max_len {
+            let overflow = queue.len() - max_len;
+            queue.drain(..overflow);
+        }
+    }
+
+    /// Convert world-logical `ImeCursorRect` into screen-pixel `[x, baseline, lineTop, lineBottom]`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn ime_cursor_rect_to_screen(
+        rect: forma_runtime::ImeCursorRect,
+        metrics: ViewportMetrics,
+    ) -> Option<[f32; 4]> {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.height <= 0.0
+        {
+            return None;
+        }
+        let (x, top) = metrics.logical_to_screen(rect.x, rect.y);
+        let (_, bottom) = metrics.logical_to_screen(rect.x, rect.y + rect.height);
+        let line_top = top as f32;
+        let line_bottom = bottom.max(top) as f32;
+        Some([x as f32, line_bottom, line_top, line_bottom])
+    }
 
     /// Single-pass wire escaper keeping tab-delimited JNI rows lossless and NUL-free.
     #[must_use]
@@ -612,7 +654,7 @@ mod session {
             let sample = PointerSample {
                 pointer_id,
                 kind,
-                button: if matches!(ev_type, EventType::PointerMove) {
+                button: if matches!(ev_type, EventType::PointerMove) || pointer_id != 0 {
                     None
                 } else {
                     Some(MouseButton::Primary)
@@ -1938,5 +1980,90 @@ mod tests {
             }
             other => panic!("expected Scroll, got {other:?}"),
         }
+
+        // Secondary pointer (`pointer_id != 0`) must not claim `MouseButton::Primary` on up/down.
+        let secondary_up = translate_android_motion_samples(
+            id,
+            2,
+            &[0, 1],
+            &[1, 1],
+            &[10.0, 20.0],
+            &[10.0, 20.0],
+            &[0.5, 0.5],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            0,
+            metrics,
+        );
+        assert_eq!(secondary_up.len(), 2);
+        match (&secondary_up[0], &secondary_up[1]) {
+            (NativeEvent::Pointer { sample: s0, .. }, NativeEvent::Pointer { sample: s1, .. }) => {
+                assert_eq!(s0.button, Some(forma_kernel::MouseButton::Primary));
+                assert_eq!(s1.button, None);
+            }
+            other => panic!("expected two Pointer events, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_events_queue_caps_at_256_and_evicts_oldest() {
+        use forma_runtime::WindowId;
+        use forma_runtime::native::NativeEvent;
+
+        let id = WindowId(1);
+        let mut queue = Vec::new();
+        let incoming: Vec<NativeEvent> = (0..(MAX_PENDING_NATIVE_EVENTS + 12))
+            .map(|i| NativeEvent::PointerMoved {
+                id,
+                x: i as f32,
+                y: 0.0,
+            })
+            .collect();
+        push_pending_events_bounded(&mut queue, incoming, MAX_PENDING_NATIVE_EVENTS);
+        assert_eq!(queue.len(), MAX_PENDING_NATIVE_EVENTS);
+        assert_eq!(
+            queue.first(),
+            Some(&NativeEvent::PointerMoved {
+                id,
+                x: 12.0,
+                y: 0.0,
+            })
+        );
+        assert_eq!(
+            queue.last(),
+            Some(&NativeEvent::PointerMoved {
+                id,
+                x: (MAX_PENDING_NATIVE_EVENTS + 11) as f32,
+                y: 0.0,
+            })
+        );
+        push_pending_events_bounded(&mut queue, [], 0);
+        assert!(queue.is_empty());
+
+        let metrics = ViewportMetrics::from_display_and_dpr(1000, 2000, 2.0);
+        assert_eq!(
+            ime_cursor_rect_to_screen(
+                forma_runtime::ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 2.0,
+                    height: 16.0,
+                },
+                metrics,
+            ),
+            Some([20.0, 72.0, 40.0, 72.0])
+        );
+        assert_eq!(
+            ime_cursor_rect_to_screen(
+                forma_runtime::ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 2.0,
+                    height: 0.0,
+                },
+                metrics,
+            ),
+            None
+        );
     }
 }

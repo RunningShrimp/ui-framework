@@ -35,8 +35,9 @@ use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
     HostClipboardQueueBridge, HostHybridQueueBridge, HostPayload, MAX_MOTION_POINTERS,
-    MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_android_env_to_app,
-    apply_session_event, fold_posture_from_jni, pack_node_id, rebuild_app_for_route,
+    MAX_PENDING_NATIVE_EVENTS, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics,
+    apply_android_env_to_app, apply_session_event, fold_posture_from_jni,
+    ime_cursor_rect_to_screen, pack_node_id, push_pending_events_bounded, rebuild_app_for_route,
     safe_area_from_android, sanitize_dpr, translate_android_motion_samples,
     translate_android_scroll, validate_android_clipboard_payload,
 };
@@ -162,8 +163,10 @@ mod jni {
     const IDX_NEW_OBJECT_ARRAY: usize = 172;
     const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
     const IDX_SET_OBJECT_ARRAY_ELEMENT: usize = 174;
+    const IDX_NEW_FLOAT_ARRAY: usize = 181;
     const IDX_GET_INT_ARRAY_REGION: usize = 203;
     const IDX_GET_FLOAT_ARRAY_REGION: usize = 205;
+    const IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
     const IDX_EXCEPTION_CHECK: usize = 228;
 
     /// # Safety
@@ -460,6 +463,61 @@ mod jni {
             return None;
         }
         Some(out)
+    }
+
+    /// Allocate a Java `float[]` via `NewFloatArray` + `SetFloatArrayRegion`.
+    ///
+    /// # Safety
+    /// `env` must be a valid JNI environment pointer for the current thread.
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv*` for the current thread.
+    pub unsafe fn build_float_array(env: *mut JNIEnv, values: &[f32]) -> JFloatArray {
+        if env.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(len) = JSize::try_from(values.len()) else {
+            return ptr::null_mut();
+        };
+        type NewArrFn = unsafe extern "system" fn(*mut JNIEnv, JSize) -> JFloatArray;
+        type SetRegionFn =
+            unsafe extern "system" fn(*mut JNIEnv, JFloatArray, JSize, JSize, *const f32);
+        // SAFETY: `env` is valid and slots 181 / 213 were verified against `jni.h`.
+        let (Some(new_fp), Some(set_fp)) = (unsafe {
+            (
+                slot(env, IDX_NEW_FLOAT_ARRAY),
+                slot(env, IDX_SET_FLOAT_ARRAY_REGION),
+            )
+        }) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: slot 181 matches `jfloatArray (*NewFloatArray)(JNIEnv*, jsize)`.
+        let new_arr: NewArrFn = unsafe { core::mem::transmute(new_fp) };
+        // SAFETY: slot 213 matches `void (*SetFloatArrayRegion)(JNIEnv*, jfloatArray, jsize, jsize, const jfloat*)`.
+        let set_region: SetRegionFn = unsafe { core::mem::transmute(set_fp) };
+        // SAFETY: `env` is valid and `len >= 0`.
+        let arr = unsafe { new_arr(env, len) };
+        // SAFETY: immediate exception check per JNI contract.
+        if arr.is_null() || unsafe { exception_check(env) } {
+            // SAFETY: clears any `NewFloatArray` exception and drops null/partial local ref.
+            unsafe {
+                exception_clear(env);
+                delete_local_ref(env, arr);
+            }
+            return ptr::null_mut();
+        }
+        if len > 0 {
+            // SAFETY: `values` holds `len` readable `f32` elements and `0..len` fits in `arr`.
+            unsafe { set_region(env, arr, 0, len, values.as_ptr()) };
+            // SAFETY: immediate exception check per JNI contract.
+            if unsafe { exception_check(env) } {
+                // SAFETY: clears exception and releases local array ref before returning null.
+                unsafe {
+                    exception_clear(env);
+                    delete_local_ref(env, arr);
+                }
+                return ptr::null_mut();
+            }
+        }
+        arr
     }
 
     /// Allocate a Java `String[]` via UTF-16 `NewString` (immune to Modified-UTF-8 CheckJNI).
@@ -1436,9 +1494,13 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnMotion(
             if events.is_empty() {
                 return;
             }
-            // Preserve strict FIFO ordering against any earlier `push_touch_event` calls.
-            rt.pending_events.extend(host.surface.take_native_events());
-            rt.pending_events.extend(events);
+            // Preserve strict FIFO ordering against any earlier `push_touch_event` calls while bounding queue growth.
+            let prior = host.surface.take_native_events();
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                prior.into_iter().chain(events),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             rt.dirty = true;
         });
     });
@@ -1470,8 +1532,12 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnScroll(
             ) else {
                 return;
             };
-            rt.pending_events.extend(host.surface.take_native_events());
-            rt.pending_events.push(ev);
+            let prior = host.surface.take_native_events();
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                prior.into_iter().chain(std::iter::once(ev)),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             rt.dirty = true;
         });
     });
@@ -1504,8 +1570,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnKey(
                     rt.dirty = true;
                 }
             }
-            rt.pending_events.extend(before);
-            rt.pending_events.extend(after);
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                before.into_iter().chain(after),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             if pushed {
                 rt.dirty = true;
             }
@@ -1780,17 +1849,23 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativePerformAxA
                         let cx = x + w * 0.5;
                         let cy = y + h * 0.5;
                         // Preserve strict FIFO ordering with any earlier touch events.
-                        rt.pending_events.extend(host.surface.take_native_events());
-                        rt.pending_events.push(NativeEvent::PointerPressed {
-                            id: host.window_id,
-                            x: cx,
-                            y: cy,
-                        });
-                        rt.pending_events.push(NativeEvent::PointerReleased {
-                            id: host.window_id,
-                            x: cx,
-                            y: cy,
-                        });
+                        let prior = host.surface.take_native_events();
+                        push_pending_events_bounded(
+                            &mut rt.pending_events,
+                            prior.into_iter().chain([
+                                NativeEvent::PointerPressed {
+                                    id: host.window_id,
+                                    x: cx,
+                                    y: cy,
+                                },
+                                NativeEvent::PointerReleased {
+                                    id: host.window_id,
+                                    x: cx,
+                                    y: cy,
+                                },
+                            ]),
+                            MAX_PENDING_NATIVE_EVENTS,
+                        );
                         rt.dirty = true;
                         true
                     } else {
@@ -2079,11 +2154,34 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnEditorAc
             host.surface
                 .push_key_event(host.window_id, 66, false, false);
             let after = host.surface.take_native_events();
-            rt.pending_events.extend(before);
-            rt.pending_events.extend(after);
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                before.into_iter().chain(after),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             rt.dirty = true;
         });
     });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeGetImeCursorRect(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+) -> jni::JFloatArray {
+    catch_jni(c"e2e_panic nativeGetImeCursorRect", ptr::null_mut(), || {
+        let rect = with_runtime(|rt| {
+            let host = rt.host.as_ref()?;
+            let cursor = host.app.shell_ime_cursor_rect()?;
+            ime_cursor_rect_to_screen(cursor, host.metrics)
+        })
+        .flatten();
+        let Some(values) = rect else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `env` is valid for this JNI call and `values` has 4 stack floats.
+        unsafe { jni::build_float_array(env, &values) }
+    })
 }
 
 #[unsafe(no_mangle)]

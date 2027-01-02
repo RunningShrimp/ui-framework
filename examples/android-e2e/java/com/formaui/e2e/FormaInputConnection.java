@@ -1,6 +1,7 @@
 package com.formaui.e2e;
 
 import android.content.Context;
+import android.graphics.Matrix;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.View;
@@ -31,6 +32,11 @@ final class FormaInputConnection extends BaseInputConnection {
     private int compEnd = -1;
     private int batchDepth;
     private boolean cursorUpdatesMonitor;
+    private boolean hasCaretRect;
+    private float caretX;
+    private float caretY;
+    private float caretLineTop;
+    private float caretLineBottom;
 
     FormaInputConnection(View targetView, EditorInfo outAttrs) {
         super(targetView, true);
@@ -54,29 +60,52 @@ final class FormaInputConnection extends BaseInputConnection {
         }
     }
 
-    /** Publish current selection, composing span, and view transform to the IME. */
+    /** Publish current selection, composing span, screen-offset matrix, and last real caret rect. */
     void updateCursorAnchorInfo() {
-        updateCursorAnchorInfo(0.0f, 0.0f, 0.0f, hostView != null ? hostView.getHeight() : 0.0f);
+        publishCursorAnchorInfo();
     }
 
-    /** Publish insertion marker coordinates plus selection and composing span to the IME. */
+    /** Record real caret metrics and publish selection, composing span, and screen-offset matrix. */
     void updateCursorAnchorInfo(float x, float y, float lineTop, float lineBottom) {
+        if (!Float.isFinite(x)
+                || !Float.isFinite(y)
+                || !Float.isFinite(lineTop)
+                || !Float.isFinite(lineBottom)) {
+            return;
+        }
+        float safeBottom = Math.max(lineTop, lineBottom);
+        float safeBaseline = Math.max(lineTop, Math.min(y, safeBottom));
+        this.caretX = x;
+        this.caretY = safeBaseline;
+        this.caretLineTop = lineTop;
+        this.caretLineBottom = safeBottom;
+        this.hasCaretRect = true;
+        publishCursorAnchorInfo();
+    }
+
+    private void publishCursorAnchorInfo() {
         InputMethodManager imm = resolveImm();
         if (imm == null || hostView == null) {
             return;
         }
-        float safeX = Float.isFinite(x) ? x : 0.0f;
-        float safeY = Float.isFinite(y) ? y : 0.0f;
-        float safeTop = Float.isFinite(lineTop) ? lineTop : 0.0f;
-        float safeBottom = Float.isFinite(lineBottom) && lineBottom >= safeTop ? lineBottom : safeTop;
         CursorAnchorInfo.Builder builder = new CursorAnchorInfo.Builder();
         builder.setSelectionRange(selStart, selEnd);
         if (compStart >= 0 && compEnd > compStart && compEnd <= buffer.length()) {
             builder.setComposingText(compStart, buffer.substring(compStart, compEnd));
         }
-        builder.setMatrix(hostView.getMatrix());
-        builder.setInsertionMarkerLocation(
-                safeX, safeTop, safeY, safeBottom, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION);
+        Matrix screenMatrix = new Matrix(hostView.getMatrix());
+        int[] screenLoc = new int[2];
+        hostView.getLocationOnScreen(screenLoc);
+        screenMatrix.postTranslate(screenLoc[0], screenLoc[1]);
+        builder.setMatrix(screenMatrix);
+        if (hasCaretRect) {
+            builder.setInsertionMarkerLocation(
+                    caretX,
+                    caretLineTop,
+                    caretY,
+                    caretLineBottom,
+                    CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION);
+        }
         try {
             imm.updateCursorAnchorInfo(hostView, builder.build());
         } catch (RuntimeException ignored) {
