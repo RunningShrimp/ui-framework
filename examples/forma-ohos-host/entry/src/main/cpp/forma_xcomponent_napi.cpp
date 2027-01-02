@@ -271,6 +271,7 @@ struct HostState {
     char pending_avoid_area[kMaxAvoidAreaJsonLen + 1] = {};
     size_t pending_avoid_len = 0;
     uint64_t pending_avoid_seq = 0;
+    uint64_t pending_fold_order_seq = 0;
     bool has_pending_fold_posture = false;
     uint8_t pending_fold_is_foldable = 0;
     uint8_t pending_fold_state = 0;
@@ -325,7 +326,13 @@ RustOhosApi g_rust_api;
 OhosImeNativeApi g_ime_api;
 OhosA11yNativeApi g_a11y_api;
 OhosNodeContentNativeApi g_node_content_api;
+// Strict leaf lock: never acquire g_mutex or g_draw_mutex while holding g_tsfn_mutex,
+// and never acquire g_tsfn_mutex while holding g_mutex or g_draw_mutex.
+pthread_mutex_t g_tsfn_mutex = PTHREAD_MUTEX_INITIALIZER;
 napi_threadsafe_function g_a11y_tsfn = nullptr;
+napi_env g_a11y_tsfn_env = nullptr;
+uintptr_t g_a11y_tsfn_gen = 0;
+uintptr_t g_a11y_tsfn_next_gen = 0;
 bool g_rust_api_ready = false;
 
 // Lock order: always acquire g_draw_mutex before g_mutex (never reverse).
@@ -888,7 +895,6 @@ int32_t A11yExecuteActionCB(int64_t element_id, uint32_t action, void* action_ar
     // IPC thread only enqueues under g_mutex; never acquires g_draw_mutex or touches thread_local HOST.
     // OpenHarmony API 13+ callback ABI carries no provider/window user-data, so target the
     // active primary slot (or first registered live slot) until per-provider dispatch exists.
-    napi_threadsafe_function tsfn = nullptr;
     {
         MutexGuard lock(g_mutex);
         HostWindowSlot* target_slot = FindSlotByWindowIdLocked(g_windows.primary_window_id);
@@ -921,10 +927,13 @@ int32_t A11yExecuteActionCB(int64_t element_id, uint32_t action, void* action_ar
         item.text_len = copied_len;
         target_slot->state.pending_a11y_actions[target_slot->state.pending_a11y_count] = item;
         target_slot->state.pending_a11y_count += 1;
-        tsfn = g_a11y_tsfn;
     }
-    if (tsfn != nullptr) {
-        (void)napi_call_threadsafe_function(tsfn, nullptr, napi_tsfn_nonblocking);
+    // Hold leaf g_tsfn_mutex across nonblocking post so env cleanup cannot abort tsfn mid-call.
+    {
+        MutexGuard tsfn_lock(g_tsfn_mutex);
+        if (g_a11y_tsfn != nullptr) {
+            (void)napi_call_threadsafe_function(g_a11y_tsfn, nullptr, napi_tsfn_nonblocking);
+        }
     }
     return 0;
 }
@@ -1140,6 +1149,43 @@ void OnA11yDrainCallJs(napi_env env, napi_value js_cb, void* context, void* data
         return;
     }
     DrainPendingA11yActionsOnUiThread();
+}
+
+void ReplayPendingFoldPosture(
+    const RustOhosApi* api,
+    uint32_t sid,
+    bool has_pending_fold,
+    uint8_t is_foldable,
+    uint8_t state,
+    float x,
+    float y,
+    float w,
+    float h) {
+    if (!has_pending_fold) {
+        return;
+    }
+    const int32_t fold_rc = api->on_fold_posture(sid, is_foldable, state, x, y, w, h);
+    if (fold_rc != 0) {
+        FORMA_LOGW("replaying pending FoldPosture returned %{public}d", fold_rc);
+    }
+}
+
+void ReplayPendingFoldCreases(
+    const RustOhosApi* api,
+    uint32_t sid,
+    bool has_pending_creases,
+    uint8_t is_foldable,
+    uint8_t state,
+    const char* creases_data,
+    size_t creases_len) {
+    if (!has_pending_creases || api->on_fold_creases == nullptr) {
+        return;
+    }
+    const uint8_t* ptr = creases_len > 0 ? reinterpret_cast<const uint8_t*>(creases_data) : nullptr;
+    const int32_t creases_rc = api->on_fold_creases(sid, is_foldable, state, ptr, creases_len);
+    if (creases_rc != 0) {
+        FORMA_LOGW("replaying pending FoldCreases returned %{public}d", creases_rc);
+    }
 }
 
 void ComputeRenderSize(uint64_t surface_w, uint64_t surface_h, uint32_t* out_w, uint32_t* out_h) {
@@ -1696,27 +1742,20 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             FORMA_LOGW("replaying pending AvoidArea returned %{public}d", avoid_rc);
         }
     }
-    if (has_pending_fold) {
-        const int32_t fold_rc = api->on_fold_posture(
-            sid,
-            pending_fold_is_foldable,
-            pending_fold_state,
-            pending_fold_x,
-            pending_fold_y,
-            pending_fold_w,
-            pending_fold_h);
-        if (fold_rc != 0) {
-            FORMA_LOGW("replaying pending FoldPosture returned %{public}d", fold_rc);
-        }
-    }
-    if (has_pending_creases && api->on_fold_creases != nullptr) {
-        const uint8_t* ptr =
-            pending_creases_len > 0 ? reinterpret_cast<const uint8_t*>(pending_creases.data()) : nullptr;
-        const int32_t creases_rc = api->on_fold_creases(
-            sid, pending_creases_is_foldable, pending_creases_state, ptr, pending_creases_len);
-        if (creases_rc != 0) {
-            FORMA_LOGW("replaying pending FoldCreases returned %{public}d", creases_rc);
-        }
+    if (has_pending_fold && has_pending_creases && copied_creases_seq < copied_fold_seq) {
+        ReplayPendingFoldCreases(
+            api, sid, has_pending_creases, pending_creases_is_foldable, pending_creases_state,
+            pending_creases.data(), pending_creases_len);
+        ReplayPendingFoldPosture(
+            api, sid, has_pending_fold, pending_fold_is_foldable, pending_fold_state,
+            pending_fold_x, pending_fold_y, pending_fold_w, pending_fold_h);
+    } else {
+        ReplayPendingFoldPosture(
+            api, sid, has_pending_fold, pending_fold_is_foldable, pending_fold_state,
+            pending_fold_x, pending_fold_y, pending_fold_w, pending_fold_h);
+        ReplayPendingFoldCreases(
+            api, sid, has_pending_creases, pending_creases_is_foldable, pending_creases_state,
+            pending_creases.data(), pending_creases_len);
     }
     if (has_pending_scale && api->set_scale_factor != nullptr) {
         const int32_t scale_rc = api->set_scale_factor(sid, pending_scale);
@@ -2366,6 +2405,94 @@ void ClearPendingException(napi_env env) {
     }
 }
 
+void OnA11yTsfnFinalize(napi_env env, void* finalize_data, void* finalize_hint) {
+    (void)finalize_hint;
+    const uintptr_t gen = reinterpret_cast<uintptr_t>(finalize_data);
+    MutexGuard lock(g_tsfn_mutex);
+    if (g_a11y_tsfn_env == env && g_a11y_tsfn_gen == gen) {
+        g_a11y_tsfn = nullptr;
+        g_a11y_tsfn_env = nullptr;
+        g_a11y_tsfn_gen = 0;
+    }
+}
+
+void CleanupA11yTsfnOnEnvExit(void* arg) {
+    napi_env exiting_env = static_cast<napi_env>(arg);
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        MutexGuard lock(g_tsfn_mutex);
+        if (g_a11y_tsfn != nullptr && g_a11y_tsfn_env == exiting_env) {
+            tsfn = g_a11y_tsfn;
+            g_a11y_tsfn = nullptr;
+            g_a11y_tsfn_env = nullptr;
+            g_a11y_tsfn_gen = 0;
+        }
+    }
+    if (tsfn != nullptr) {
+        (void)napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+    }
+}
+
+void EnsureA11yTsfnInitialized(napi_env env) {
+    uintptr_t gen = 0;
+    {
+        MutexGuard lock(g_tsfn_mutex);
+        if (g_a11y_tsfn != nullptr) {
+            return;
+        }
+        g_a11y_tsfn_next_gen += 1;
+        if (g_a11y_tsfn_next_gen == 0) {
+            g_a11y_tsfn_next_gen = 1;
+        }
+        gen = g_a11y_tsfn_next_gen;
+    }
+    napi_value resource_name = nullptr;
+    if (napi_create_string_utf8(env, "forma_a11y_drain", NAPI_AUTO_LENGTH, &resource_name) != napi_ok) {
+        ClearPendingException(env);
+        return;
+    }
+    napi_threadsafe_function tsfn = nullptr;
+    if (napi_create_threadsafe_function(
+            env, nullptr, nullptr, resource_name, 0, 1, reinterpret_cast<void*>(gen),
+            OnA11yTsfnFinalize, nullptr, OnA11yDrainCallJs, &tsfn) != napi_ok ||
+        tsfn == nullptr) {
+        ClearPendingException(env);
+        return;
+    }
+    (void)napi_unref_threadsafe_function(env, tsfn);
+    bool installed = false;
+    {
+        MutexGuard lock(g_tsfn_mutex);
+        if (g_a11y_tsfn == nullptr) {
+            g_a11y_tsfn = tsfn;
+            g_a11y_tsfn_env = env;
+            g_a11y_tsfn_gen = gen;
+            installed = true;
+        }
+    }
+    if (!installed) {
+        (void)napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+        return;
+    }
+    if (napi_add_env_cleanup_hook(env, CleanupA11yTsfnOnEnvExit, static_cast<void*>(env)) != napi_ok) {
+        ClearPendingException(env);
+        napi_threadsafe_function rollback = nullptr;
+        {
+            MutexGuard lock(g_tsfn_mutex);
+            if (g_a11y_tsfn == tsfn && g_a11y_tsfn_gen == gen) {
+                rollback = g_a11y_tsfn;
+                g_a11y_tsfn = nullptr;
+                g_a11y_tsfn_env = nullptr;
+                g_a11y_tsfn_gen = 0;
+            }
+        }
+        if (rollback != nullptr) {
+            (void)napi_release_threadsafe_function(rollback, napi_tsfn_abort);
+        }
+        FORMA_LOGW("napi_add_env_cleanup_hook failed for a11y tsfn");
+    }
+}
+
 napi_value MakeBool(napi_env env, bool value) {
     napi_value out = nullptr;
     if (napi_get_boolean(env, value, &out) != napi_ok) {
@@ -2485,7 +2612,8 @@ napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
             slot->state.pending_fold_y = y;
             slot->state.pending_fold_w = w;
             slot->state.pending_fold_h = h;
-            slot->state.pending_fold_seq += 1;
+            slot->state.pending_fold_order_seq += 1;
+            slot->state.pending_fold_seq = slot->state.pending_fold_order_seq;
             return MakeBool(env, true);
         }
     }
@@ -2546,7 +2674,8 @@ napi_value JsOnFoldCreases(napi_env env, napi_callback_info info) {
             memcpy(slot->state.pending_fold_creases, buf.data(), written);
             slot->state.pending_fold_creases[written] = '\0';
             slot->state.pending_fold_creases_len = written;
-            slot->state.pending_fold_creases_seq += 1;
+            slot->state.pending_fold_order_seq += 1;
+            slot->state.pending_fold_creases_seq = slot->state.pending_fold_order_seq;
             return MakeBool(env, true);
         }
     }
@@ -2570,6 +2699,9 @@ napi_value JsOnDisplayScale(napi_env env, napi_callback_info info) {
         return MakeBool(env, false);
     }
     const float scale = static_cast<float>(raw_scale);
+    if (!isfinite(scale) || !(scale > 0.0f)) {
+        return MakeBool(env, false);
+    }
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
     uint64_t window_id = 0;
@@ -2738,9 +2870,14 @@ napi_value JsPerformAxAction(napi_env env, napi_callback_info info) {
         return MakeInt32(env, kErrJsInvalidArg);
     }
     char id_buf[32] = {};
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
+        len == 0 || len >= sizeof(id_buf)) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
     size_t id_len = 0;
     if (napi_get_value_string_utf8(env, args[0], id_buf, sizeof(id_buf), &id_len) != napi_ok ||
-        id_len == 0 || id_len >= sizeof(id_buf)) {
+        id_len != len || id_len == 0 || id_len >= sizeof(id_buf)) {
         return MakeInt32(env, kErrJsInvalidArg);
     }
     uint64_t element_id = 0;
@@ -3452,6 +3589,9 @@ napi_value Init(napi_env env, napi_value exports) {
         return nullptr;
     }
 
+    // Initialize wake TSFN before binding AccessibilityProvider callbacks so no early action misses wake.
+    EnsureA11yTsfnInitialized(env);
+
     // Bind native XComponent callbacks when loaded via XComponent({ libraryname: 'forma_ohos_host' }).
     napi_value export_instance = nullptr;
     if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &export_instance) != napi_ok) {
@@ -3492,36 +3632,6 @@ napi_value Init(napi_env env, napi_value exports) {
 
     // Resolve libforma_ohos_napi.so C-ABI symbols unlocked before any surface callback runs.
     (void)EnsureRustApiLoaded();
-
-    bool need_tsfn = false;
-    {
-        MutexGuard lock(g_mutex);
-        need_tsfn = (g_a11y_tsfn == nullptr);
-    }
-    if (need_tsfn) {
-        napi_value resource_name = nullptr;
-        if (napi_create_string_utf8(env, "forma_a11y_drain", NAPI_AUTO_LENGTH, &resource_name) == napi_ok) {
-            napi_threadsafe_function tsfn = nullptr;
-            if (napi_create_threadsafe_function(
-                    env, nullptr, nullptr, resource_name, 0, 1, nullptr, nullptr, nullptr,
-                    OnA11yDrainCallJs, &tsfn) == napi_ok &&
-                tsfn != nullptr) {
-                (void)napi_unref_threadsafe_function(env, tsfn);
-                napi_threadsafe_function dup = nullptr;
-                {
-                    MutexGuard lock(g_mutex);
-                    if (g_a11y_tsfn == nullptr) {
-                        g_a11y_tsfn = tsfn;
-                    } else {
-                        dup = tsfn;
-                    }
-                }
-                if (dup != nullptr) {
-                    (void)napi_release_threadsafe_function(dup, napi_tsfn_abort);
-                }
-            }
-        }
-    }
 
     return exports;
 }

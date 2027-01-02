@@ -583,8 +583,8 @@ export default class EntryAbility extends UIAbility {
         return undefined;
       }
       try {
-        // PENDING-HARDWARE-OHOS: forma_xcomponent_napi.cpp:156 holds a single global HostState g_state;
-        // secondary window XComponent surface routing is deferred beyond Wave 43 Task 4.
+        // PENDING-HARDWARE-OHOS: forma_xcomponent_napi.cpp routes secondary window XComponent
+        // surfaces via the per-window HostWindowTable (kMaxHostWindows = 16); verify on hardware.
         await child.setUIContent('pages/Index');
         if (width !== undefined && height !== undefined) {
           await child.resize(width, height);
