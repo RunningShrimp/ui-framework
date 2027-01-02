@@ -218,12 +218,22 @@ pub fn sync_aria_dom(
     container: &web_sys::Element,
     nodes: &[AriaMirrorNode],
 ) -> Result<(), forma_kernel::FormaError> {
-    use std::collections::{BTreeMap, BTreeSet};
-
     use wasm_bindgen::JsCast;
 
-    let desired_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
-    let mut existing: BTreeMap<String, web_sys::Element> = BTreeMap::new();
+    #[inline(never)]
+    fn find_aria_id(keys: &[String], key: &str) -> Result<usize, usize> {
+        keys.binary_search_by(|k| k.as_str().cmp(key))
+    }
+
+    let mut desired_ids: Vec<&str> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let id = node.id.as_str();
+        if let Err(idx) = desired_ids.binary_search(&id) {
+            desired_ids.insert(idx, id);
+        }
+    }
+    let mut existing_keys: Vec<String> = Vec::new();
+    let mut existing_els: Vec<web_sys::Element> = Vec::new();
     let mut to_remove: Vec<web_sys::Node> = Vec::new();
 
     let mut cur = container.first_child();
@@ -231,8 +241,13 @@ pub fn sync_aria_dom(
         let next = child.next_sibling();
         match child.clone().dyn_into::<web_sys::Element>() {
             Ok(el) => match el.get_attribute("data-forma-id") {
-                Some(id) if desired_ids.contains(id.as_str()) && !existing.contains_key(&id) => {
-                    existing.insert(id, el);
+                Some(id) if desired_ids.binary_search(&id.as_str()).is_ok() => {
+                    if let Err(idx) = find_aria_id(&existing_keys, &id) {
+                        existing_keys.insert(idx, id);
+                        existing_els.insert(idx, el);
+                    } else {
+                        to_remove.push(child);
+                    }
                 }
                 _ => to_remove.push(child),
             },
@@ -246,7 +261,9 @@ pub fn sync_aria_dom(
     }
 
     for node in nodes {
-        if let Some(el) = existing.get(&node.id) {
+        if let Ok(idx) = find_aria_id(&existing_keys, &node.id)
+            && let Some(el) = existing_els.get(idx)
+        {
             apply_aria_attributes(el, node);
         } else {
             let el = document.create_element("div").map_err(|_| {

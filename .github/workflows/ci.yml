@@ -482,6 +482,14 @@ jobs:
           wasm-opt --version | grep -q '134'
           bash scripts/check-web-e2e.sh
 
+      - name: upload wasm size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-size-report-ci-smoke
+          path: target/wasm-size-report.json
+          if-no-files-found: error
+
   miri:
     name: miri (forma-kernel)
     runs-on: ubuntu-latest

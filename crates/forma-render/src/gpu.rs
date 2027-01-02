@@ -2864,8 +2864,8 @@ impl GpuBackend {
             {
                 self.deterministic_frame_sig == Some(sig)
                     && frame_map
-                        .keys()
-                        .all(|k| self.active_atlas_map.peek(k).is_some())
+                        .iter()
+                        .all(|(k, _)| self.active_atlas_map.peek(k).is_some())
             } else {
                 self.deterministic_frame_sig == Some(sig)
             };

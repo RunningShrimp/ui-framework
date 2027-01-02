@@ -536,6 +536,14 @@ jobs:
           wasm-opt --version | grep -q '134'
           bash scripts/check-web-e2e.sh
 
+      - name: upload wasm size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-size-report-web-cdp
+          path: target/wasm-size-report.json
+          if-no-files-found: error
+
       - name: cross-backend golden check (cpu,gpu,web)
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.

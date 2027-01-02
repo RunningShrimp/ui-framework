@@ -4,7 +4,7 @@
 //! [`ComputeBridge::drain_budgeted`] **必须在 UI 线程调用**(P0/P1 阶段,P3 布局前),
 //! 严禁从工作线程直接变更 `FrameEngine` 或响应式 `Signal`。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::Condvar;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
@@ -1289,7 +1289,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
     ) -> Result<CommitReport, E> {
         let start_ns = monotonic_now_ns();
         let mut report = CommitReport::default();
-        let mut finished_ids = BTreeSet::new();
+        let mut finished_ids: Vec<JobId> = Vec::new();
         let mut pending = std::mem::take(&mut *lock_unpoison(&self.events));
 
         while let Some(ev) = pending.pop_front() {
@@ -1310,8 +1310,10 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 .last_applied_job_id
                 .is_some_and(|last_id| ev.id() < last_id);
             if stale_epoch || stale_same_epoch {
-                if let Some(id) = finished_id {
-                    finished_ids.insert(id);
+                if let Some(id) = finished_id
+                    && !finished_ids.contains(&id)
+                {
+                    finished_ids.push(id);
                 }
                 report.dropped_stale += 1;
                 continue;
@@ -1337,8 +1339,10 @@ impl<T: Send + 'static> ComputeBridge<T> {
                         .map_or(id, |prev| if id > prev { id } else { prev }),
                 );
             }
-            if let Some(id) = finished_id {
-                finished_ids.insert(id);
+            if let Some(id) = finished_id
+                && !finished_ids.contains(&id)
+            {
+                finished_ids.push(id);
             }
             report.committed += 1;
         }

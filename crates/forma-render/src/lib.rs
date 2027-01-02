@@ -684,8 +684,8 @@ mod cpu_backend {
                 {
                     scratch.deterministic_frame_sig == Some(sig)
                         && frame_map
-                            .keys()
-                            .all(|k| scratch.active_atlas_map.peek(k).is_some())
+                            .iter()
+                            .all(|(k, _)| scratch.active_atlas_map.peek(k).is_some())
                 } else {
                     scratch.deterministic_frame_sig == Some(sig)
                 };
@@ -713,7 +713,7 @@ mod cpu_backend {
                 scratch.deterministic_frame_sig = Some(sig);
                 return true;
             }
-            let mut unseen = std::collections::BTreeMap::new();
+            let mut unseen: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
             for (k, v) in frame_map {
                 if scratch.active_atlas_map.get(&k).is_none() {
                     let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
@@ -721,15 +721,15 @@ mod cpu_backend {
                         .active_atlas_map
                         .insert_with_bytes(k.clone(), v, cost)
                     {
-                        unseen.insert(k, v);
+                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut unseen, k, v);
                     }
                 }
             }
             if !unseen.is_empty() {
-                let mut retained = std::collections::BTreeMap::new();
+                let mut retained: Vec<(crate::glyph_atlas::GlyphAtlasKey, [u8; 4])> = Vec::new();
                 for (k, v) in unseen {
                     if scratch.active_atlas_map.peek(&k).is_some() {
-                        retained.insert(k, v);
+                        let _ = crate::glyph_atlas::insert_glyph_key_if_absent(&mut retained, k, v);
                     }
                 }
                 crate::glyph_atlas::preheat_resources(

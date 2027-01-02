@@ -4,7 +4,6 @@
 //! 动作处理器分离存储,并直接委托内核的 P3–P7 写守卫(`check_write_guard`)。
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use forma_kernel::{
@@ -28,16 +27,41 @@ pub struct AgentActionMeta {
     pub risk: RiskTier,
 }
 
+#[inline(never)]
+fn find_u64_idx<T>(entries: &[(u64, T)], key: u64) -> Result<usize, usize> {
+    entries.binary_search_by_key(&key, |(k, _)| *k)
+}
+
+fn upsert_u64<T>(entries: &mut Vec<(u64, T)>, key: u64, val: T) {
+    match find_u64_idx(entries, key) {
+        Ok(idx) => {
+            entries[idx].1 = val;
+        }
+        Err(idx) => entries.insert(idx, (key, val)),
+    }
+}
+
+fn remove_u64<T>(entries: &mut Vec<(u64, T)>, key: u64) -> Option<T> {
+    let idx = find_u64_idx(entries, key).ok()?;
+    Some(entries.remove(idx).1)
+}
+
+fn insert_u64_if_absent<T>(entries: &mut Vec<(u64, T)>, key: u64, val: T) {
+    if let Err(idx) = find_u64_idx(entries, key) {
+        entries.insert(idx, (key, val));
+    }
+}
+
 struct ViewContextInner {
     owner: Owner,
     ctx: ReactiveContext,
     next_callback_id: Cell<u32>,
     // 清除渲染期回调时递增,防止回调执行中重入 clear 后被错误回填。
     render_gen: Cell<u64>,
-    render_callbacks: RefCell<BTreeMap<CallbackId, CallbackFn>>,
-    persistent_callbacks: RefCell<BTreeMap<CallbackId, CallbackFn>>,
-    command_handlers: RefCell<BTreeMap<CommandId, CallbackFn>>,
-    agent_actions: RefCell<BTreeMap<CommandId, AgentActionMeta>>,
+    render_callbacks: RefCell<Vec<(u64, CallbackFn)>>,
+    persistent_callbacks: RefCell<Vec<(u64, CallbackFn)>>,
+    command_handlers: RefCell<Vec<(u64, CallbackFn)>>,
+    agent_actions: RefCell<Vec<(u64, AgentActionMeta)>>,
     last_error: Rc<RefCell<Option<FormaError>>>,
     disposed: Cell<bool>,
 }
@@ -65,10 +89,10 @@ impl ViewContext {
                 ctx,
                 next_callback_id: Cell::new(1),
                 render_gen: Cell::new(0),
-                render_callbacks: RefCell::new(BTreeMap::new()),
-                persistent_callbacks: RefCell::new(BTreeMap::new()),
-                command_handlers: RefCell::new(BTreeMap::new()),
-                agent_actions: RefCell::new(BTreeMap::new()),
+                render_callbacks: RefCell::new(Vec::new()),
+                persistent_callbacks: RefCell::new(Vec::new()),
+                command_handlers: RefCell::new(Vec::new()),
+                agent_actions: RefCell::new(Vec::new()),
                 last_error: Rc::new(RefCell::new(None)),
                 disposed: Cell::new(false),
             }),
@@ -140,10 +164,11 @@ impl ViewContext {
     pub fn register_render_callback(&self, handler: impl FnMut() + 'static) -> CallbackId {
         let id = self.alloc_callback_id();
         if !self.inner.disposed.get() {
-            self.inner
-                .render_callbacks
-                .borrow_mut()
-                .insert(id, Box::new(handler));
+            upsert_u64(
+                &mut self.inner.render_callbacks.borrow_mut(),
+                u64::from(id.0),
+                Box::new(handler),
+            );
         }
         id
     }
@@ -160,10 +185,11 @@ impl ViewContext {
     pub fn register_persistent_callback(&self, handler: impl FnMut() + 'static) -> CallbackId {
         let id = self.alloc_callback_id();
         if !self.inner.disposed.get() {
-            self.inner
-                .persistent_callbacks
-                .borrow_mut()
-                .insert(id, Box::new(handler));
+            upsert_u64(
+                &mut self.inner.persistent_callbacks.borrow_mut(),
+                u64::from(id.0),
+                Box::new(handler),
+            );
         }
         id
     }
@@ -173,28 +199,34 @@ impl ViewContext {
     /// 调用前取出闭包并释放 `RefCell` 借用,避免处理器重入上下文时 panic。
     pub fn invoke_callback(&self, id: CallbackId) -> bool {
         let render_gen = self.inner.render_gen.get();
-        let render_cb = self.inner.render_callbacks.borrow_mut().remove(&id);
+        let render_cb = remove_u64(
+            &mut self.inner.render_callbacks.borrow_mut(),
+            u64::from(id.0),
+        );
         if let Some(mut handler) = render_cb {
             handler();
             if !self.inner.disposed.get() && self.inner.render_gen.get() == render_gen {
-                self.inner
-                    .render_callbacks
-                    .borrow_mut()
-                    .entry(id)
-                    .or_insert(handler);
+                insert_u64_if_absent(
+                    &mut self.inner.render_callbacks.borrow_mut(),
+                    u64::from(id.0),
+                    handler,
+                );
             }
             return true;
         }
 
-        let persistent_cb = self.inner.persistent_callbacks.borrow_mut().remove(&id);
+        let persistent_cb = remove_u64(
+            &mut self.inner.persistent_callbacks.borrow_mut(),
+            u64::from(id.0),
+        );
         if let Some(mut handler) = persistent_cb {
             handler();
             if !self.inner.disposed.get() {
-                self.inner
-                    .persistent_callbacks
-                    .borrow_mut()
-                    .entry(id)
-                    .or_insert(handler);
+                insert_u64_if_absent(
+                    &mut self.inner.persistent_callbacks.borrow_mut(),
+                    u64::from(id.0),
+                    handler,
+                );
             }
             return true;
         }
@@ -204,24 +236,21 @@ impl ViewContext {
     /// 注册持久命令处理器(按 [`CommandId`] 索引,跨重渲染保留直至 [`Self::dispose`])。
     pub fn on_command(&self, id: CommandId, handler: impl FnMut() + 'static) {
         if !self.inner.disposed.get() {
-            self.inner
-                .command_handlers
-                .borrow_mut()
-                .insert(id, Box::new(handler));
+            upsert_u64(
+                &mut self.inner.command_handlers.borrow_mut(),
+                id.0,
+                Box::new(handler),
+            );
         }
     }
 
     /// 调用指定命令处理器;未注册返回 `false`。
     pub fn invoke_command(&self, id: CommandId) -> bool {
-        let command_cb = self.inner.command_handlers.borrow_mut().remove(&id);
+        let command_cb = remove_u64(&mut self.inner.command_handlers.borrow_mut(), id.0);
         if let Some(mut handler) = command_cb {
             handler();
             if !self.inner.disposed.get() {
-                self.inner
-                    .command_handlers
-                    .borrow_mut()
-                    .entry(id)
-                    .or_insert(handler);
+                insert_u64_if_absent(&mut self.inner.command_handlers.borrow_mut(), id.0, handler);
             }
             return true;
         }
@@ -243,8 +272,9 @@ impl ViewContext {
         let description = description.into();
         let id = CommandId::from_name(&name);
         if !self.inner.disposed.get() {
-            self.inner.agent_actions.borrow_mut().insert(
-                id,
+            upsert_u64(
+                &mut self.inner.agent_actions.borrow_mut(),
+                id.0,
                 AgentActionMeta {
                     id,
                     name,
@@ -263,8 +293,8 @@ impl ViewContext {
         self.inner
             .agent_actions
             .borrow()
-            .values()
-            .cloned()
+            .iter()
+            .map(|(_, v)| v.clone())
             .collect()
     }
 

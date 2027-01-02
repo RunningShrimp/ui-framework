@@ -5,7 +5,6 @@
 //!   uber-shader、`GlyphCellRasterizer` 字形图集与两遍模板填充直接呈现 `PresentFrame::SceneDirect`。
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -3412,10 +3411,64 @@ struct LocalGlyphKey {
 }
 
 #[cfg(feature = "cpu")]
+#[inline(never)]
+fn find_local_glyph_key(keys: &[LocalGlyphKey], key: &LocalGlyphKey) -> Result<usize, usize> {
+    keys.binary_search(key)
+}
+
+#[cfg(feature = "cpu")]
+struct GlyphSlotMap {
+    keys: Vec<LocalGlyphKey>,
+    vals: Vec<(u32, AtlasGlyphEntry)>,
+}
+
+#[cfg(feature = "cpu")]
+impl GlyphSlotMap {
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+
+    fn get(&self, key: &LocalGlyphKey) -> Option<&(u32, AtlasGlyphEntry)> {
+        let idx = find_local_glyph_key(&self.keys, key).ok()?;
+        self.vals.get(idx)
+    }
+
+    fn insert(&mut self, key: LocalGlyphKey, val: (u32, AtlasGlyphEntry)) {
+        match find_local_glyph_key(&self.keys, &key) {
+            Ok(idx) => {
+                self.vals[idx] = val;
+            }
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, val);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.vals.clear();
+    }
+
+    fn evict_at(&mut self, epoch: u32, x: u16, y: u16) {
+        for idx in (0..self.vals.len()).rev() {
+            let (ep, ref e) = self.vals[idx];
+            if ep == epoch && e.x == x && e.y == y {
+                self.keys.remove(idx);
+                self.vals.remove(idx);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cpu")]
 struct TargetGlyphAtlas<'a> {
     rasterizer: &'a mut forma_render::glyph_atlas::GlyphCellRasterizer,
     packer: &'a mut ShelfAtlasPacker,
-    map: &'a mut BTreeMap<LocalGlyphKey, (u32, AtlasGlyphEntry)>,
+    map: &'a mut GlyphSlotMap,
     page_epoch: &'a mut u32,
     scale_factor: f32,
 }
@@ -3529,10 +3582,8 @@ impl GlyphAtlasLookup for TargetGlyphAtlas<'_> {
                 prev_w,
                 prev_h,
             }) => {
-                // Evict stale occupant at `(x, y)` without an extra reverse `BTreeMap` (`ADR-026`).
-                self.map.retain(|_, &mut (ep, ref e)| {
-                    !(ep == *self.page_epoch && e.x == x && e.y == y)
-                });
+                // Evict stale occupant at `(x, y)` without an extra reverse map (`ADR-026`).
+                self.map.evict_at(*self.page_epoch, x, y);
                 if cell.width < prev_w || cell.height < prev_h {
                     upload_w = cell.width.max(prev_w);
                     upload_h = cell.height.max(prev_h);
@@ -3622,7 +3673,7 @@ pub struct WebGpuCanvasTarget {
     #[cfg(feature = "cpu")]
     glyph_packer: ShelfAtlasPacker,
     #[cfg(feature = "cpu")]
-    glyph_map: BTreeMap<LocalGlyphKey, (u32, AtlasGlyphEntry)>,
+    glyph_map: GlyphSlotMap,
     #[cfg(feature = "cpu")]
     atlas_page_epoch: u32,
     #[cfg(feature = "cpu")]
@@ -3661,7 +3712,7 @@ impl WebGpuCanvasTarget {
             #[cfg(feature = "cpu")]
             glyph_packer: ShelfAtlasPacker::new(ATLAS_SIZE, ATLAS_SIZE, ATLAS_PADDING),
             #[cfg(feature = "cpu")]
-            glyph_map: BTreeMap::new(),
+            glyph_map: GlyphSlotMap::new(),
             #[cfg(feature = "cpu")]
             atlas_page_epoch: 0,
             #[cfg(feature = "cpu")]

@@ -15,13 +15,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use forma_design::dlp::ButtonOrder;
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+use forma_kernel::Paint;
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+use forma_kernel::contrast_ratio;
 use forma_kernel::{
     AccessibilityTree, Affine2D, BackendKind, ColorRole, FoldPosture, FormaError, FrameStats,
-    ImageBuffer, ImageFit, Key, ListenerId, LuminanceStats, NodeId, Paint, PixelBuffer,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem,
-    Stroke, contrast_ratio,
+    ImageBuffer, ImageFit, Key, ListenerId, LuminanceStats, NodeId, PixelBuffer, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem, Stroke,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
@@ -31,9 +35,9 @@ use forma_runtime::{
 };
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
-use forma_rust_dsl::widgets::{
-    Badge, BadgeTone, Card, Chip, CodeView, Divider, SearchInput, Tabs, TreeNode, TreeView,
-};
+use forma_rust_dsl::widgets::{Badge, BadgeTone, Chip, SearchInput, Tabs, TreeNode, TreeView};
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+use forma_rust_dsl::widgets::{Card, CodeView, Divider};
 #[cfg(feature = "json-export")]
 use serde_json::{Value, json};
 
@@ -101,6 +105,7 @@ struct ShellPalette {
     on_accent: [u8; 4],
     danger: [u8; 4],
     radius_sm: f32,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     radius_md: f32,
     border_w: f32,
     window_decoration: WindowDecoration,
@@ -140,6 +145,7 @@ impl ShellPalette {
             on_accent: tokens.get(ColorRole::OnAccent),
             danger: tokens.get(ColorRole::Danger),
             radius_sm: radii.sm.max(0.0),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             radius_md: radii.md.max(0.0),
             border_w,
             window_decoration: profile.window_decoration,
@@ -313,6 +319,7 @@ pub struct WorkbenchApp {
     search_query: String,
     inspector_tab: usize,
     mobile_tab: usize,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     tablet_show_inspector: bool,
     command_palette_open: bool,
     expanded_groups: BTreeSet<String>,
@@ -423,7 +430,9 @@ impl WorkbenchApp {
             preview: &preview,
             search_query: "",
             inspector_tab: 0,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             mobile_tab: 0,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             tablet_show_inspector: false,
             command_palette_open: false,
             expanded_groups: &expanded_groups,
@@ -467,6 +476,7 @@ impl WorkbenchApp {
             search_query: String::new(),
             inspector_tab: 0,
             mobile_tab: 0,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             tablet_show_inspector: false,
             command_palette_open: false,
             expanded_groups,
@@ -1371,6 +1381,7 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:locale" => {
                 addons.locale = match addons.locale {
                     LocaleOption::ZhCn => LocaleOption::EnUs,
@@ -1380,6 +1391,7 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:device" => {
                 addons.device = match addons.device {
                     DevicePreset::Compact => DevicePreset::Medium,
@@ -1407,56 +1419,67 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:scale:inc" => {
                 addons.text_scale = (addons.text_scale + 0.15).clamp(0.8, 3.0);
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:scale:dec" => {
                 addons.text_scale = (addons.text_scale - 0.15).clamp(0.8, 3.0);
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:scale:300" => {
                 addons.text_scale = 3.0;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:bounds" => {
                 addons.overlay.bounds = !addons.overlay.bounds;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:hit" => {
                 addons.overlay.hit_rects = !addons.overlay.hit_rects;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:focus" => {
                 addons.overlay.focus_order = !addons.overlay.focus_order;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:grid" => {
                 addons.overlay.grid = !addons.overlay.grid;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:safe" => {
                 addons.overlay.safe_area = !addons.overlay.safe_area;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:voronoi" => {
                 addons.overlay.voronoi = !addons.overlay.voronoi;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:apca" => {
                 addons.overlay.apca = !addons.overlay.apca;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "wb:overlay:ax_tags" => {
                 addons.overlay.ax_tags = !addons.overlay.ax_tags;
                 self.preview.apply_addons(addons)?;
@@ -1483,10 +1506,12 @@ impl WorkbenchApp {
                 }
                 return Ok(false);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "tablet:view:0" => {
                 self.tablet_show_inspector = false;
                 return Ok(true);
             }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             "tablet:view:1" => {
                 self.tablet_show_inspector = true;
                 return Ok(true);
@@ -1494,6 +1519,7 @@ impl WorkbenchApp {
             _ => {}
         }
 
+        #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
         if let Some(slug) = action.strip_prefix("theme:") {
             if let Some(theme) = ThemeMode::parse(slug) {
                 addons.theme = theme;
@@ -1530,13 +1556,14 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
-        } else if let Some(slug) = action.strip_prefix("wb:align:") {
-            if let Some(align) = AlignmentOption::parse(slug) {
-                addons.alignment = align;
-                self.preview.apply_addons(addons)?;
-                return Ok(true);
-            }
-        } else if let Some(case_id) = action.strip_prefix("case:") {
+        } else if let Some(slug) = action.strip_prefix("wb:align:")
+            && let Some(align) = AlignmentOption::parse(slug)
+        {
+            addons.alignment = align;
+            self.preview.apply_addons(addons)?;
+            return Ok(true);
+        }
+        if let Some(case_id) = action.strip_prefix("case:") {
             if let Some(entry) = self.catalog.find(case_id).cloned() {
                 self.preview.load_case(entry)?;
                 self.command_palette_open = false;
@@ -1566,11 +1593,6 @@ impl WorkbenchApp {
                 let _ = endpoint;
                 return Ok(false);
             }
-        } else if let Some(mob_raw) = action.strip_prefix("mobile:") {
-            if let Ok(idx) = mob_raw.parse::<usize>() {
-                self.mobile_tab = idx.min(3);
-                return Ok(true);
-            }
         } else if let Some(group_id) = action.strip_prefix("tree:toggle:") {
             if !self.expanded_groups.remove(group_id) {
                 self.expanded_groups.insert(group_id.to_owned());
@@ -1578,6 +1600,13 @@ impl WorkbenchApp {
             return Ok(true);
         } else if let Some(knob_cmd) = action.strip_prefix("knob:") {
             return self.execute_knob_action(knob_cmd);
+        }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+        if let Some(mob_raw) = action.strip_prefix("mobile:")
+            && let Ok(idx) = mob_raw.parse::<usize>()
+        {
+            self.mobile_tab = idx.min(3);
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1674,7 +1703,9 @@ impl WorkbenchApp {
             preview: &self.preview,
             search_query: &self.search_query,
             inspector_tab: self.inspector_tab,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             mobile_tab: self.mobile_tab,
+            #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
             tablet_show_inspector: self.tablet_show_inspector,
             command_palette_open: self.command_palette_open,
             expanded_groups: &self.expanded_groups,
@@ -1733,7 +1764,9 @@ struct ShellRenderCtx<'a> {
     preview: &'a PreviewViewport,
     search_query: &'a str,
     inspector_tab: usize,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     mobile_tab: usize,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     tablet_show_inspector: bool,
     command_palette_open: bool,
     expanded_groups: &'a BTreeSet<String>,
@@ -1869,12 +1902,14 @@ fn apply_shell_theme(engine: &mut FrameEngine, preview: &PreviewViewport, _palet
 }
 
 fn build_shell_view(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
-    let mode = ShellLayoutMode::from_width(ctx.width);
-    let base = match mode {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+    let base = match ShellLayoutMode::from_width(ctx.width) {
         ShellLayoutMode::Desktop => build_desktop_shell(ctx, pal),
         ShellLayoutMode::Tablet => build_tablet_shell(ctx, pal),
         ShellLayoutMode::Mobile => build_mobile_shell(ctx, pal),
     };
+    #[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+    let base = build_desktop_shell(ctx, pal);
     if ctx.command_palette_open {
         let palette_card = build_command_palette(ctx, pal);
         // Wrap base + modal scrim/card in a single root column overlay fallback using fixed height
@@ -1893,6 +1928,30 @@ fn build_shell_view(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+fn build_command_palette(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    Element::new(Role::Dialog, "Command Palette Scrim")
+        .direction(Direction::Column)
+        .align(Align::Center)
+        .justify(Justify::Start)
+        .width(ctx.width as f32)
+        .padding(12.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.accent,
+        })
+        .push(Text::title("Command Palette").color(pal.ink))
+        .push(
+            Element::row(6.0)
+                .push(Button::new("Close").action("wb:palette:close"))
+                .push(Button::new("Toggle Dark").action("wb:theme"))
+                .push(Button::new("Reset Knobs").action("wb:reset_knobs")),
+        )
+        .into()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_command_palette(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let w = (ctx.width as f32 - 24.0).clamp(280.0, 560.0);
     let mut card = Card::new("Command Palette")
@@ -2047,6 +2106,7 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
     let eff = resolve_effective_root_insets(
@@ -2122,6 +2182,7 @@ fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
     let active = ctx.preview.active_case();
@@ -2218,6 +2279,7 @@ fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_mobile_preview_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     let strip_h = 44.0_f32;
     let stage_h = (h - strip_h).max(0.0);
@@ -2259,6 +2321,7 @@ fn build_mobile_preview_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f3
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_mobile_catalog_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     let query_lc = ctx.search_query.to_ascii_lowercase();
     let mut list = Element::column(4.0)
@@ -2311,6 +2374,7 @@ fn build_mobile_catalog_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f3
     list.into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_mobile_knobs_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     Element::column(8.0)
         .width(w)
@@ -2322,6 +2386,7 @@ fn build_mobile_knobs_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32,
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_mobile_addons_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     Element::column(8.0)
         .width(w)
@@ -2504,6 +2569,10 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
     };
 
     let preview_px = ctx.preview.pixel_buffer();
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(feature = "full-showcase")),
+        allow(unused_mut)
+    )]
     let mut paint_items = vec![SceneItem::Image {
         rect: Rect {
             x: 0.0,
@@ -2517,106 +2586,109 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
         clip: None,
     }];
 
-    // Crisp 8dp baseline grid overlay (`LayoutGuidesAddon`).
-    if addons.overlay.grid {
-        let mut gx = 8.0_f32;
-        while gx < draw_w {
-            paint_items.push(SceneItem::Rect {
-                rect: Rect {
-                    x: gx,
-                    y: 0.0,
-                    width: 1.0,
-                    height: draw_h,
-                },
-                rgba: [14, 165, 233, 45],
-                clip: None,
-            });
-            gx += 8.0;
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+    {
+        // Crisp 8dp baseline grid overlay (`LayoutGuidesAddon`).
+        if addons.overlay.grid {
+            let mut gx = 8.0_f32;
+            while gx < draw_w {
+                paint_items.push(SceneItem::Rect {
+                    rect: Rect {
+                        x: gx,
+                        y: 0.0,
+                        width: 1.0,
+                        height: draw_h,
+                    },
+                    rgba: [14, 165, 233, 45],
+                    clip: None,
+                });
+                gx += 8.0;
+            }
+            let mut gy = 8.0_f32;
+            while gy < draw_h {
+                paint_items.push(SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: gy,
+                        width: draw_w,
+                        height: 1.0,
+                    },
+                    rgba: [14, 165, 233, 45],
+                    clip: None,
+                });
+                gy += 8.0;
+            }
         }
-        let mut gy = 8.0_f32;
-        while gy < draw_h {
+
+        // Translucent safe-area guide overlays (`LayoutGuidesAddon`).
+        if addons.overlay.safe_area {
+            let top_h = (ctx.safe_area.top.max(24.0)).min(draw_h * 0.25);
+            let bot_h = (ctx.safe_area.bottom.max(20.0)).min(draw_h * 0.2);
             paint_items.push(SceneItem::Rect {
                 rect: Rect {
                     x: 0.0,
-                    y: gy,
+                    y: 0.0,
                     width: draw_w,
-                    height: 1.0,
+                    height: top_h,
                 },
-                rgba: [14, 165, 233, 45],
+                rgba: [244, 63, 94, 52],
                 clip: None,
             });
-            gy += 8.0;
+            paint_items.push(SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: draw_h - bot_h,
+                    width: draw_w,
+                    height: bot_h,
+                },
+                rgba: [244, 63, 94, 52],
+                clip: None,
+            });
         }
-    }
 
-    // Translucent safe-area guide overlays (`LayoutGuidesAddon`).
-    if addons.overlay.safe_area {
-        let top_h = (ctx.safe_area.top.max(24.0)).min(draw_h * 0.25);
-        let bot_h = (ctx.safe_area.bottom.max(20.0)).min(draw_h * 0.2);
-        paint_items.push(SceneItem::Rect {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: draw_w,
-                height: top_h,
-            },
-            rgba: [244, 63, 94, 52],
-            clip: None,
-        });
-        paint_items.push(SceneItem::Rect {
-            rect: Rect {
-                x: 0.0,
-                y: draw_h - bot_h,
-                width: draw_w,
-                height: bot_h,
-            },
-            rgba: [244, 63, 94, 52],
-            clip: None,
-        });
-    }
-
-    // Layout bounds / hit-rects / focus indicators from live preview engine.
-    if addons.overlay.bounds || addons.overlay.hit_rects || addons.overlay.focus_order {
-        let sx = draw_w / pw as f32;
-        let sy = draw_h / ph as f32;
-        for entry in ctx.preview.overlay_entries() {
-            if !entry.interactive && !addons.overlay.bounds {
-                continue;
+        // Layout bounds / hit-rects / focus indicators from live preview engine.
+        if addons.overlay.bounds || addons.overlay.hit_rects || addons.overlay.focus_order {
+            let sx = draw_w / pw as f32;
+            let sy = draw_h / ph as f32;
+            for entry in ctx.preview.overlay_entries() {
+                if !entry.interactive && !addons.overlay.bounds {
+                    continue;
+                }
+                let r = Rect {
+                    x: entry.rect.x * sx,
+                    y: entry.rect.y * sy,
+                    width: (entry.rect.width * sx).max(2.0),
+                    height: (entry.rect.height * sy).max(2.0),
+                };
+                let color = if entry.focused {
+                    [250, 204, 21, 230]
+                } else if entry.interactive && addons.overlay.hit_rects {
+                    [239, 68, 68, 200]
+                } else {
+                    [56, 189, 248, 160]
+                };
+                paint_items.push(SceneItem::RoundedRect {
+                    rect: r,
+                    radii: [2.0; 4],
+                    fill: Paint::Solid([0, 0, 0, 0]),
+                    border: Some(Stroke { width: 1.0, color }),
+                    clip: None,
+                });
             }
-            let r = Rect {
-                x: entry.rect.x * sx,
-                y: entry.rect.y * sy,
-                width: (entry.rect.width * sx).max(2.0),
-                height: (entry.rect.height * sy).max(2.0),
-            };
-            let color = if entry.focused {
-                [250, 204, 21, 230]
-            } else if entry.interactive && addons.overlay.hit_rects {
-                [239, 68, 68, 200]
-            } else {
-                [56, 189, 248, 160]
-            };
-            paint_items.push(SceneItem::RoundedRect {
-                rect: r,
-                radii: [2.0; 4],
-                fill: Paint::Solid([0, 0, 0, 0]),
-                border: Some(Stroke { width: 1.0, color }),
+        }
+
+        if addons.device == DevicePreset::Foldable {
+            paint_items.push(SceneItem::Rect {
+                rect: Rect {
+                    x: (draw_w * 0.5) - 1.5,
+                    y: 0.0,
+                    width: 3.0,
+                    height: draw_h,
+                },
+                rgba: [245, 158, 11, 200],
                 clip: None,
             });
         }
-    }
-
-    if addons.device == DevicePreset::Foldable {
-        paint_items.push(SceneItem::Rect {
-            rect: Rect {
-                x: (draw_w * 0.5) - 1.5,
-                y: 0.0,
-                width: 3.0,
-                height: draw_h,
-            },
-            rgba: [245, 158, 11, 200],
-            clip: None,
-        });
     }
 
     Element::new(Role::Generic, "Live Preview Stage")
@@ -2642,27 +2714,50 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
 }
 
 fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
-    let active = ctx.preview.active_case();
     let mut tabs_state = TabsState::new(INSPECTOR_TAB_COUNT);
     let current_tab = ctx.inspector_tab.min(INSPECTOR_TAB_COUNT - 1);
     let _ = tabs_state.select(current_tab);
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+    let inspector_body: View = {
+        let active = ctx.preview.active_case();
+        match current_tab {
+            0 => build_knobs_controls(ctx, pal, false),
+            1 => build_addons_controls(ctx, pal, false),
+            2 => {
+                let mut col = Element::column(6.0)
+                    .push(Text::caption("RESOLVED TOKENS & WCAG").color(pal.muted))
+                    .push(build_wcag_badges(ctx, pal));
+                for line in ctx.preview.token_summary_lines() {
+                    col = col.push(Text::caption(line).color(pal.ink));
+                }
+                col.into()
+            }
+            3 => {
+                let mut col = Element::column(6.0)
+                    .push(Text::caption("SOURCE SNIPPET").color(pal.muted))
+                    .push(CodeView::new("Story Source", &active.source_snippet))
+                    .push(Text::caption("ACTION LOG").color(pal.muted));
+                for line in ctx.preview.action_log().iter().rev().take(8) {
+                    col = col.push(Text::caption(line.clone()).color(pal.muted));
+                }
+                col.into()
+            }
+            _ => build_attach_panel(ctx, pal),
+        }
+    };
+    #[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
     let inspector_body: View = match current_tab {
         0 => build_knobs_controls(ctx, pal, false),
-        1 => build_addons_controls(ctx, pal, false),
-        2 => {
-            let mut col = Element::column(6.0)
-                .push(Text::caption("RESOLVED TOKENS & WCAG").color(pal.muted))
-                .push(build_wcag_badges(ctx, pal));
-            for line in ctx.preview.token_summary_lines() {
-                col = col.push(Text::caption(line).color(pal.ink));
-            }
-            col.into()
-        }
+        1 => Element::column(6.0)
+            .push(Button::new("Platform").action("wb:platform"))
+            .push(Button::new("Theme").action("wb:theme"))
+            .push(Button::new("Brand").action("wb:brand"))
+            .into(),
+        2 => Text::caption(ctx.preview.addons().platform_dlp_id())
+            .color(pal.ink)
+            .into(),
         3 => {
-            let mut col = Element::column(6.0)
-                .push(Text::caption("SOURCE SNIPPET").color(pal.muted))
-                .push(CodeView::new("Story Source", &active.source_snippet))
-                .push(Text::caption("ACTION LOG").color(pal.muted));
+            let mut col = Element::column(6.0);
             for line in ctx.preview.action_log().iter().rev().take(8) {
                 col = col.push(Text::caption(line.clone()).color(pal.muted));
             }
@@ -2878,6 +2973,7 @@ fn build_knobs_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, touch: boo
     col.into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: bool) -> View {
     let addons = ctx.preview.addons();
     let mut plat_chips = Element::row(4.0).flex_wrap(true);
@@ -3051,6 +3147,7 @@ fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: b
         .into()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn build_wcag_badges(ctx: &ShellRenderCtx<'_>, _pal: &ShellPalette) -> View {
     let tokens = ctx.preview.resolved_tokens();
     let pairs = [

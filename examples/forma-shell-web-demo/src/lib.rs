@@ -13,9 +13,10 @@ mod web;
 
 #[cfg(all(target_arch = "wasm32", feature = "workbench"))]
 pub use web::{
-    debug_action_center, debug_ax_count, debug_hash, debug_present_stats, debug_queued,
-    debug_search_query, debug_set_search_query, debug_stats, debug_text_input_center,
-    debug_worker_smoke, debug_worker_status, negotiate_backend, register_font_bytes, start, tick,
+    debug_action_center, debug_ax_count, debug_hash, debug_present_stats,
+    debug_probe_scene_effects, debug_queued, debug_search_query, debug_set_search_query,
+    debug_stats, debug_text_input_center, debug_worker_smoke, debug_worker_status,
+    negotiate_backend, register_font_bytes, start, tick,
 };
 
 #[cfg(target_arch = "wasm32")]

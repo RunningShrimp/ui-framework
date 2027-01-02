@@ -3,8 +3,6 @@
 //! 语义登记表、行动表与手势回调表交给宿主(`sync_semantics` 做 AX 校验与选择联动收口),
 //! 所有节点创建/修饰流/文本/插入/重排/卸载统一通过 [`UiCommand`] 批次执行(`SPEC-V2-02` §4.3)。
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use forma_design::BoxShadowSpec;
 use forma_design::FillBinding;
 use forma_design::dlp::ShadowLevel;
@@ -51,17 +49,157 @@ pub fn sync_semantics(engine: &mut FrameEngine, semantics: &[Semantic]) -> Resul
     Ok(())
 }
 
+#[inline]
+const fn pack_node_ord(id: NodeId) -> u64 {
+    ((id.index as u64) << 32) | (id.generation as u64)
+}
+
+#[inline(never)]
+fn find_u64_key(keys: &[u64], key: u64) -> Result<usize, usize> {
+    keys.binary_search(&key)
+}
+
+#[inline(never)]
+fn find_str_key(keys: &[String], key: &str) -> Result<usize, usize> {
+    keys.binary_search_by(|k| k.as_str().cmp(key))
+}
+
+#[derive(Default)]
+struct U64Set(Vec<u64>);
+
+impl U64Set {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn contains(&self, key: u64) -> bool {
+        find_u64_key(&self.0, key).is_ok()
+    }
+
+    fn insert(&mut self, key: u64) -> bool {
+        match find_u64_key(&self.0, key) {
+            Ok(_) => false,
+            Err(idx) => {
+                self.0.insert(idx, key);
+                true
+            }
+        }
+    }
+}
+
+struct U64Map<V> {
+    keys: Vec<u64>,
+    vals: Vec<V>,
+}
+
+impl<V> U64Map<V> {
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<&V> {
+        let idx = find_u64_key(&self.keys, key).ok()?;
+        self.vals.get(idx)
+    }
+
+    fn insert(&mut self, key: u64, val: V) {
+        match find_u64_key(&self.keys, key) {
+            Ok(idx) => {
+                self.vals[idx] = val;
+            }
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, val);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StrSet(Vec<String>);
+
+impl StrSet {
+    fn contains(&self, key: &str) -> bool {
+        find_str_key(&self.0, key).is_ok()
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        match find_str_key(&self.0, &key) {
+            Ok(_) => false,
+            Err(idx) => {
+                self.0.insert(idx, key);
+                true
+            }
+        }
+    }
+}
+
+struct StrMap<V> {
+    keys: Vec<String>,
+    vals: Vec<V>,
+}
+
+impl<V> Default for StrMap<V> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+}
+
+impl<V> StrMap<V> {
+    fn contains_key(&self, key: &str) -> bool {
+        find_str_key(&self.keys, key).is_ok()
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        let idx = find_str_key(&self.keys, key).ok()?;
+        self.vals.get(idx)
+    }
+
+    fn insert(&mut self, key: String, val: V) -> Option<V> {
+        match find_str_key(&self.keys, &key) {
+            Ok(idx) => Some(core::mem::replace(&mut self.vals[idx], val)),
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.vals.insert(idx, val);
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let idx = find_str_key(&self.keys, key).ok()?;
+        self.keys.remove(idx);
+        Some(self.vals.remove(idx))
+    }
+
+    fn values(&self) -> &[V] {
+        &self.vals
+    }
+}
+
 /// 把 `mounted.overlays` 同步进 [`FrameEngine`] 的顶层 Portal 浮层栈。
 ///
 /// 仅移除属于当前 `mounted` 子树但已不在 `mounted.overlays` 中的旧浮层,
 /// 不会误关闭其他独立挂载的弹窗。
 pub fn sync_overlays(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), FormaError> {
-    let desired: BTreeSet<NodeId> = mounted.overlays.iter().map(|(node, _)| *node).collect();
+    let mut desired = U64Set::default();
+    for &(node, _) in &mounted.overlays {
+        desired.insert(pack_node_ord(node));
+    }
     let stale: Vec<NodeId> = engine
         .overlays()
         .iter()
         .map(|entry| entry.node)
-        .filter(|node| mounted.executor.command_id_of(*node).is_some() && !desired.contains(node))
+        .filter(|node| {
+            mounted.executor.command_id_of(*node).is_some()
+                && !desired.contains(pack_node_ord(*node))
+        })
         .collect();
     if !stale.is_empty() {
         let kept: Vec<(OverlayEntry, bool)> = engine
@@ -76,9 +214,12 @@ pub fn sync_overlays(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), 
             let _ = engine.push_overlay_with_trap(entry, trapped);
         }
     }
-    let existing: BTreeSet<NodeId> = engine.overlays().iter().map(|e| e.node).collect();
+    let mut existing = U64Set::default();
+    for entry in engine.overlays() {
+        existing.insert(pack_node_ord(entry.node));
+    }
     for &(node, spec) in &mounted.overlays {
-        if !existing.contains(&node) {
+        if !existing.contains(pack_node_ord(node)) {
             engine.push_overlay_with_trap(
                 OverlayEntry {
                     node,
@@ -223,7 +364,7 @@ pub struct Mounted {
     executor: UiCommandExecutor,
     cmd_root: CommandNodeId,
     next_cmd_id: u32,
-    node_keys: BTreeMap<NodeId, String>,
+    node_keys: U64Map<String>,
     ax_relations: Vec<(CommandNodeId, AxRelation)>,
     tracked_count: usize,
 }
@@ -247,7 +388,7 @@ impl Mounted {
     /// 查询节点挂载时记录的稳定 key(若有;供虚拟列表与诊断断言)。
     #[must_use]
     pub fn key_of_node(&self, node: NodeId) -> Option<&str> {
-        self.node_keys.get(&node).map(String::as_str)
+        self.node_keys.get(pack_node_ord(node)).map(String::as_str)
     }
 
     /// 返回当前由执行器追踪的存活节点数。
@@ -400,7 +541,7 @@ struct FinalizedCtx {
     overlays: Vec<(NodeId, OverlaySpec)>,
     gesture_callbacks: Vec<GestureCallbackRef>,
     local_state_bindings: Vec<LocalStateBinding>,
-    node_keys: BTreeMap<NodeId, String>,
+    node_keys: U64Map<String>,
     ax_relations: Vec<(CommandNodeId, AxRelation)>,
     tracked_count: usize,
 }
@@ -432,8 +573,8 @@ struct EmitCtx {
     overlays: Vec<(CommandNodeId, OverlaySpec)>,
     text_payloads: Vec<PendingTextPayload>,
     element_extras: Vec<PendingElementExtras>,
-    element_keys: BTreeMap<String, CommandNodeId>,
-    duplicate_element_keys: BTreeSet<String>,
+    element_keys: StrMap<CommandNodeId>,
+    duplicate_element_keys: StrSet,
     ax_relations: Vec<(CommandNodeId, AxRelation, String)>,
     node_keys: Vec<(CommandNodeId, Option<String>)>,
     local_states: Vec<(CommandNodeId, LocalStateSpec)>,
@@ -684,10 +825,10 @@ fn apply_virtual_spacers(el: &mut Element, top_spacer: f32, bottom_spacer: f32) 
 fn find_jump_latest_in_subtree(
     engine: &FrameEngine,
     root: NodeId,
-    candidates: &BTreeSet<NodeId>,
+    candidates: &U64Set,
     out: &mut Vec<NodeId>,
 ) {
-    if candidates.contains(&root) {
+    if candidates.contains(pack_node_ord(root)) {
         out.push(root);
         return;
     }
@@ -871,7 +1012,7 @@ fn apply_post_batch(
 
     // 无障碍语义关系按唯一 Element.key 后置解析(已预检重键/缺键),并清除不再声明的旧关系。
     let mut new_ax_relations = Vec::with_capacity(ctx.ax_relations.len());
-    let mut active_ax_pairs = BTreeSet::new();
+    let mut active_ax_pairs: Vec<(CommandNodeId, AxRelation)> = Vec::new();
     for (src_id, rel, target_key) in ctx.ax_relations {
         let src_node = executor
             .node_id(src_id)
@@ -894,7 +1035,9 @@ fn apply_post_batch(
                 })?;
         engine.set_ax_relation(src_node, rel, Some(target_node))?;
         new_ax_relations.push((src_id, rel));
-        active_ax_pairs.insert((src_id, rel));
+        if !active_ax_pairs.contains(&(src_id, rel)) {
+            active_ax_pairs.push((src_id, rel));
+        }
     }
     for &(old_src_id, old_rel) in prev_ax_relations {
         if !active_ax_pairs.contains(&(old_src_id, old_rel))
@@ -949,19 +1092,20 @@ fn apply_post_batch(
             })?;
         overlays.push((node, spec));
     }
-    let mut node_keys = BTreeMap::new();
+    let mut node_keys = U64Map::new();
     let tracked_count = ctx.node_keys.len();
     for (id, key) in ctx.node_keys {
         if let (Some(node), Some(k)) = (executor.node_id(id), key) {
-            node_keys.insert(node, k);
+            node_keys.insert(pack_node_ord(node), k);
         }
     }
 
-    let jump_latest_candidates: BTreeSet<NodeId> = semantics
-        .iter()
-        .filter(|s| s.role == Role::Button && s.name == "Jump to latest")
-        .map(|s| s.node)
-        .collect();
+    let mut jump_latest_candidates = U64Set::default();
+    for s in &semantics {
+        if s.role == Role::Button && s.name == "Jump to latest" {
+            jump_latest_candidates.insert(pack_node_ord(s.node));
+        }
+    }
     let mut virtual_jump_triggers: Vec<(NodeId, NodeId)> = Vec::new();
     // 初始化非受控复合控件的 `NodeStateStore` 状态机,并解析交互触发节点。
     for (cmd_id, spec) in ctx.local_states {
@@ -1157,20 +1301,28 @@ fn apply_post_batch(
                     *slot = clamped;
                 }
                 // Scoped lookup strictly within direct children of `node` filtered by `node_keys`.
-                let mut child_row_nodes: BTreeMap<usize, NodeId> = BTreeMap::new();
+                let mut child_row_nodes: Vec<(usize, NodeId)> = Vec::new();
                 if let Ok(children) = engine.tree().children(node) {
                     for child in children {
-                        if let Some(key) = node_keys.get(&child)
+                        if let Some(key) = node_keys.get(pack_node_ord(child))
                             && let Some(idx) = key
                                 .strip_prefix("row-")
                                 .or_else(|| key.strip_prefix("log-"))
                                 .and_then(|s| s.parse::<usize>().ok())
                         {
-                            child_row_nodes.insert(idx, child);
+                            if let Some(entry) = child_row_nodes.iter_mut().find(|(k, _)| *k == idx)
+                            {
+                                entry.1 = child;
+                            } else {
+                                child_row_nodes.push((idx, child));
+                            }
                         }
                     }
                 }
-                let live_child_set: BTreeSet<NodeId> = child_row_nodes.values().copied().collect();
+                let mut live_child_set = U64Set::default();
+                for &(_, child) in &child_row_nodes {
+                    live_child_set.insert(pack_node_ord(child));
+                }
                 let dead_or_stale: Vec<NodeId> = engine
                     .state_store()
                     .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
@@ -1178,13 +1330,15 @@ fn apply_post_batch(
                         st.slot_handles()
                             .into_iter()
                             .filter(|&h| {
-                                engine.tree().parent(h).is_err() || !live_child_set.contains(&h)
+                                engine.tree().parent(h).is_err()
+                                    || !live_child_set.contains(pack_node_ord(h))
                             })
                             .collect()
                     })
                     .unwrap_or_default();
                 let can_reconcile = win.start >= win.end
-                    || (win.start..win.end).all(|idx| child_row_nodes.contains_key(&idx));
+                    || (win.start..win.end)
+                        .all(|idx| child_row_nodes.iter().any(|&(k, _)| k == idx));
                 if let Some(st) = engine
                     .state_store_mut()
                     .get_mut(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
@@ -1195,13 +1349,17 @@ fn apply_post_batch(
                     if can_reconcile {
                         let mut missing_row = false;
                         let _ = st.reconcile_slots_with(|idx| {
-                            child_row_nodes.get(&idx).copied().unwrap_or_else(|| {
-                                missing_row = true;
-                                NodeId {
-                                    index: u32::MAX,
-                                    generation: 0,
-                                }
-                            })
+                            child_row_nodes
+                                .iter()
+                                .find(|&&(k, _)| k == idx)
+                                .map(|&(_, n)| n)
+                                .unwrap_or_else(|| {
+                                    missing_row = true;
+                                    NodeId {
+                                        index: u32::MAX,
+                                        generation: 0,
+                                    }
+                                })
                         });
                         if missing_row {
                             st.prune_slots(|h| h.index != u32::MAX);
@@ -1892,7 +2050,7 @@ impl<'a> MountDraft<'a> {
         child_shrink: Option<f32>,
         ctx: &mut EmitCtx,
     ) -> Result<(), FormaError> {
-        let mut by_key: BTreeMap<String, (CommandNodeId, usize)> = BTreeMap::new();
+        let mut by_key: StrMap<(CommandNodeId, usize)> = StrMap::default();
         for (index, (view, &child_id)) in old.children.iter().zip(old_child_ids.iter()).enumerate()
         {
             if let Some(key) = view.key_ref() {
@@ -2066,7 +2224,7 @@ fn can_key(old_len: usize, old: &Element, new: &Element) -> bool {
         return false;
     }
     let unique = |views: &[View]| {
-        let mut keys = BTreeSet::new();
+        let mut keys = StrSet::default();
         views.iter().all(|view| {
             view.key_ref()
                 .map(|k| keys.insert(k.to_owned()))

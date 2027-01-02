@@ -6,16 +6,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "full-showcase")]
+use forma_design::TabsState;
+#[cfg(feature = "full-showcase")]
 use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 #[cfg(feature = "full-showcase")]
 use forma_design::schema::{FieldSchema, FormSchema};
-use forma_design::{ControlKind, ControlVisualState, TabsState, Theme};
+use forma_design::{ControlKind, ControlVisualState, Theme};
 #[cfg(feature = "full-showcase")]
 use forma_kernel::ActionIntent;
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+use forma_kernel::contrast_ratio;
 use forma_kernel::{
     AdaptiveEnvironment, ColorRole, EventType, FormaError, InputSource, Key, ListenerId,
-    PixelBuffer, ReactiveGraph, Rect, ResolvedTokenSet, Role, contrast_ratio,
+    PixelBuffer, ReactiveGraph, Rect, ResolvedTokenSet, Role,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
@@ -31,14 +35,12 @@ use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, updat
 use forma_rust_dsl::primitives::CollectionView;
 use forma_rust_dsl::primitives::Toggle;
 use forma_rust_dsl::view::{Align, Button, Checkbox, Element, Input, Justify, Radio, Text, View};
-use forma_rust_dsl::widgets::{
-    Accordion, Card, SearchInput, Select, Slider, Tabs, TreeNode, TreeView,
-};
 #[cfg(feature = "full-showcase")]
 use forma_rust_dsl::widgets::{
-    AlertBanner, AutoForm, Badge, BadgeTone, Chip, DataTable, Divider, ModalDialog, ProgressBar,
-    SegmentedControl,
+    Accordion, AlertBanner, AutoForm, Badge, BadgeTone, Card, Chip, DataTable, Divider,
+    ModalDialog, ProgressBar, SegmentedControl, Select, Tabs, TreeNode, TreeView,
 };
+use forma_rust_dsl::widgets::{SearchInput, Slider};
 #[cfg(feature = "json-export")]
 use serde_json::Value;
 #[cfg(any(feature = "json-export", feature = "ts"))]
@@ -703,6 +705,7 @@ impl PreviewViewport {
     }
 
     /// Return current live overlay entries for `InspectorOverlayAddon`.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     #[must_use]
     pub fn overlay_entries(&self) -> Vec<OverlayEntry> {
         let mut out = Vec::new();
@@ -748,6 +751,7 @@ impl PreviewViewport {
     }
 
     /// Export semantic token table values currently applied to the preview, including WCAG ratios.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
     #[must_use]
     pub fn token_summary_lines(&self) -> Vec<String> {
         let tokens = &self.resolved_tokens;
@@ -787,6 +791,7 @@ impl PreviewViewport {
         ]
     }
 
+    #[cfg(feature = "full-showcase")]
     fn apply_story_actions(&mut self, actions: &[String]) -> bool {
         let mut handled = false;
         for name in actions {
@@ -953,6 +958,11 @@ impl PreviewViewport {
         handled
     }
 
+    #[cfg(not(feature = "full-showcase"))]
+    fn apply_story_actions(&mut self, _actions: &[String]) -> bool {
+        false
+    }
+
     fn clear_story_listeners(&mut self) {
         for id in self.story_listeners.drain(..) {
             let _ = self.engine.remove_listener(id);
@@ -989,6 +999,7 @@ impl PreviewViewport {
                 let sw = !self.knobs.bool_or("switch_on", true);
                 self.knobs.set("switch_on", KnobValue::Bool(sw));
             }
+            #[cfg(feature = "full-showcase")]
             "tabs-and-tree" => {
                 let next = (self.knobs.enum_index_or("tab_index", 0) + 1) % 3;
                 self.knobs.set(
@@ -1061,9 +1072,17 @@ impl PreviewViewport {
                     self.ts_runtime = Some(ts);
                     self.sync_ts_knobs()?;
                 }
-                #[cfg(not(feature = "ts"))]
+                #[cfg(all(not(feature = "ts"), feature = "full-showcase"))]
                 {
                     let view = self.build_ts_disabled_view();
+                    let mounted = mount(&mut self.engine, None, &view)?;
+                    sync_semantics(&mut self.engine, &mounted.semantics)?;
+                    self.mounted = Some(mounted);
+                    self.bind_story_actions();
+                }
+                #[cfg(all(not(feature = "ts"), not(feature = "full-showcase")))]
+                {
+                    let view = Text::new(&self.active_case.case_name).into();
                     let mounted = mount(&mut self.engine, None, &view)?;
                     sync_semantics(&mut self.engine, &mounted.semantics)?;
                     self.mounted = Some(mounted);
@@ -1099,9 +1118,24 @@ impl PreviewViewport {
             FrontendKind::TypeScript => {
                 #[cfg(feature = "ts")]
                 self.sync_ts_knobs()?;
-                #[cfg(not(feature = "ts"))]
+                #[cfg(all(not(feature = "ts"), feature = "full-showcase"))]
                 {
                     let view = self.build_ts_disabled_view();
+                    if let Some(mut mounted) = self.mounted.take() {
+                        if update(&mut self.engine, &mut mounted, &view).is_err() {
+                            let _ = unmount(&mut self.engine, mounted);
+                            let remounted = mount(&mut self.engine, None, &view)?;
+                            sync_semantics(&mut self.engine, &remounted.semantics)?;
+                            self.mounted = Some(remounted);
+                        } else {
+                            sync_semantics(&mut self.engine, &mounted.semantics)?;
+                            self.mounted = Some(mounted);
+                        }
+                    }
+                }
+                #[cfg(all(not(feature = "ts"), not(feature = "full-showcase")))]
+                {
+                    let view = Text::new(&self.active_case.case_name).into();
                     if let Some(mut mounted) = self.mounted.take() {
                         if update(&mut self.engine, &mut mounted, &view).is_err() {
                             let _ = unmount(&mut self.engine, mounted);
@@ -1172,7 +1206,7 @@ impl PreviewViewport {
         Ok(())
     }
 
-    #[cfg(not(feature = "ts"))]
+    #[cfg(all(not(feature = "ts"), feature = "full-showcase"))]
     fn build_ts_disabled_view(&self) -> View {
         let tokens = &self.resolved_tokens;
         let bg = tokens.get(ColorRole::Background);
@@ -1443,6 +1477,7 @@ impl PreviewViewport {
                         .into()
                 }
             }
+            #[cfg(feature = "full-showcase")]
             "tabs-and-tree" => {
                 let tab_idx = self.knobs.enum_index_or("tab_index", 0);
                 let expanded = self.knobs.bool_or("expanded", true);
@@ -1854,6 +1889,7 @@ impl PreviewViewport {
                     .push(card)
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "select" => {
                 let open = self.knobs.bool_or("open", false);
                 let selected = self.knobs.int_or("selected", 0).max(0) as usize;
@@ -1872,18 +1908,21 @@ impl PreviewViewport {
                     .compact(compact)
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "tabs" => {
                 let selected = self.knobs.int_or("selected", 0).max(0) as usize;
                 let mut tabs_state = TabsState::new(2);
                 let _ = tabs_state.select(selected.min(1));
                 Tabs::new("NavTabs", ["Overview", "Settings"], &tabs_state).into()
             }
+            #[cfg(feature = "full-showcase")]
             "accordion" => {
                 let expanded = self.knobs.bool_or("expanded", false);
                 Accordion::new("Details", expanded)
                     .push(Text::new("Body"))
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "card" => {
                 let accent_border = self.knobs.bool_or("accent_border", false);
                 Card::new("Summary")
@@ -1993,6 +2032,7 @@ fn rect_i32(r: Rect) -> [i32; 4] {
     ]
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 fn wcag_grade(ratio: f32) -> &'static str {
     if ratio >= 7.0 {
         "AAA"
