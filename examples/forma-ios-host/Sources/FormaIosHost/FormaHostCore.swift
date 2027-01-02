@@ -1136,6 +1136,9 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     }
 
     fileprivate mutating func setTextGeometry(_ snapshot: FormaTextGeometrySnapshot?) {
+        if textGeometry?.nodeId != snapshot?.nodeId {
+            baseWritingDirection = nil
+        }
         if textGeometry != snapshot {
             textGeometry = snapshot
             bumpDirty()
@@ -1170,12 +1173,19 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
         return true
     }
 
-    fileprivate mutating func recordCustomAction(nodeId: UInt64, actionName: String) -> Bool {
+    fileprivate func isEligibleCustomAction(nodeId: UInt64, actionName: String) -> Bool {
         let projected = FormaAccessibilityProjection.project(nodes: axNodes)
         guard let node = projected.first(where: { $0.id == nodeId }),
               node.effectiveEnabled,
               let action = node.agentActions.first(where: { $0.name == actionName }),
               action.risk != 2 else {
+            return false
+        }
+        return true
+    }
+
+    fileprivate mutating func recordCustomAction(nodeId: UInt64, actionName: String) -> Bool {
+        guard isEligibleCustomAction(nodeId: nodeId, actionName: actionName) else {
             return false
         }
         activatedAxCustomActions.append(FormaAxCustomActionEvent(nodeId: nodeId, actionName: actionName))
@@ -1418,14 +1428,42 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         }
     }
 
-    /// Attempts to dispatch a non-destructive custom accessibility action on an enabled node.
-    @discardableResult
-    public func performAxCustomAction(
+    /// Read-only eligibility check for a non-destructive custom accessibility action.
+    public func canPerformAxCustomAction(
         sceneId: String,
         nodeId: UInt64,
         actionName: String
     ) throws -> Bool {
-        try mutate(sceneId: sceneId) { session in
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[sceneId] else {
+            throw FormaHostError.sceneNotFound(sceneId)
+        }
+        return session.isEligibleCustomAction(nodeId: nodeId, actionName: actionName)
+    }
+
+    /// Validates eligibility first, optionally runs `dispatch` outside the registry lock,
+    /// and records/dirties only when `dispatch` (if provided) returns `true`.
+    @discardableResult
+    public func performAxCustomAction(
+        sceneId: String,
+        nodeId: UInt64,
+        actionName: String,
+        dispatch: ((UInt64, String) -> Bool)? = nil
+    ) throws -> Bool {
+        guard try canPerformAxCustomAction(
+            sceneId: sceneId,
+            nodeId: nodeId,
+            actionName: actionName
+        ) else {
+            return false
+        }
+        if let dispatch {
+            guard dispatch(nodeId, actionName) else {
+                return false
+            }
+        }
+        return try mutate(sceneId: sceneId) { session in
             session.recordCustomAction(nodeId: nodeId, actionName: actionName)
         }
     }

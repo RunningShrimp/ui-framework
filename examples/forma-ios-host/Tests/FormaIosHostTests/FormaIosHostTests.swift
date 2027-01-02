@@ -1029,6 +1029,80 @@ struct FormaIosHostTests {
         #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 999, actionName: "pin") == false)
         #expect(try registry.performAxCustomAction(sceneId: "ax-custom", nodeId: 21, actionName: "pin") == false)
         #expect(registry.scene(id: "ax-custom")?.activatedAxCustomActions.count == 1)
+
+        // Live UniFFI bridge dispatch: only mapped actions accepted by Rust return true and record.
+        let bridge = try FormaUniffiBridge(width: 320, height: 160, platform: .ios)
+        _ = try bridge.applyFuic(makeMinimalFuicTextInputBatch(text: "Hi", label: "Name"))
+        try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: "ax-custom")
+        let liveInput = try #require(registry.scene(id: "ax-custom")?.axNodes.first(where: { $0.role == .textField }))
+        let staleNodeId: UInt64 = (UInt64(99) << 32) | 999
+        let liveNodes = [
+            FormaAxNode(
+                id: liveInput.id,
+                role: .textField,
+                label: liveInput.label,
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "focus", description: "Focus input", risk: 0),
+                    FormaAxAgentAction(name: "press", description: "Press input", risk: 0),
+                    FormaAxAgentAction(name: "pin", description: "Unmapped action", risk: 0),
+                ]
+            ),
+            FormaAxNode(
+                id: staleNodeId,
+                role: .button,
+                label: "Stale",
+                enabled: true,
+                agentActions: [
+                    FormaAxAgentAction(name: "press", description: "Press stale", risk: 0),
+                ]
+            ),
+        ]
+        try registry.updateAxTree(sceneId: "ax-custom", nodes: liveNodes)
+        try registry.didRenderFrame(sceneId: "ax-custom")
+
+        // Unmapped action name and unknown Rust node return false without recording or dirtying.
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "pin"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == false)
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: staleNodeId,
+            actionName: "press"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == false)
+        let afterRejected = try #require(registry.scene(id: "ax-custom"))
+        #expect(afterRejected.activatedAxCustomActions.count == 1)
+        #expect(afterRejected.pacer.isDirty == false)
+
+        // Actionable Rust node succeeds for mapped semantic actions ("focus" and "press").
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "focus"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == true)
+        #expect(try registry.performAxCustomAction(
+            sceneId: "ax-custom",
+            nodeId: liveInput.id,
+            actionName: "press"
+        ) { id, name in
+            (try? bridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+        } == true)
+        let afterAccepted = try #require(registry.scene(id: "ax-custom"))
+        #expect(afterAccepted.activatedAxCustomActions == [
+            FormaAxCustomActionEvent(nodeId: 10, actionName: "pin"),
+            FormaAxCustomActionEvent(nodeId: liveInput.id, actionName: "focus"),
+            FormaAxCustomActionEvent(nodeId: liveInput.id, actionName: "press"),
+        ])
+        #expect(afterAccepted.pacer.isDirty)
     }
 
     @Test("Writing direction resolves explicit override, selection rects, and RTL/LTR text scalars")
@@ -1063,6 +1137,21 @@ struct FormaIosHostTests {
 
         try registry.setBaseWritingDirection(sceneId: "bidi", direction: .leftToRight)
         #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: true) == .leftToRight)
+
+        // Updating geometry for the same node preserves explicit override.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 3, text: "سلام!")
+        )
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .leftToRight)
+
+        // Switching focus to a different node clears the previous node's explicit override.
+        try registry.updateTextGeometry(
+            sceneId: "bidi",
+            snapshot: FormaTextGeometrySnapshot(nodeId: 4, text: "مرحبا")
+        )
+        #expect(registry.scene(id: "bidi")?.baseWritingDirection == nil)
+        #expect(registry.resolvedWritingDirection(sceneId: "bidi", utf16Offset: 0, fallbackIsRtl: false) == .rightToLeft)
     }
 
     @Test("Live characterRange queries Rust hit-testing and maps UTF-16 grapheme bounds")

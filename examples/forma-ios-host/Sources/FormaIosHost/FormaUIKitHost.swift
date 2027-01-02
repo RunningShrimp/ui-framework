@@ -725,37 +725,18 @@ public final class FormaMetalView: UIView, UITextInput {
         if let custom = onAccessibilityCustomAction {
             return custom(nodeId, actionName)
         }
-        guard (try? registry.performAxCustomAction(
+        let bridge = uniffiBridge
+        let dispatch: ((UInt64, String) -> Bool)? = bridge.map { activeBridge in
+            { id, name in
+                (try? activeBridge.dispatchCustomAction(nodeId: id, actionName: name)) ?? false
+            }
+        }
+        return (try? registry.performAxCustomAction(
             sceneId: sceneId,
             nodeId: nodeId,
-            actionName: actionName
-        )) == true else {
-            return false
-        }
-        if let bridge = uniffiBridge {
-            let lowered = actionName.lowercased()
-            let semanticAction: FfiAxAction?
-            if lowered == "focus" {
-                semanticAction = .focus
-            } else if lowered == "press" || lowered == "activate" {
-                semanticAction = .press
-            } else {
-                semanticAction = nil
-            }
-            if let semanticAction {
-                if (try? bridge.iosSurface.platformSupported()) == true {
-                    return (try? bridge.iosSurface.pushSemanticAction(
-                        nodeId: nodeId,
-                        action: semanticAction
-                    )) != nil
-                }
-                return (try? bridge.session.dispatchAxAction(
-                    nodeId: nodeId,
-                    action: semanticAction
-                )) ?? false
-            }
-        }
-        return true
+            actionName: actionName,
+            dispatch: dispatch
+        )) ?? false
     }
 
     private static func uiTraits(from traits: FormaAxTraits) -> UIAccessibilityTraits {

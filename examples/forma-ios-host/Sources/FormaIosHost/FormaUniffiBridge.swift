@@ -145,6 +145,29 @@ public final class FormaUniffiBridge: Sendable {
         return actions.count
     }
 
+    /// Maps a VoiceOver custom action name to a Rust `FfiAxAction` and dispatches it via
+    /// `iosSurface` (on iOS) or `session` (on host). Returns `false` for unmapped action names
+    /// or when Rust rejects the action.
+    @discardableResult
+    public func dispatchCustomAction(nodeId: UInt64, actionName: String) throws -> Bool {
+        let semanticAction: FfiAxAction
+        switch actionName.lowercased() {
+        case "focus":
+            semanticAction = .focus
+        case "press", "activate":
+            semanticAction = .press
+        default:
+            return false
+        }
+        if (try? iosSurface.platformSupported()) == true {
+            return (try? iosSurface.pushSemanticAction(
+                nodeId: nodeId,
+                action: semanticAction
+            )) != nil
+        }
+        return try session.dispatchAxAction(nodeId: nodeId, action: semanticAction)
+    }
+
     /// Converts an `FfiTextGeometrySnapshot` into the host-neutral snapshot type.
     public static func mapTextGeometry(_ snap: FfiTextGeometrySnapshot) -> FormaTextGeometrySnapshot {
         let caretUtf16 = snap.caretByteOffset.flatMap { raw in
