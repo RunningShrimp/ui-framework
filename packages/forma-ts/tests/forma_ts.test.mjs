@@ -1742,6 +1742,59 @@ test("datatable_and_logviewer_emit_variable_row_heights_clamp_invalid_and_cache_
   );
   assert.equal(zeroFilterIdx.buildCount, 1);
 
+  // In-place mutation keeping entries.length and filtered.length identical must invalidate cache.
+  filterEntries[0].level = "WARN";
+  filterEntries[1].level = "INFO";
+  const lvMutated = FormaTS.LogViewer({
+    name: "ZeroFilteredLogs",
+    entries: filterEntries,
+    minLevel: "WARN",
+    viewportHeight: 160,
+    rowHeight: 24,
+    rowHeights: zeroFilterIdx,
+    stickyBottom: false,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.deepEqual(
+    [0, 2].map((i) => findVNode(lvMutated, (n) => n.props && n.props.key === `log-${i}`).props.height),
+    [24, 36]
+  );
+  const buildsAfterMutation = FormaTS._filteredHeightBuildCount();
+  assert.equal(buildsAfterMutation, filteredBuildsAfterFirst + 1);
+  // Repeating without mutation reuses the newly cached filtered index.
+  FormaTS.LogViewer({
+    name: "ZeroFilteredLogs",
+    entries: filterEntries,
+    minLevel: "WARN",
+    viewportHeight: 20,
+    rowHeight: 24,
+    rowHeights: zeroFilterIdx,
+    stickyBottom: false,
+    scrollOffset: 8,
+    overscan: 0,
+  });
+  assert.equal(FormaTS._filteredHeightBuildCount(), buildsAfterMutation);
+
+  // sourceHeightIndex.update() increments version and invalidates filtered cache.
+  zeroFilterIdx.update(0, 52);
+  const lvAfterUpdate = FormaTS.LogViewer({
+    name: "ZeroFilteredLogs",
+    entries: filterEntries,
+    minLevel: "WARN",
+    viewportHeight: 160,
+    rowHeight: 24,
+    rowHeights: zeroFilterIdx,
+    stickyBottom: false,
+    scrollOffset: 0,
+    overscan: 0,
+  });
+  assert.deepEqual(
+    [0, 2].map((i) => findVNode(lvAfterUpdate, (n) => n.props && n.props.key === `log-${i}`).props.height),
+    [52, 36]
+  );
+  assert.equal(FormaTS._filteredHeightBuildCount(), buildsAfterMutation + 1);
+
   // Important 3: rebuild() with no arguments preserves existing values/length/totalHeight.
   const rebuildIdx = FormaTS.createVirtualHeightIndex([24, 48, 36], 30);
   const rebuildTotalBefore = rebuildIdx.totalHeight();

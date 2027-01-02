@@ -4082,18 +4082,30 @@
         }
         const filterKey = minSev.rank + "\0" + q;
         const cached = byFilter.get(filterKey);
-        if (
+        let cacheHit = Boolean(
           cached
           && cached.entries === entries
           && cached.entriesLen === entries.length
           && cached.version === sourceHeightIndex.version
-          && cached.filteredLen === filtered.length
-        ) {
+          && cached.origIndices.length === filtered.length
+        );
+        if (cacheHit) {
+          for (let fi = 0; fi < filtered.length; fi += 1) {
+            if (cached.origIndices[fi] !== filtered[fi].origIndex) {
+              cacheHit = false;
+              break;
+            }
+          }
+        }
+        if (cacheHit) {
           heightIndex = cached.index;
         } else {
+          const origIndices = new Int32Array(filtered.length);
           const filteredHeights = new Array(filtered.length);
           for (let fi = 0; fi < filtered.length; fi += 1) {
-            filteredHeights[fi] = sourceHeightIndex.heightAt(filtered[fi].origIndex);
+            const origIdx = filtered[fi].origIndex;
+            origIndices[fi] = origIdx;
+            filteredHeights[fi] = sourceHeightIndex.heightAt(origIdx);
           }
           // Preserve source defaultHeight (including 0) to match unfiltered heightAt semantics.
           const rebuilt = createVirtualHeightIndex(filteredHeights, sourceHeightIndex.defaultHeight);
@@ -4106,7 +4118,7 @@
             entries,
             entriesLen: entries.length,
             version: sourceHeightIndex.version,
-            filteredLen: filtered.length,
+            origIndices,
             index: rebuilt,
           });
           heightIndex = rebuilt;
