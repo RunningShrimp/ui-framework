@@ -13,6 +13,35 @@ use std::io::Write;
 use forma_kernel::{FoldPosture, FoldState, FormaError, Rect};
 use forma_runtime::{PresentDecision, PresentOutcome, PresentPlanner};
 
+/// Validates a `PresentTarget::register_font_bytes` payload using `forma_render::is_valid_font_bytes`
+/// before mutating `HarmonyosSurface::registered_fonts` or per-window GPU caches (`SPEC-V6-03-R4`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn validate_ohos_font_registration(
+    font_id: u64,
+    bytes: &[u8],
+) -> Result<(), FormaError> {
+    if font_id == 0 {
+        return Err(invalid_stage("font_id must be non-zero"));
+    }
+    #[cfg(any(feature = "cpu", feature = "gpu", feature = "clipboard-png"))]
+    let valid = forma_render::is_valid_font_bytes(bytes, 0);
+    #[cfg(not(any(feature = "cpu", feature = "gpu", feature = "clipboard-png")))]
+    let valid = bytes.len() >= 12
+        && matches!(
+            &bytes[..4],
+            b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1" | b"ttcf"
+        );
+    if !valid {
+        return Err(invalid_stage(format!(
+            "invalid font bytes for font_id={font_id}"
+        )));
+    }
+    Ok(())
+}
+
 /// `OH_ArkUI_SurfaceHolder` 表面生命周期状态(`SPEC-V3-03-R1`)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HarmonySurfaceHolderState {
@@ -622,7 +651,14 @@ impl HarmonySurfaceAdapter {
             return Ok(PresentOutcome::SkippedStatic);
         }
         match present_scene(native_window_ptr, &decision) {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                if decision != PresentDecision::Skip && outcome == PresentOutcome::SkippedStatic {
+                    // Swapchain skipped acquire (e.g., transient Occluded/Timeout) after planner
+                    // committed `decision`; reset planner so the next static frame repaints Full.
+                    self.planner = PresentPlanner::new();
+                }
+                Ok(outcome)
+            }
             Err(err) => Err(self.fallback_capability_denied(err)),
         }
     }
@@ -1235,6 +1271,100 @@ mod tests {
         assert_eq!(partial, PresentOutcome::PresentedPartial { rects: 1 });
         assert_eq!(present_calls, 2);
         assert_eq!(probe_calls, 3);
+    }
+
+    #[test]
+    fn scene_direct_transient_skip_resets_planner_for_next_static_frame() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        // 1. Initial Full frame experiences transient Occluded/Timeout (`SkippedStatic`).
+        let first = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    Ok(PresentOutcome::SkippedStatic)
+                },
+            )
+            .unwrap();
+        assert_eq!(first, PresentOutcome::SkippedStatic);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
+        );
+        assert!(adapter.last_vulkan_error().is_none());
+
+        // 2. Subsequent static frame (`damage: &[]`) must re-request Full instead of starving on Skip.
+        let mut recovery_calls = 0usize;
+        let recovered = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    recovery_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered, PresentOutcome::PresentedFull);
+        assert_eq!(recovery_calls, 1);
+
+        // 3. Partial damage frame transiently skipped must also force Full on the next static frame.
+        let damage = [Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 32.0,
+            height: 32.0,
+        }];
+        let skipped_partial = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &damage,
+                |_| Ok(()),
+                |_, decision| {
+                    assert!(matches!(decision, PresentDecision::Partial(_)));
+                    Ok(PresentOutcome::SkippedStatic)
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped_partial, PresentOutcome::SkippedStatic);
+
+        let recovered_after_partial = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered_after_partial, PresentOutcome::PresentedFull);
+    }
+
+    #[test]
+    fn validate_ohos_font_registration_rejects_corrupt_sfnt_and_ttc_bounds() {
+        let minimal_sfnt = *b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        assert!(super::validate_ohos_font_registration(0, &minimal_sfnt).is_err());
+        assert!(super::validate_ohos_font_registration(1, &[]).is_err());
+        assert!(super::validate_ohos_font_registration(1, &[1, 2, 3, 4]).is_err());
+        // Truncated SFNT claiming 1 table entry in 12 bytes must be rejected.
+        let truncated_sfnt = *b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+        assert!(super::validate_ohos_font_registration(1, &truncated_sfnt).is_err());
+        assert!(super::validate_ohos_font_registration(1, &minimal_sfnt).is_ok());
     }
 
     #[test]

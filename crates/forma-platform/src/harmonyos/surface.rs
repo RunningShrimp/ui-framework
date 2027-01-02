@@ -1007,11 +1007,7 @@ impl PresentTarget for HarmonyosSurface {
         font_id: u64,
         bytes: std::sync::Arc<[u8]>,
     ) -> Result<(), FormaError> {
-        if font_id == 0 || bytes.is_empty() {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("font_id and font bytes must be non-empty"),
-            });
-        }
+        crate::harmonyos::stage::validate_ohos_font_registration(font_id, &bytes)?;
         for (_, entry) in self.core.iter_mut() {
             if entry.open {
                 ffi::register_vulkan_window_font(entry.handle, font_id, &bytes)?;
@@ -1245,7 +1241,23 @@ mod tests {
             surface.register_font_bytes(1, Arc::from([])),
             Err(FormaError::InvalidOperation { .. })
         ));
+        assert!(matches!(
+            surface.register_font_bytes(1, Arc::from([1u8, 2, 3, 4])),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.register_font_bytes(
+                1,
+                Arc::from(*b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(
+            surface.registered_fonts.is_empty(),
+            "rejected font bytes must not mutate registered_fonts"
+        );
         surface.register_font_bytes(1, minimal_sfnt).unwrap();
+        assert_eq!(surface.registered_fonts.len(), 1);
         surface.attach_window(dummy_window()).unwrap();
         let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
         assert!(matches!(

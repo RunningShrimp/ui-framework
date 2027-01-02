@@ -586,7 +586,8 @@ pub(crate) fn present_vulkan_scene_direct(
             )?
         };
         for (&font_id, bytes) in registered_fonts {
-            backend.register_font_bytes(font_id, Arc::clone(bytes))?;
+            // Non-fatal: skip any bad entry rather than dropping a healthy Vulkan swapchain.
+            let _ = backend.register_font_bytes(font_id, Arc::clone(bytes));
         }
         cache.insert(key, (backend, (width, height)));
     }
