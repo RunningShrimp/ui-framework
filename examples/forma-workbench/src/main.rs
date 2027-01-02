@@ -867,8 +867,23 @@ mod host {
                 Ok(false)
             }
             EnvironmentSignal::GlassOpacityChanged(opacity) => {
-                app.set_glass_opacity(opacity)?;
-                Ok(true)
+                let effective = app
+                    .preview()
+                    .addons()
+                    .glass_opacity
+                    .unwrap_or_else(|| app.preview().env().glass_opacity);
+                if opacity.is_finite() && (effective - opacity).abs() <= f32::EPSILON {
+                    return Ok(false);
+                }
+                match app.set_glass_opacity(opacity) {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        eprintln!(
+                            "forma-workbench: ignoring invalid GlassOpacityChanged({opacity}): {err}"
+                        );
+                        Ok(false)
+                    }
+                }
             }
             _ => Ok(false),
         }
@@ -1770,6 +1785,78 @@ mod host {
             assert!((app.preview().env().glass_opacity - 0.25).abs() <= f32::EPSILON);
             assert!(app.set_glass_opacity(1.5).is_err());
             assert!(app.set_glass_opacity(f32::NAN).is_err());
+
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let mut os_hc = false;
+                let mut os_rm = None;
+                let mut appearance_changed = false;
+
+                // Duplicate default/current opacity skips rebuild and returns Ok(false).
+                let (mut fresh_app, _, _) = build_app(&CliArgs::default()).unwrap();
+                assert!(
+                    !apply_environment_signal(
+                        &mut fresh_app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(0.6),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+
+                assert!(
+                    !apply_environment_signal(
+                        &mut app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(0.25),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    apply_environment_signal(
+                        &mut app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(0.6),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    !apply_environment_signal(
+                        &mut app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(0.6),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    !apply_environment_signal(
+                        &mut app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(f32::NAN),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    !apply_environment_signal(
+                        &mut app,
+                        forma_kernel::EnvironmentSignal::GlassOpacityChanged(1.5),
+                        &mut os_hc,
+                        &mut os_rm,
+                        &mut appearance_changed,
+                    )
+                    .unwrap()
+                );
+                assert!((app.preview().env().glass_opacity - 0.6).abs() <= f32::EPSILON);
+            }
         }
 
         #[test]
