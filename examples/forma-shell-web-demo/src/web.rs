@@ -14,16 +14,21 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use forma_design::{Platform, SafeAreaInsets};
-use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, FormaError};
+use forma_kernel::{
+    ColorScheme, ColorSpace, ContrastMode, EnvironmentSignal, FormaError, RecordedSceneFrame, Rect,
+    SceneItem, WideColor,
+};
 use forma_platform::web::worker::{
-    BrowserWorkerTransport, probe_web_compute_capabilities, run_worker_task_promise,
+    BrowserWorkerTransport, WebWorkerTelemetryHandle, WebWorkerTelemetrySnapshot,
+    probe_web_compute_capabilities, run_worker_cancel_smoke_promise, run_worker_task_promise,
+    worker_kind,
 };
 use forma_platform::web::{
     WebCanvasBackend, WebEnvironmentEvent, WebGpuCanvasTarget, WebNavigationHost, WebSurface,
-    backing_size, filter_frame_inputs, sanitize_dpr,
+    backing_size, closure_live_count, filter_frame_inputs, sanitize_dpr,
 };
 use forma_runtime::{
-    JobStatus, PresentFrame, PresentTarget, ShellEvent, Size, TaskPriority, WindowId,
+    PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, WaitMode, WindowId,
     WorkerComputePool, check_shared_memory_ready,
 };
 use forma_workbench::{ThemeMode, WorkbenchApp};
@@ -35,6 +40,7 @@ use crate::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
 struct NegotiationTask {
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
     scheduled: bool,
+    poll_cb: Option<Closure<dyn FnMut(JsValue)>>,
 }
 
 // 单线程 wasm 下的宿主状态持有(页面 rAF 每帧调用 `tick()` 驱动)。
@@ -44,9 +50,12 @@ thread_local! {
         RefCell::new(NegotiationTask {
             future: None,
             scheduled: false,
+            poll_cb: None,
         })
     };
     static WORKER_POOL: RefCell<Option<Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>>> =
+        const { RefCell::new(None) };
+    static WORKER_TELEMETRY: RefCell<Option<WebWorkerTelemetryHandle>> =
         const { RefCell::new(None) };
 }
 
@@ -64,28 +73,30 @@ impl Wake for MicrotaskWaker {
 }
 
 fn schedule_negotiation_poll() {
-    let should_schedule = NEGOTIATION.with(|cell| {
+    let cb_fn = NEGOTIATION.with(|cell| {
         if let Ok(mut task) = cell.try_borrow_mut() {
             if task.scheduled {
-                return false;
+                return None;
             }
             task.scheduled = true;
-            true
+            let cb = task.poll_cb.get_or_insert_with(|| {
+                Closure::wrap(Box::new(|_val: JsValue| {
+                    poll_negotiation_once();
+                }) as Box<dyn FnMut(JsValue)>)
+            });
+            Some(cb.as_ref().unchecked_ref::<js_sys::Function>().clone())
         } else {
-            false
+            None
         }
     });
-    if !should_schedule {
+    let Some(cb_fn) = cb_fn else {
         return;
-    }
-    let cb = Closure::once_into_js(move |_val: JsValue| {
-        poll_negotiation_once();
-    });
+    };
     let resolved = js_sys::Promise::resolve(&JsValue::UNDEFINED);
     if let Ok(then_val) = js_sys::Reflect::get(&resolved, &JsValue::from_str("then"))
         && let Ok(then_fn) = then_val.dyn_into::<js_sys::Function>()
     {
-        let _ = then_fn.call1(&resolved, &cb);
+        let _ = then_fn.call1(&resolved, &cb_fn);
     }
 }
 
@@ -142,6 +153,7 @@ struct Demo {
     dirty: bool,
     frames: u64,
     rendered_frames: u64,
+    partial_frames: u64,
     skipped_frames: u64,
     last_tick_ms: f64,
     last_counters: forma_platform::web::scene_gpu::WebPresentCounters,
@@ -295,9 +307,27 @@ impl Demo {
             VIEWPORT_HEIGHT as f32,
         );
 
+        if let Some(target) = self.target.as_ref() {
+            let is_lost = target.is_context_lost();
+            let restored_count = target.context_restored_count();
+            if restored_count != self.context_restored_count {
+                state_changed = true;
+            }
+            self.context_lost = is_lost;
+            self.context_restored_count = restored_count;
+            self.context_loss_message = target.last_context_loss_message();
+        }
+
         if self.dirty || state_changed {
             if self.target.is_none() {
                 // Negotiation holds `target` across `.await`; keep `dirty` set until restored.
+                self.dirty = true;
+                self.skipped_frames = self.skipped_frames.saturating_add(1);
+                self.last_tick_ms = (now_ms() - t0).max(0.0);
+                return Ok(());
+            }
+            if self.context_lost {
+                // Keep `dirty` set until `webglcontextrestored` clears context loss so rAF ticks stay quiet.
                 self.dirty = true;
                 self.skipped_frames = self.skipped_frames.saturating_add(1);
                 self.last_tick_ms = (now_ms() - t0).max(0.0);
@@ -320,7 +350,7 @@ impl Demo {
                         target.set_backing_size(self.backing_w, self.backing_h);
                     }
                     self.app.sync_shell_fonts_to_target(target)?;
-                    target.present_frame(
+                    let outcome = target.present_frame(
                         WindowId(1),
                         PresentFrame::SceneDirect {
                             scene,
@@ -332,6 +362,9 @@ impl Demo {
                             scale_factor: self.dpr,
                         },
                     )?;
+                    if matches!(outcome, PresentOutcome::PresentedPartial { .. }) {
+                        self.partial_frames = self.partial_frames.saturating_add(1);
+                    }
                     self.last_counters = target.present_counters();
                 }
             } else {
@@ -347,13 +380,16 @@ impl Demo {
                         self.backing_w = frame.width;
                         self.backing_h = frame.height;
                     }
-                    target.present_frame(
+                    let outcome = target.present_frame(
                         WindowId(1),
                         PresentFrame::CpuPixels {
                             pixels: Arc::new(frame),
                             damage: Vec::new(),
                         },
                     )?;
+                    if matches!(outcome, PresentOutcome::PresentedPartial { .. }) {
+                        self.partial_frames = self.partial_frames.saturating_add(1);
+                    }
                     self.last_counters = target.present_counters();
                 }
             }
@@ -457,6 +493,7 @@ fn start_impl() -> Result<(), JsValue> {
         dirty: true,
         frames: 0,
         rendered_frames: 0,
+        partial_frames: 0,
         skipped_frames: 0,
         last_tick_ms: 0.0,
         last_counters: forma_platform::web::scene_gpu::WebPresentCounters::default(),
@@ -635,49 +672,190 @@ pub fn debug_queued() -> Result<u32, JsValue> {
     })
 }
 
+fn format_present_stats(d: &Demo) -> String {
+    let c = d
+        .target
+        .as_ref()
+        .map_or(d.last_counters, WebGpuCanvasTarget::present_counters);
+    let implicit_cpu = d
+        .target
+        .as_ref()
+        .is_some_and(WebGpuCanvasTarget::implicit_canvas2d_from_cpu);
+    let last_err = d
+        .target
+        .as_ref()
+        .and_then(WebGpuCanvasTarget::last_negotiation_error)
+        .unwrap_or("");
+    format!(
+        "{{\"frames\":{},\"full\":{},\"partial\":{},\"skipped\":{},\"scene_direct_frames\":{},\"cpu_pixels_uploads\":{},\"cpu_pixels_bytes_uploaded\":{},\"glyph_atlas_hits\":{},\"glyph_atlas_misses\":{},\"glyph_atlas_uploads\":{},\"glyph_atlas_evictions\":{},\"image_cache_hits\":{},\"image_cache_uploads\":{},\"draw_calls\":{},\"dirty_rects_honored\":{},\"backdrop_blur_mode\":\"{}\",\"backdrop_blur_fallbacks\":{},\"wide_color_mode\":\"{}\",\"wide_color_clamped\":{},\"closure_live_count\":{},\"implicit_canvas2d_from_cpu\":{},\"last_negotiation_error\":\"{}\"}}",
+        d.frames,
+        d.rendered_frames,
+        d.partial_frames,
+        d.skipped_frames,
+        c.scene_direct_frames,
+        c.cpu_pixels_uploads,
+        c.cpu_pixels_bytes_uploaded,
+        c.glyph_atlas_hits,
+        c.glyph_atlas_misses,
+        c.glyph_atlas_uploads,
+        c.glyph_atlas_evictions,
+        c.image_cache_hits,
+        c.image_cache_uploads,
+        c.draw_calls,
+        c.dirty_rects_honored,
+        c.backdrop_blur_mode.as_str(),
+        c.backdrop_blur_fallbacks,
+        c.wide_color_mode.as_str(),
+        c.wide_color_clamped,
+        closure_live_count(),
+        implicit_cpu,
+        json_escape(last_err),
+    )
+}
+
 /// 调试探针:返回帧跳过/提交统计及 `WebPresentCounters`(JSON)。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_present_stats() -> Result<String, JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => Ok(format_present_stats(&demo.borrow())),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:在隔离的两帧 `SceneDirect` 序列中验证局部 `damage`、`BackdropBlur` 与 `WideRect` 遥测。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_probe_scene_effects() -> Result<String, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => {
-            let d = demo.borrow();
-            let c = d
+            let mut d = demo.borrow_mut();
+            let supports_direct = d
                 .target
                 .as_ref()
-                .map_or(d.last_counters, WebGpuCanvasTarget::present_counters);
-            Ok(format!(
-                "{{\"frames\":{},\"full\":{},\"partial\":0,\"skipped\":{},\"scene_direct_frames\":{},\"cpu_pixels_uploads\":{},\"cpu_pixels_bytes_uploaded\":{},\"glyph_atlas_hits\":{},\"glyph_atlas_misses\":{},\"glyph_atlas_uploads\":{},\"glyph_atlas_evictions\":{},\"image_cache_hits\":{},\"image_cache_uploads\":{},\"draw_calls\":{}}}",
-                d.frames,
-                d.rendered_frames,
-                d.skipped_frames,
-                c.scene_direct_frames,
-                c.cpu_pixels_uploads,
-                c.cpu_pixels_bytes_uploaded,
-                c.glyph_atlas_hits,
-                c.glyph_atlas_misses,
-                c.glyph_atlas_uploads,
-                c.glyph_atlas_evictions,
-                c.image_cache_hits,
-                c.image_cache_uploads,
-                c.draw_calls,
-            ))
+                .is_some_and(PresentTarget::supports_scene_direct);
+            if !supports_direct {
+                return Err(JsValue::from_str("scene_direct unsupported"));
+            }
+            let viewport = Size {
+                width: VIEWPORT_WIDTH as f32,
+                height: VIEWPORT_HEIGHT as f32,
+            };
+            let dpr = d.dpr;
+            let base = RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![SceneItem::WideRect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: VIEWPORT_WIDTH as f32,
+                        height: VIEWPORT_HEIGHT as f32,
+                    },
+                    radii: [0.0; 4],
+                    color: WideColor {
+                        space: ColorSpace::Srgb,
+                        r: 0.94,
+                        g: 0.95,
+                        b: 0.97,
+                        alpha: 1.0,
+                    },
+                    clip: None,
+                }],
+            };
+            let fx = RecordedSceneFrame {
+                frame_index: 2,
+                items: vec![
+                    SceneItem::BackdropBlur {
+                        rect: Rect {
+                            x: 20.0,
+                            y: 20.0,
+                            width: 80.0,
+                            height: 40.0,
+                        },
+                        radii: [8.0; 4],
+                        sigma: 6.0,
+                        tint: [255, 255, 255, 128],
+                        clip: None,
+                    },
+                    SceneItem::WideRect {
+                        rect: Rect {
+                            x: 24.0,
+                            y: 24.0,
+                            width: 60.0,
+                            height: 30.0,
+                        },
+                        radii: [4.0; 4],
+                        color: WideColor {
+                            space: ColorSpace::ExtendedLinear,
+                            r: 1.35,
+                            g: 0.25,
+                            b: 0.05,
+                            alpha: 0.9,
+                        },
+                        clip: None,
+                    },
+                ],
+            };
+            let mut partial_inc = 0u64;
+            let demo_ref = &mut *d;
+            if let Some(target) = demo_ref.target.as_mut() {
+                demo_ref
+                    .app
+                    .sync_shell_fonts_to_target(target)
+                    .map_err(err)?;
+                let _ = target
+                    .present_frame(
+                        WindowId(1),
+                        PresentFrame::SceneDirect {
+                            scene: Arc::new(base),
+                            damage: Vec::new(),
+                            viewport,
+                            scale_factor: dpr,
+                        },
+                    )
+                    .map_err(err)?;
+                let outcome = target
+                    .present_frame(
+                        WindowId(1),
+                        PresentFrame::SceneDirect {
+                            scene: Arc::new(fx),
+                            damage: vec![Rect {
+                                x: 16.0,
+                                y: 16.0,
+                                width: 128.0,
+                                height: 96.0,
+                            }],
+                            viewport,
+                            scale_factor: dpr,
+                        },
+                    )
+                    .map_err(err)?;
+                if matches!(outcome, PresentOutcome::PresentedPartial { .. }) {
+                    partial_inc = 1;
+                }
+                d.last_counters = target.present_counters();
+            }
+            d.partial_frames = d.partial_frames.saturating_add(partial_inc);
+            d.dirty = true;
+            Ok(format_present_stats(&d))
         }
         None => Err(JsValue::from_str("demo 未初始化")),
     })
 }
 
-fn ensure_worker_pool() -> Result<Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>, FormaError>
-{
-    WORKER_POOL.with(|cell| {
-        if let Some(existing) = cell.borrow().as_ref() {
-            return Ok(Rc::clone(existing));
-        }
-        let transport = BrowserWorkerTransport::new_default(2)?;
-        let pool = WorkerComputePool::new(transport, 2, 8)?;
-        let rc = Rc::new(RefCell::new(pool));
-        *cell.borrow_mut() = Some(Rc::clone(&rc));
-        Ok(rc)
-    })
+type SharedWorkerPool = Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>;
+
+fn ensure_worker_pool() -> Result<(SharedWorkerPool, WebWorkerTelemetryHandle), FormaError> {
+    let existing_pool = WORKER_POOL.with(|cell| cell.borrow().clone());
+    let existing_tel = WORKER_TELEMETRY.with(|cell| cell.borrow().clone());
+    if let (Some(pool), Some(tel)) = (existing_pool, existing_tel) {
+        return Ok((pool, tel));
+    }
+    let transport = BrowserWorkerTransport::new_default(2)?;
+    let telemetry = transport.telemetry_handle();
+    let pool = WorkerComputePool::new(transport, 2, 8)?;
+    let rc = Rc::new(RefCell::new(pool));
+    WORKER_POOL.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&rc)));
+    WORKER_TELEMETRY.with(|cell| *cell.borrow_mut() = Some(telemetry.clone()));
+    Ok((rc, telemetry))
 }
 
 /// 调试探针:返回 Web Worker / `COOP` / `COEP` / `SharedArrayBuffer` 实时探测结果(JSON)。
@@ -691,13 +869,38 @@ pub fn debug_worker_status() -> Result<String, JsValue> {
         forma_runtime::ComputeCapabilityStatus::Unavailable { .. } => "unavailable",
     };
     let reason = caps.shared_memory_unavailable_reason().unwrap_or("");
+    let snap = WORKER_TELEMETRY
+        .with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(WebWorkerTelemetryHandle::snapshot)
+        })
+        .unwrap_or_else(|| WebWorkerTelemetrySnapshot {
+            transport_mode: if caps.worker_supported
+                && caps.cross_origin_isolated
+                && caps.shared_array_buffer
+            {
+                "atomics-ring"
+            } else {
+                "post-message"
+            },
+            ..WebWorkerTelemetrySnapshot::default()
+        });
     Ok(format!(
-        "{{\"worker_supported\":{},\"shared_array_buffer\":{},\"cross_origin_isolated\":{},\"capability\":\"{}\",\"shared_memory_reason\":\"{}\"}}",
+        "{{\"worker_supported\":{},\"shared_array_buffer\":{},\"cross_origin_isolated\":{},\"capability\":\"{}\",\"shared_memory_reason\":\"{}\",\"worker_kind\":\"{}\",\"wait_mode\":\"{}\",\"transport_mode\":\"{}\",\"cancel_mode\":\"{}\",\"atomics_roundtrips\":{},\"cooperative_cancels\":{},\"terminate_fallbacks\":{},\"closure_live_count\":{}}}",
         caps.worker_supported,
         caps.shared_array_buffer,
         caps.cross_origin_isolated,
         capability,
         json_escape(reason),
+        worker_kind(),
+        WaitMode::current_target().as_str(),
+        snap.transport_mode,
+        snap.cancel_mode,
+        snap.atomics_roundtrips,
+        snap.cooperative_cancels,
+        snap.terminate_fallbacks,
+        closure_live_count(),
     ))
 }
 
@@ -711,44 +914,22 @@ pub fn debug_worker_smoke(mode: &str) -> js_sys::Promise {
                 return js_sys::Promise::reject(&err(e));
             }
             match ensure_worker_pool() {
-                Ok(pool) => run_worker_task_promise(&pool, "echo", b"shm-ok", true, 2000),
+                Ok((pool, _)) => run_worker_task_promise(&pool, "echo", b"shm-ok", true, 2000),
                 Err(e) => js_sys::Promise::reject(&err(e)),
             }
         }
         "echo" => match ensure_worker_pool() {
-            Ok(pool) => run_worker_task_promise(&pool, "echo", b"forma-ok", false, 2000),
+            Ok((pool, _)) => run_worker_task_promise(&pool, "echo", b"forma-ok", false, 2000),
             Err(e) => js_sys::Promise::reject(&err(e)),
         },
         "panic" => match ensure_worker_pool() {
-            Ok(pool) => run_worker_task_promise(&pool, "panic_test", b"", false, 2000),
+            Ok((pool, _)) => run_worker_task_promise(&pool, "panic_test", b"", false, 2000),
             Err(e) => js_sys::Promise::reject(&err(e)),
         },
-        "cancel" => {
-            sync_monotonic_clock();
-            match ensure_worker_pool() {
-                Ok(pool) => {
-                    let handle = match pool.borrow_mut().try_submit(
-                        TaskPriority::Interactive,
-                        1,
-                        String::from("hang_test"),
-                        Vec::new(),
-                        Some(5_000_000_000),
-                    ) {
-                        Ok(h) => h,
-                        Err(e) => return js_sys::Promise::reject(&err(e)),
-                    };
-                    pool.borrow_mut().cancel(handle.id);
-                    if handle.status() == JobStatus::Cancelled {
-                        js_sys::Promise::resolve(&JsValue::from_str("cancelled"))
-                    } else {
-                        js_sys::Promise::reject(&JsValue::from_str(
-                            "cancel did not transition state",
-                        ))
-                    }
-                }
-                Err(e) => js_sys::Promise::reject(&err(e)),
-            }
-        }
+        "cancel" => match ensure_worker_pool() {
+            Ok((pool, telemetry)) => run_worker_cancel_smoke_promise(&pool, &telemetry, 1500),
+            Err(e) => js_sys::Promise::reject(&err(e)),
+        },
         _ => js_sys::Promise::reject(&JsValue::from_str("unknown worker smoke mode")),
     }
 }
@@ -765,21 +946,30 @@ pub fn debug_stats() -> Result<String, JsValue> {
             let pixel_buffer_bytes = u64::from(d.backing_w)
                 .saturating_mul(u64::from(d.backing_h))
                 .saturating_mul(4);
-            let (context_lost, context_restored_count, context_loss_message) =
-                match d.target.as_ref() {
-                    Some(target) => (
-                        target.is_context_lost(),
-                        target.context_restored_count(),
-                        target.last_context_loss_message(),
-                    ),
-                    None => (
-                        d.context_lost,
-                        d.context_restored_count,
-                        d.context_loss_message.clone(),
-                    ),
-                };
+            let (
+                context_lost,
+                context_restored_count,
+                context_loss_message,
+                implicit_cpu,
+                last_err,
+            ) = match d.target.as_ref() {
+                Some(target) => (
+                    target.is_context_lost(),
+                    target.context_restored_count(),
+                    target.last_context_loss_message(),
+                    target.implicit_canvas2d_from_cpu(),
+                    target.last_negotiation_error().unwrap_or(""),
+                ),
+                None => (
+                    d.context_lost,
+                    d.context_restored_count,
+                    d.context_loss_message.clone(),
+                    false,
+                    "",
+                ),
+            };
             Ok(format!(
-                "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
+                "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"implicit_canvas2d_from_cpu\":{},\"last_negotiation_error\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
                 preview.instance_id(),
                 json_escape(&preview.active_case().id),
                 json_escape(addons.theme.slug()),
@@ -800,6 +990,8 @@ pub fn debug_stats() -> Result<String, JsValue> {
                 context_lost,
                 context_restored_count,
                 json_escape(&context_loss_message),
+                implicit_cpu,
+                json_escape(last_err),
                 pixel_buffer_bytes,
             ))
         }

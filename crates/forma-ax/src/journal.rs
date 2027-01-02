@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::governance::AuditRecord;
+use crate::governance::{AuditRecord, AuditVerdict};
 use forma_kernel::RiskTier;
 use serde_json::{Value, json};
 
@@ -120,6 +120,20 @@ fn risk_label(risk: &RiskTier) -> &'static str {
     }
 }
 
+/// Optional audit metadata attached to `dev/reload_script` journal records (`SPEC-V6-01-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevReloadAuditMeta {
+    /// Lowercase hex SHA-256 digest of the serialized JSON-RPC `params` bytes.
+    pub payload_sha256: String,
+    /// Byte length of the serialized JSON-RPC `params` bytes.
+    pub byte_len: u64,
+    /// Payload classification: `"fuic_ir"`, `"js_bundle"`, `"dtcg_json"`,
+    /// `"js_bundle+dtcg_json"`, `"mixed"`, `"empty"`, or `"unknown"`.
+    pub payload_kind: String,
+    /// Decision outcome: `"allowed"`, `"denied"`, or `"rolled_back"`.
+    pub outcome: String,
+}
+
 /// 台账记录(磁盘形态;`risk`/`verdict` 取稳定标签,checkpoint 只留 id)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalRecord {
@@ -137,6 +151,8 @@ pub struct JournalRecord {
     pub checkpoint: Option<u64>,
     /// 参数 FNV-1a 摘要(参数不入日志)。
     pub params_digest: u64,
+    /// Optional `dev/reload_script` metadata (`payload_sha256`, `byte_len`, `payload_kind`, `outcome`).
+    pub dev_reload: Option<DevReloadAuditMeta>,
 }
 
 /// 台账行:身份 + 链 + 记录(磁盘上另有 `hash` 字段)。
@@ -168,6 +184,7 @@ impl JournalLine {
                 verdict: record.verdict.as_str().to_owned(),
                 checkpoint: record.checkpoint.map(|c| c.0),
                 params_digest: record.params_digest,
+                dev_reload: None,
             },
         }
     }
@@ -175,25 +192,46 @@ impl JournalLine {
     /// 规范 JSON(哈希输入;写入与校验共用同一构造,字节恒一致)。
     #[must_use]
     pub fn canonical_json(&self) -> Value {
+        let mut record = json!({
+            "seq": self.record.seq,
+            "tick_ns": self.record.tick_ns,
+            "tool": self.record.tool,
+            "risk": self.record.risk,
+            "verdict": self.record.verdict,
+            "checkpoint": self.record.checkpoint,
+            "params_digest": self.record.params_digest,
+        });
+        if let Some(meta) = &self.record.dev_reload {
+            record["dev_reload"] = json!({
+                "payload_sha256": meta.payload_sha256,
+                "byte_len": meta.byte_len,
+                "payload_kind": meta.payload_kind,
+                "outcome": meta.outcome,
+            });
+        }
         json!({
             "actor": self.actor,
             "session": self.session,
             "prev_hash": self.prev_hash,
-            "record": {
-                "seq": self.record.seq,
-                "tick_ns": self.record.tick_ns,
-                "tool": self.record.tool,
-                "risk": self.record.risk,
-                "verdict": self.record.verdict,
-                "checkpoint": self.record.checkpoint,
-                "params_digest": self.record.params_digest,
-            },
+            "record": record,
         })
     }
 
     /// 从解析后的 JSON 行恢复(不含 `hash` 字段)。
     fn from_value(value: &Value) -> Option<Self> {
         let record = value.get("record")?;
+        let dev_reload = match record.get("dev_reload") {
+            None => None,
+            Some(meta) => {
+                let obj = meta.as_object()?;
+                Some(DevReloadAuditMeta {
+                    payload_sha256: obj.get("payload_sha256")?.as_str()?.to_owned(),
+                    byte_len: obj.get("byte_len")?.as_u64()?,
+                    payload_kind: obj.get("payload_kind")?.as_str()?.to_owned(),
+                    outcome: obj.get("outcome")?.as_str()?.to_owned(),
+                })
+            }
+        };
         Some(Self {
             actor: value.get("actor")?.as_str()?.to_owned(),
             session: value.get("session")?.as_str()?.to_owned(),
@@ -206,6 +244,7 @@ impl JournalLine {
                 verdict: record.get("verdict")?.as_str()?.to_owned(),
                 checkpoint: record.get("checkpoint").and_then(Value::as_u64),
                 params_digest: record.get("params_digest")?.as_u64()?,
+                dev_reload,
             },
         })
     }
@@ -287,6 +326,8 @@ pub struct AuditJournal {
     next_seq: u64,
     segment_limit: u64,
     retention: usize,
+    #[cfg(test)]
+    fail_writes: bool,
 }
 
 impl AuditJournal {
@@ -332,13 +373,48 @@ impl AuditJournal {
             next_seq,
             segment_limit,
             retention,
+            #[cfg(test)]
+            fail_writes: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_writes(&mut self, fail: bool) {
+        self.fail_writes = fail;
     }
 
     /// Next monotonic sequence number assigned on append (survives reopen).
     #[must_use]
     pub const fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// Open or rotate the active segment without pruning older retained segments.
+    ///
+    /// Callers must invoke this before executing irreversible side effects so
+    /// unwritable or faulted journals fail closed without deleting history.
+    pub(crate) fn prepare_write(&mut self) -> std::io::Result<()> {
+        self.ensure_segment_open()
+    }
+
+    fn ensure_segment_open(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(std::io::Error::other(
+                "injected audit journal write failure",
+            ));
+        }
+        // Rotate when full or absent; pruning is deferred until sync_data() succeeds.
+        let need_rotate = match &self.current {
+            Some((_, _, bytes)) => *bytes >= self.segment_limit,
+            None => true,
+        };
+        if need_rotate {
+            let path = self.dir.join(segment_name(self.next_seq));
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            self.current = Some((path, file, 0));
+        }
+        Ok(())
     }
 
     /// 追加一条审计记录,返回其密封哈希。
@@ -351,20 +427,46 @@ impl AuditJournal {
         session: &str,
         record: &AuditRecord,
     ) -> std::io::Result<String> {
-        let journal_seq = self.next_seq;
-        // 轮转:当前段已满(或尚无段)→ 按单调 journal seq 开新段,并按保留期裁旧段。
-        let need_rotate = match &self.current {
-            Some((_, _, bytes)) => *bytes >= self.segment_limit,
-            None => true,
+        self.append_inner(actor, session, record, None)
+    }
+
+    /// Append a `dev/reload_script` audit record with payload digest metadata.
+    ///
+    /// # Errors
+    /// Returns an IO error if segment open, write, flush, or `sync_data` fails.
+    pub(crate) fn append_dev_reload(
+        &mut self,
+        actor: &str,
+        session: &str,
+        tick_ns: u64,
+        verdict: AuditVerdict,
+        params_digest: u64,
+        meta: DevReloadAuditMeta,
+    ) -> std::io::Result<String> {
+        let record = AuditRecord {
+            seq: 0,
+            tick_ns,
+            tool: "dev/reload_script".to_owned(),
+            risk: RiskTier::Destructive,
+            verdict,
+            checkpoint: None,
+            params_digest,
         };
-        if need_rotate {
-            let path = self.dir.join(segment_name(journal_seq));
-            let file = OpenOptions::new().create(true).append(true).open(&path)?;
-            self.current = Some((path, file, 0));
-            self.prune();
-        }
+        self.append_inner(actor, session, &record, Some(meta))
+    }
+
+    fn append_inner(
+        &mut self,
+        actor: &str,
+        session: &str,
+        record: &AuditRecord,
+        dev_reload: Option<DevReloadAuditMeta>,
+    ) -> std::io::Result<String> {
+        self.ensure_segment_open()?;
+        let journal_seq = self.next_seq;
         let mut line = JournalLine::of_record(actor, session, &self.prev_hash, record);
         line.record.seq = journal_seq;
+        line.record.dev_reload = dev_reload;
         let canonical = line.canonical_json().to_string();
         let hash = sha256_hex(canonical.as_bytes());
         let mut on_disk = line.canonical_json();
@@ -379,6 +481,8 @@ impl AuditJournal {
         *bytes += encoded.len() as u64 + 1;
         self.prev_hash = hash.clone();
         self.next_seq = journal_seq.saturating_add(1);
+        // Prune only after the new record is durably synced.
+        self.prune();
         Ok(hash)
     }
 
@@ -521,7 +625,6 @@ pub fn verify_dir(dir: &Path) -> JournalReport {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::governance::AuditVerdict;
     use forma_kernel::CheckpointId;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -761,6 +864,109 @@ mod tests {
         let report = verify_dir(&dir);
         assert_eq!(report.records, 1, "{report:?}");
         assert_eq!(report.first_break, None, "{report:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_reload_journal_meta_roundtrips_and_detects_tampering() {
+        let dir = temp_dir("dev-reload-meta");
+        let mut journal = AuditJournal::open(&dir).expect("open");
+        journal
+            .append("local", "stdio", &record(0, "forma/inspect_tree"))
+            .expect("append legacy");
+        let meta = DevReloadAuditMeta {
+            payload_sha256: sha256_hex(br#"{"bundle":"1"}"#),
+            byte_len: 14,
+            payload_kind: "js_bundle".to_owned(),
+            outcome: "denied".to_owned(),
+        };
+        journal
+            .append_dev_reload(
+                "live-mcp",
+                "live",
+                1_000_000,
+                AuditVerdict::Blocked,
+                7,
+                meta,
+            )
+            .expect("append dev_reload");
+        drop(journal);
+
+        let segment = list_segments(&dir).remove(0);
+        let original = fs::read_to_string(&segment).expect("read");
+        let raw_lines: Vec<&str> = original.lines().collect();
+        assert_eq!(raw_lines.len(), 2);
+        let legacy: Value = serde_json::from_str(raw_lines[0]).expect("parse legacy");
+        assert!(legacy["record"].get("dev_reload").is_none());
+
+        let report = verify_dir(&dir);
+        assert_eq!(report.records, 2, "{report:?}");
+        assert_eq!(report.first_break, None, "{report:?}");
+
+        // Mutating outcome must break hash verification.
+        fs::write(&segment, original.replacen("denied", "allowed", 1)).unwrap();
+        let bad_outcome = verify_dir(&dir);
+        assert!(
+            bad_outcome
+                .first_break
+                .as_deref()
+                .is_some_and(|b| b.contains("hash mismatch")),
+            "{bad_outcome:?}"
+        );
+
+        // Mutating payload_sha256 must break hash verification.
+        let sha = sha256_hex(br#"{"bundle":"1"}"#);
+        let bad_sha_text = original.replacen(&sha, &"f".repeat(64), 1);
+        fs::write(&segment, bad_sha_text).unwrap();
+        let bad_sha = verify_dir(&dir);
+        assert!(
+            bad_sha
+                .first_break
+                .as_deref()
+                .is_some_and(|b| b.contains("hash mismatch")),
+            "{bad_sha:?}"
+        );
+
+        // Injecting "dev_reload": null on the legacy line must fail parsing/verification.
+        let mut legacy_null = legacy;
+        legacy_null["record"]["dev_reload"] = Value::Null;
+        fs::write(&segment, format!("{legacy_null}\n{}\n", raw_lines[1])).unwrap();
+        let bad_null = verify_dir(&dir);
+        assert!(
+            bad_null
+                .first_break
+                .as_deref()
+                .is_some_and(|b| b.contains("missing fields")),
+            "{bad_null:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_write_does_not_prune_retained_segments() {
+        let dir = temp_dir("prepare-no-prune");
+        let mut journal = AuditJournal::open_with(&dir, 64, 2).expect("open");
+        journal
+            .append("local", "stdio", &record(0, "forma/inspect_tree"))
+            .expect("append 0");
+        journal
+            .append("local", "stdio", &record(1, "forma/inspect_tree"))
+            .expect("append 1");
+        let before = list_segments(&dir);
+        assert_eq!(before.len(), 2, "{before:?}");
+        journal.prepare_write().expect("prepare_write");
+        let after = list_segments(&dir);
+        assert!(
+            before.iter().all(|p| after.contains(p)),
+            "prepare_write must never delete older retained segments: before={before:?} after={after:?}"
+        );
+        // Pruning still happens once a record is durably synced.
+        journal
+            .append("local", "stdio", &record(2, "forma/inspect_tree"))
+            .expect("append 2");
+        let after_append = list_segments(&dir);
+        assert!(after_append.len() <= 2, "{after_append:?}");
+        assert_eq!(verify_dir(&dir).first_break, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

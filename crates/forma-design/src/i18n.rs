@@ -1,6 +1,5 @@
 //! 零外依 `no_std + alloc` 国际化消息目录、CLDR 整数复数规则与书写方向判断（`SPEC-V4-04-R4`）。
 
-use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -150,6 +149,8 @@ pub fn plural_category_for(locale: &str, count: u64) -> PluralCategory {
     }
 }
 
+type PluralBucket = Vec<((String, PluralCategory), String)>;
+
 /// 零外依 `no_std + alloc` 消息目录与复数选择表（`SPEC-V4-04-R4`）。
 ///
 /// 全部公共查询均返回 owned `String` / `Option<String>`（平扁 API，零 `<'a>` 借用返回）。
@@ -160,8 +161,8 @@ pub fn plural_category_for(locale: &str, count: u64) -> PluralCategory {
 pub struct I18nCatalog {
     active_locale: String,
     fallback_locale: String,
-    messages: BTreeMap<String, BTreeMap<String, String>>,
-    plurals: BTreeMap<String, BTreeMap<(String, PluralCategory), String>>,
+    messages: Vec<(String, Vec<(String, String)>)>,
+    plurals: Vec<(String, PluralBucket)>,
 }
 
 impl I18nCatalog {
@@ -173,8 +174,8 @@ impl I18nCatalog {
         Self {
             active_locale: canonical.clone(),
             fallback_locale: canonical,
-            messages: BTreeMap::new(),
-            plurals: BTreeMap::new(),
+            messages: Vec::new(),
+            plurals: Vec::new(),
         }
     }
 
@@ -196,10 +197,21 @@ impl I18nCatalog {
         let Some(map_key) = normalize_map_key(locale) else {
             return;
         };
-        self.messages
-            .entry(map_key)
-            .or_default()
-            .insert(key.to_string(), template.to_string());
+        let loc_idx = match self
+            .messages
+            .binary_search_by(|(k, _)| k.as_str().cmp(map_key.as_str()))
+        {
+            Ok(i) => i,
+            Err(i) => {
+                self.messages.insert(i, (map_key, Vec::new()));
+                i
+            }
+        };
+        let bucket = &mut self.messages[loc_idx].1;
+        match bucket.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+            Ok(i) => bucket[i].1 = template.to_string(),
+            Err(i) => bucket.insert(i, (key.to_string(), template.to_string())),
+        }
     }
 
     /// 注册某 locale + key + CLDR 复数类别的消息模板（支持 `{count}` 占位符；`locale` 内部规范化为小写键；空 `locale` 忽略）。
@@ -213,10 +225,23 @@ impl I18nCatalog {
         let Some(map_key) = normalize_map_key(locale) else {
             return;
         };
-        self.plurals
-            .entry(map_key)
-            .or_default()
-            .insert((key.to_string(), category), template.to_string());
+        let loc_idx = match self
+            .plurals
+            .binary_search_by(|(k, _)| k.as_str().cmp(map_key.as_str()))
+        {
+            Ok(i) => i,
+            Err(i) => {
+                self.plurals.insert(i, (map_key, Vec::new()));
+                i
+            }
+        };
+        let bucket = &mut self.plurals[loc_idx].1;
+        match bucket
+            .binary_search_by(|((k, c), _)| k.as_str().cmp(key).then_with(|| c.cmp(&category)))
+        {
+            Ok(i) => bucket[i].1 = template.to_string(),
+            Err(i) => bucket.insert(i, ((key.to_string(), category), template.to_string())),
+        }
     }
 
     /// 按「精确 locale → 主语言子标签 → fallback locale」解析消息；缺失返回 `None`。
@@ -227,8 +252,14 @@ impl I18nCatalog {
         let fallback = self.fallback_locale.to_ascii_lowercase();
 
         for candidate in [exact.as_str(), lang.as_str(), fallback.as_str()] {
-            if let Some(value) = self.messages.get(candidate).and_then(|m| m.get(key)) {
-                return Some(value.clone());
+            if let Ok(li) = self
+                .messages
+                .binary_search_by(|(k, _)| k.as_str().cmp(candidate))
+                && let Ok(ki) = self.messages[li]
+                    .1
+                    .binary_search_by(|(k, _)| k.as_str().cmp(key))
+            {
+                return Some(self.messages[li].1[ki].1.clone());
             }
         }
         None
@@ -250,10 +281,15 @@ impl I18nCatalog {
         let fallback = self.fallback_locale.to_ascii_lowercase();
 
         let lookup = |loc: &str, cat: PluralCategory| -> Option<&str> {
-            self.plurals
-                .get(loc)
-                .and_then(|m| m.get(&(key.to_string(), cat)))
-                .map(String::as_str)
+            let li = self
+                .plurals
+                .binary_search_by(|(k, _)| k.as_str().cmp(loc))
+                .ok()?;
+            let ki = self.plurals[li]
+                .1
+                .binary_search_by(|((k, c), _)| k.as_str().cmp(key).then_with(|| c.cmp(&cat)))
+                .ok()?;
+            Some(self.plurals[li].1[ki].1.as_str())
         };
 
         let template = lookup(&exact, category)

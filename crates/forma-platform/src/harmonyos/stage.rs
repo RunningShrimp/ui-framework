@@ -10,8 +10,37 @@
 
 use std::io::Write;
 
-use forma_kernel::{FormaError, Rect};
+use forma_kernel::{FoldPosture, FoldState, FormaError, Rect};
 use forma_runtime::{PresentDecision, PresentOutcome, PresentPlanner};
+
+/// Validates a `PresentTarget::register_font_bytes` payload using `forma_render::is_valid_font_bytes`
+/// before mutating `HarmonyosSurface::registered_fonts` or per-window GPU caches (`SPEC-V6-03-R4`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn validate_ohos_font_registration(
+    font_id: u64,
+    bytes: &[u8],
+) -> Result<(), FormaError> {
+    if font_id == 0 {
+        return Err(invalid_stage("font_id must be non-zero"));
+    }
+    #[cfg(any(feature = "cpu", feature = "gpu", feature = "clipboard-png"))]
+    let valid = forma_render::is_valid_font_bytes(bytes, 0);
+    #[cfg(not(any(feature = "cpu", feature = "gpu", feature = "clipboard-png")))]
+    let valid = bytes.len() >= 12
+        && matches!(
+            &bytes[..4],
+            b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1" | b"ttcf"
+        );
+    if !valid {
+        return Err(invalid_stage(format!(
+            "invalid font bytes for font_id={font_id}"
+        )));
+    }
+    Ok(())
+}
 
 /// `OH_ArkUI_SurfaceHolder` 表面生命周期状态(`SPEC-V3-03-R1`)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -622,7 +651,14 @@ impl HarmonySurfaceAdapter {
             return Ok(PresentOutcome::SkippedStatic);
         }
         match present_scene(native_window_ptr, &decision) {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                if decision != PresentDecision::Skip && outcome == PresentOutcome::SkippedStatic {
+                    // Swapchain skipped acquire (e.g., transient Occluded/Timeout) after planner
+                    // committed `decision`; reset planner so the next static frame repaints Full.
+                    self.planner = PresentPlanner::new();
+                }
+                Ok(outcome)
+            }
             Err(err) => Err(self.fallback_capability_denied(err)),
         }
     }
@@ -662,6 +698,210 @@ impl HarmonySurfaceAdapter {
     }
 }
 
+const MAX_FOLD_CREASES: usize = 16;
+
+fn normalize_signed_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn validate_and_canonicalize_crease_rect(r: Rect) -> Result<Option<Rect>, FormaError> {
+    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+        return Err(invalid_stage(
+            "HarmonyFoldPosture crease_rect 含非有限浮点分量",
+        ));
+    }
+    if r.width < 0.0 || r.height < 0.0 {
+        return Err(invalid_stage("HarmonyFoldPosture crease_rect 宽高不可为负"));
+    }
+    if r.width == 0.0 || r.height == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(Rect {
+        x: normalize_signed_zero(r.x),
+        y: normalize_signed_zero(r.y),
+        width: normalize_signed_zero(r.width),
+        height: normalize_signed_zero(r.height),
+    }))
+}
+
+/// HarmonyOS foldable display posture supporting zero, one, or multiple creases
+/// (e.g., dual-fold / tri-fold `display.FoldCreaseRegion.creaseRects`, `SPEC-V6-03-R1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HarmonyFoldPosture {
+    /// Whether the active display exposes foldable creases.
+    pub is_foldable: bool,
+    /// Current fold state.
+    pub state: FoldState,
+    /// Ordered non-zero-area crease/hinge rectangles in logical display coordinates.
+    pub crease_rects: Vec<Rect>,
+}
+
+impl HarmonyFoldPosture {
+    /// Construct and validate a multi-crease posture, filtering zero-area rects and preserving order.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any rect has non-finite or negative dimensions,
+    /// or if more than [`MAX_FOLD_CREASES`] creases are supplied.
+    pub fn new(
+        is_foldable: bool,
+        state: FoldState,
+        crease_rects: Vec<Rect>,
+    ) -> Result<Self, FormaError> {
+        if crease_rects.len() > MAX_FOLD_CREASES {
+            return Err(invalid_stage(format!(
+                "HarmonyFoldPosture crease_rects 数量越界({})",
+                crease_rects.len()
+            )));
+        }
+        let mut normalized = Vec::with_capacity(crease_rects.len());
+        for r in crease_rects {
+            if let Some(clean) = validate_and_canonicalize_crease_rect(r)? {
+                normalized.push(clean);
+            }
+        }
+        Ok(Self {
+            is_foldable,
+            state,
+            crease_rects: normalized,
+        })
+    }
+
+    /// Validate all stored crease rectangles in-place.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any rect is non-finite or has negative size.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if self.crease_rects.len() > MAX_FOLD_CREASES {
+            return Err(invalid_stage(format!(
+                "HarmonyFoldPosture crease_rects 数量越界({})",
+                self.crease_rects.len()
+            )));
+        }
+        for &r in &self.crease_rects {
+            let _ = validate_and_canonicalize_crease_rect(r)?;
+        }
+        Ok(())
+    }
+
+    /// Return the primary (first) crease rectangle for single-hinge consumers.
+    #[must_use]
+    pub fn primary_hinge_rect(&self) -> Option<Rect> {
+        self.crease_rects.first().copied()
+    }
+
+    /// Convert to the microkernel's single-hinge [`FoldPosture`], preserving primary crease parity.
+    #[must_use]
+    pub fn to_kernel_posture(&self) -> FoldPosture {
+        FoldPosture {
+            is_foldable: self.is_foldable,
+            state: self.state,
+            hinge_rect: self.primary_hinge_rect(),
+        }
+        .canonicalized()
+    }
+}
+
+/// Parse a JSON array of HarmonyOS crease rectangles (`[{"left"|"x":..,"top"|"y":..,"width":..,"height":..}, ...]`).
+///
+/// Validates finite coordinates and non-negative sizes, filters zero-area entries, and preserves order.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] on malformed JSON, unknown fields, non-finite numbers,
+/// negative dimensions, or exceeding [`MAX_FOLD_CREASES`].
+pub fn parse_fold_creases_json(json: &str) -> Result<Vec<Rect>, FormaError> {
+    let trimmed = json.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(invalid_stage("fold creases payload must be a JSON array"));
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rects = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with('{') {
+            return Err(invalid_stage("fold crease entry must be a JSON object"));
+        }
+        let Some(end_brace) = rest.find('}') else {
+            return Err(invalid_stage("unclosed fold crease JSON object"));
+        };
+        let obj = &rest[1..end_brace];
+        let rect = parse_fold_crease_object(obj)?;
+        if rects.len() >= MAX_FOLD_CREASES {
+            return Err(invalid_stage("fold creases array exceeds max entries"));
+        }
+        if let Some(clean) = validate_and_canonicalize_crease_rect(rect)? {
+            rects.push(clean);
+        }
+        rest = rest[end_brace + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            return Err(invalid_stage("expected ',' between fold crease objects"));
+        };
+        rest = after_comma;
+        if rest.trim().is_empty() {
+            return Err(invalid_stage("trailing comma in fold creases array"));
+        }
+    }
+    Ok(rects)
+}
+
+fn parse_fold_crease_object(inner: &str) -> Result<Rect, FormaError> {
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut width = 0.0_f32;
+    let mut height = 0.0_f32;
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Rect {
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+    if trimmed.starts_with(',') || trimmed.ends_with(',') {
+        return Err(invalid_stage("fold crease JSON object has stray comma"));
+    }
+    for pair in trimmed.split(',') {
+        let pair = pair.trim();
+        let Some((raw_k, raw_v)) = pair.split_once(':') else {
+            return Err(invalid_stage("invalid fold crease JSON field"));
+        };
+        let key = raw_k
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| invalid_stage("fold crease JSON key must be quoted"))?;
+        let val = raw_v
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| invalid_stage(format!("invalid fold crease number for '{key}'")))?;
+        if !val.is_finite() {
+            return Err(invalid_stage(format!(
+                "non-finite fold crease number for '{key}'"
+            )));
+        }
+        match key {
+            "x" | "left" => x = val,
+            "y" | "top" => y = val,
+            "width" => width = val,
+            "height" => height = val,
+            _ => return Err(invalid_stage(format!("unknown fold crease key: {key}"))),
+        }
+    }
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 fn log_cpu_fallback(prefix: &str, reason: &str) {
     let _ = writeln!(std::io::stderr(), "[forma-ohos] {prefix}: {reason}");
 }
@@ -673,6 +913,163 @@ fn validate_surface_size(width: u32, height: u32) -> Result<(), FormaError> {
         )));
     }
     Ok(())
+}
+
+/// Single HarmonyOS multi-touch contact point (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosTouchPoint {
+    /// Unique finger/pointer contact identifier.
+    pub pointer_id: u32,
+    /// X coordinate in logical/render space.
+    pub x: f32,
+    /// Y coordinate in logical/render space.
+    pub y: f32,
+    /// Contact pressure normalized/clamped to `0.0..=1.0`.
+    pub pressure: f32,
+    /// Touch phase (`0 = down`, `1 = move`, `2 = up`, `3 = cancel`).
+    pub kind: u8,
+}
+
+impl OhosTouchPoint {
+    /// Validate finite coordinates/pressure and `kind <= 3`, clamping `pressure` into `0.0..=1.0`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if coordinates/pressure are non-finite or `kind > 3`.
+    pub fn sanitized(self) -> Result<Self, FormaError> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.pressure.is_finite() {
+            return Err(invalid_stage(format!(
+                "OHOS touch point has non-finite values: id={} ({}, {}) p={}",
+                self.pointer_id, self.x, self.y, self.pressure
+            )));
+        }
+        if self.kind > 3 {
+            return Err(invalid_stage(format!(
+                "OHOS touch point has invalid kind={}",
+                self.kind
+            )));
+        }
+        Ok(Self {
+            pointer_id: self.pointer_id,
+            x: self.x,
+            y: self.y,
+            pressure: self.pressure.clamp(0.0, 1.0),
+            kind: self.kind,
+        })
+    }
+}
+
+/// HarmonyOS two-axis wheel/scroll event (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosAxisEvent {
+    /// Horizontal axis delta.
+    pub delta_x: f32,
+    /// Vertical axis delta.
+    pub delta_y: f32,
+}
+
+/// HarmonyOS pointer hover state transition (`SPEC-V6-03-R2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhosHoverEvent {
+    /// `true` when pointer enters hover, `false` when it exits.
+    pub is_hover: bool,
+    /// Pointer X coordinate.
+    pub x: f32,
+    /// Pointer Y coordinate.
+    pub y: f32,
+}
+
+/// Bounded pure-safe input queue shared across `HarmonyosSurface` and host tests (`SPEC-V6-03-R2`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OhosInputQueue {
+    touch_batches: Vec<(u64, Vec<OhosTouchPoint>)>,
+    axis_events: Vec<(u64, OhosAxisEvent)>,
+    hover_events: Vec<(u64, OhosHoverEvent)>,
+}
+
+const MAX_OHOS_INPUT_QUEUE_LEN: usize = 256;
+
+fn push_fifo_bounded<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_OHOS_INPUT_QUEUE_LEN {
+        let overflow = queue.len() + 1 - MAX_OHOS_INPUT_QUEUE_LEN;
+        queue.drain(..overflow);
+    }
+    queue.push(item);
+}
+
+impl OhosInputQueue {
+    /// Create an empty input queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            touch_batches: Vec::new(),
+            axis_events: Vec::new(),
+            hover_events: Vec::new(),
+        }
+    }
+
+    /// Validate and enqueue a multi-touch batch (`1..=MAX_TOUCH_POINTS`), returning sanitized points.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `points` is empty, exceeds
+    /// [`forma_kernel::MAX_TOUCH_POINTS`], or contains invalid/non-finite entries.
+    pub fn push_touch_batch(
+        &mut self,
+        window_id: u64,
+        points: &[OhosTouchPoint],
+    ) -> Result<Vec<OhosTouchPoint>, FormaError> {
+        if points.is_empty() || points.len() > forma_kernel::MAX_TOUCH_POINTS {
+            return Err(invalid_stage(format!(
+                "OHOS touch batch len={} out of range 1..={}",
+                points.len(),
+                forma_kernel::MAX_TOUCH_POINTS
+            )));
+        }
+        let mut clean = Vec::with_capacity(points.len());
+        for &pt in points {
+            clean.push(pt.sanitized()?);
+        }
+        push_fifo_bounded(&mut self.touch_batches, (window_id, clean.clone()));
+        Ok(clean)
+    }
+
+    /// Enqueue a finite two-axis scroll event; non-finite deltas are dropped safely.
+    pub fn push_axis(&mut self, window_id: u64, delta_x: f32, delta_y: f32) -> bool {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return false;
+        }
+        push_fifo_bounded(
+            &mut self.axis_events,
+            (window_id, OhosAxisEvent { delta_x, delta_y }),
+        );
+        true
+    }
+
+    /// Enqueue a finite hover transition event; non-finite coordinates are dropped safely.
+    pub fn push_hover(&mut self, window_id: u64, is_hover: bool, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        push_fifo_bounded(
+            &mut self.hover_events,
+            (window_id, OhosHoverEvent { is_hover, x, y }),
+        );
+        true
+    }
+
+    /// Drain queued multi-touch batches.
+    pub fn take_touch_batches(&mut self) -> Vec<(u64, Vec<OhosTouchPoint>)> {
+        std::mem::take(&mut self.touch_batches)
+    }
+
+    /// Drain queued axis events.
+    pub fn take_axis_events(&mut self) -> Vec<(u64, OhosAxisEvent)> {
+        std::mem::take(&mut self.axis_events)
+    }
+
+    /// Drain queued hover events.
+    pub fn take_hover_events(&mut self) -> Vec<(u64, OhosHoverEvent)> {
+        std::mem::take(&mut self.hover_events)
+    }
 }
 
 fn invalid_stage(reason: impl Into<String>) -> FormaError {
@@ -874,6 +1271,100 @@ mod tests {
         assert_eq!(partial, PresentOutcome::PresentedPartial { rects: 1 });
         assert_eq!(present_calls, 2);
         assert_eq!(probe_calls, 3);
+    }
+
+    #[test]
+    fn scene_direct_transient_skip_resets_planner_for_next_static_frame() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        // 1. Initial Full frame experiences transient Occluded/Timeout (`SkippedStatic`).
+        let first = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    Ok(PresentOutcome::SkippedStatic)
+                },
+            )
+            .unwrap();
+        assert_eq!(first, PresentOutcome::SkippedStatic);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
+        );
+        assert!(adapter.last_vulkan_error().is_none());
+
+        // 2. Subsequent static frame (`damage: &[]`) must re-request Full instead of starving on Skip.
+        let mut recovery_calls = 0usize;
+        let recovered = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    recovery_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered, PresentOutcome::PresentedFull);
+        assert_eq!(recovery_calls, 1);
+
+        // 3. Partial damage frame transiently skipped must also force Full on the next static frame.
+        let damage = [Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 32.0,
+            height: 32.0,
+        }];
+        let skipped_partial = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &damage,
+                |_| Ok(()),
+                |_, decision| {
+                    assert!(matches!(decision, PresentDecision::Partial(_)));
+                    Ok(PresentOutcome::SkippedStatic)
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped_partial, PresentOutcome::SkippedStatic);
+
+        let recovered_after_partial = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, decision| {
+                    assert_eq!(*decision, PresentDecision::Full);
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered_after_partial, PresentOutcome::PresentedFull);
+    }
+
+    #[test]
+    fn validate_ohos_font_registration_rejects_corrupt_sfnt_and_ttc_bounds() {
+        let minimal_sfnt = *b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        assert!(super::validate_ohos_font_registration(0, &minimal_sfnt).is_err());
+        assert!(super::validate_ohos_font_registration(1, &[]).is_err());
+        assert!(super::validate_ohos_font_registration(1, &[1, 2, 3, 4]).is_err());
+        // Truncated SFNT claiming 1 table entry in 12 bytes must be rejected.
+        let truncated_sfnt = *b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+        assert!(super::validate_ohos_font_registration(1, &truncated_sfnt).is_err());
+        assert!(super::validate_ohos_font_registration(1, &minimal_sfnt).is_ok());
     }
 
     #[test]
@@ -1174,5 +1665,76 @@ mod tests {
         );
         area.clear_area(HarmonyAvoidAreaType::Ime);
         assert_eq!(area.merged_insets().bottom, 0.0);
+    }
+
+    #[test]
+    fn fold_posture_preserves_multiple_crease_rects() {
+        let r1 = Rect {
+            x: 360.0,
+            y: 0.0,
+            width: 24.0,
+            height: 2200.0,
+        };
+        let r2 = Rect {
+            x: 744.0,
+            y: 0.0,
+            width: 24.0,
+            height: 2200.0,
+        };
+        let zero_area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 100.0,
+        };
+        let posture = HarmonyFoldPosture::new(
+            true,
+            forma_kernel::FoldState::HalfOpened,
+            vec![r1, zero_area, r2],
+        )
+        .unwrap();
+        assert_eq!(posture.crease_rects, vec![r1, r2]);
+        assert_eq!(posture.primary_hinge_rect(), Some(r1));
+        assert_eq!(
+            posture.to_kernel_posture(),
+            forma_kernel::FoldPosture {
+                is_foldable: true,
+                state: forma_kernel::FoldState::HalfOpened,
+                hinge_rect: Some(r1),
+            }
+        );
+
+        let parsed = parse_fold_creases_json(
+            r#"[{"left":360,"top":0,"width":24,"height":2200},{"x":744,"y":-0.0,"width":24,"height":2200}]"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![r1, r2]);
+
+        assert!(
+            HarmonyFoldPosture::new(
+                true,
+                forma_kernel::FoldState::Flat,
+                vec![Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: -1.0,
+                    height: 10.0,
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            HarmonyFoldPosture::new(
+                true,
+                forma_kernel::FoldState::Flat,
+                vec![Rect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                }],
+            )
+            .is_err()
+        );
     }
 }

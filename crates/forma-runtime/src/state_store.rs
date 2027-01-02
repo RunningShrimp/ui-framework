@@ -2,7 +2,6 @@
 //! 隔离不同同类型键,底层复用代际校验的 [`NodeTable`]。
 
 use std::any::{Any, TypeId};
-use std::collections::BTreeMap;
 
 use forma_kernel::{FormaError, NodeId, NodeStateKey, NodeTable};
 
@@ -31,13 +30,15 @@ impl<T: 'static> AnyNodeTable for NodeTable<T> {
     }
 }
 
+type StateTableEntry = ((TypeId, &'static str), Box<dyn AnyNodeTable>);
+
 /// 运行时类型化节点附属状态仓库。
 ///
 /// 每个 [`NodeStateKey<T>`] 按 `(TypeId::of::<T>(), key.name())` 映射到独立的
 /// [`NodeTable<T>`],确保同类型不同名键互不覆盖,且所有读写受 `NodeId` 代际保护。
 #[derive(Default)]
 pub struct NodeStateStore {
-    tables: BTreeMap<(TypeId, &'static str), Box<dyn AnyNodeTable>>,
+    tables: Vec<StateTableEntry>,
 }
 
 impl NodeStateStore {
@@ -50,14 +51,16 @@ impl NodeStateStore {
     /// 读取指定节点在 `key` 下的状态;未设置或代际不匹配返回 `None`。
     #[must_use]
     pub fn get<T: 'static>(&self, node: NodeId, key: &NodeStateKey<T>) -> Option<&T> {
-        let table = self.tables.get(&(TypeId::of::<T>(), key.name()))?;
+        let target = (TypeId::of::<T>(), key.name());
+        let (_, table) = self.tables.iter().find(|(k, _)| *k == target)?;
         table.as_any().downcast_ref::<NodeTable<T>>()?.get(node)
     }
 
     /// 可变读取指定节点在 `key` 下的状态;未设置或代际不匹配返回 `None`。
     #[must_use]
     pub fn get_mut<T: 'static>(&mut self, node: NodeId, key: &NodeStateKey<T>) -> Option<&mut T> {
-        let table = self.tables.get_mut(&(TypeId::of::<T>(), key.name()))?;
+        let target = (TypeId::of::<T>(), key.name());
+        let (_, table) = self.tables.iter_mut().find(|(k, _)| *k == target)?;
         table
             .as_any_mut()
             .downcast_mut::<NodeTable<T>>()?
@@ -74,11 +77,15 @@ impl NodeStateStore {
         init: impl FnOnce() -> T,
     ) -> Result<&mut T, FormaError> {
         let map_key = (TypeId::of::<T>(), key.name());
-        let entry = self
-            .tables
-            .entry(map_key)
-            .or_insert_with(|| Box::new(NodeTable::<T>::new()));
-        let table = entry
+        let pos = match self.tables.iter().position(|(k, _)| *k == map_key) {
+            Some(i) => i,
+            None => {
+                self.tables.push((map_key, Box::new(NodeTable::<T>::new())));
+                self.tables.len() - 1
+            }
+        };
+        let table = self.tables[pos]
+            .1
             .as_any_mut()
             .downcast_mut::<NodeTable<T>>()
             .ok_or(FormaError::StaleNode)?;
@@ -91,7 +98,8 @@ impl NodeStateStore {
 
     /// 移除指定节点在 `key` 下的状态并返回旧值。
     pub fn remove<T: 'static>(&mut self, node: NodeId, key: &NodeStateKey<T>) -> Option<T> {
-        let table = self.tables.get_mut(&(TypeId::of::<T>(), key.name()))?;
+        let target = (TypeId::of::<T>(), key.name());
+        let (_, table) = self.tables.iter_mut().find(|(k, _)| *k == target)?;
         table
             .as_any_mut()
             .downcast_mut::<NodeTable<T>>()?
@@ -100,7 +108,7 @@ impl NodeStateStore {
 
     /// 移除指定节点在全部状态表中的条目(原子卸载时调用)。
     pub fn remove_all_for_node(&mut self, node: NodeId) {
-        for table in self.tables.values_mut() {
+        for (_, table) in &mut self.tables {
             table.remove_node(node);
         }
     }
@@ -108,7 +116,7 @@ impl NodeStateStore {
     /// 所有状态表中的存活条目总数。
     #[must_use]
     pub fn total_entries(&self) -> usize {
-        self.tables.values().map(|table| table.len()).sum()
+        self.tables.iter().map(|(_, table)| table.len()).sum()
     }
 }
 

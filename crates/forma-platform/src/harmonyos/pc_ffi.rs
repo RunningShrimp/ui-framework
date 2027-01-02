@@ -5,13 +5,16 @@
 //!   `dlopen`/`dlsym` 懒加载的 `libnative_window_manager.so` 与 `libudmf.so` 绑定，
 //!   避免 `COMPAT_API="12"` 下引入 API 13+/15+ 硬 `DT_NEEDED` 依赖；
 //! - 在非 OHOS 目标上诚实返回 [`FormaError::CapabilityDenied`]；
-//! - `set_window_decor_visible` 在全部目标上诚实返回 `CapabilityDenied`，因
-//!   `setWindowDecorVisible` 仅存在于 ArkTS `@ohos.window`，由宿主 `EntryAbility.ets` 调用。
+//! - `set_window_decor_visible` 在注册了 [`OhosPcWindowHooks`] 时委托原生回调，未注册时诚实返回
+//!   [`FormaError::CapabilityDenied`]（`setWindowDecorVisible` 仅存在于 ArkTS `@ohos.window`）。
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forma_kernel::FormaError;
 use forma_runtime::capability_denied;
 
-use crate::harmonyos::desktop_2in1::UdmfDropPayload;
+use crate::harmonyos::desktop_2in1::{OhosCreateWindowConfig, UdmfDropPayload};
+use crate::harmonyos::framebuffer::HarmonyFormFactor;
 use crate::harmonyos::stage::HarmonySafeInsets;
 
 /// `OH_WindowManager_*` 扩展标识（懒加载 `libnative_window_manager.so`，API 15+）。
@@ -53,6 +56,27 @@ pub(crate) fn map_pasteboard_err_code(rc: i32, op: &str) -> FormaError {
             reason: format!("{op} failed rc={rc}"),
         },
     }
+}
+
+/// Guard-first outcome handler for `OH_Pasteboard_GetData` (`SPEC-V6-01-R6`).
+///
+/// If `status != 0`, drops `guard` (destroying any non-null `OH_UdmfData*`) before returning
+/// [`map_pasteboard_err_code`]. If `status == 0`, returns `Ok(None)` for null or `Ok(Some(guard))`
+/// for non-null data.
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn destroy_udmf_on_err_if_nonnull<G>(
+    status: i32,
+    guard: Option<G>,
+    op: &str,
+) -> Result<Option<G>, FormaError> {
+    if status != 0 {
+        drop(guard);
+        return Err(map_pasteboard_err_code(status, op));
+    }
+    Ok(guard)
 }
 
 /// Co-resident `(plain_text, html, file_uris)` extracted from UDMF records.
@@ -115,6 +139,23 @@ pub fn validate_udmf_drag_allowed(
     Ok(())
 }
 
+fn validate_ohos_image_rgba_budget(
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    if let Some(img) = payload.image_rgba.as_ref()
+        && img.rgba.len() > forma_kernel::MAX_CLIPBOARD_BYTES
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "OHOS clipboard image exceeds MAX_CLIPBOARD_BYTES ({} > {})",
+                img.rgba.len(),
+                forma_kernel::MAX_CLIPBOARD_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Read HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
 ///
 /// # Errors
@@ -127,6 +168,7 @@ pub fn read_pasteboard_payload_with(
     if let Some(b) = bridge {
         let payload = b.read_payload()?;
         crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+        validate_ohos_image_rgba_budget(&payload)?;
         return Ok(payload);
     }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
@@ -151,29 +193,32 @@ pub fn read_pasteboard_payload(
 
 /// Write HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
 ///
-/// Supports plain text, API 12 HTML (`OH_UdsHtml`), and API 13+ file URIs (`OH_UdsFileUri`);
-/// `image_rgba` remains honestly denied until `OH_PixelmapNative` conversion is bridged.
+/// Supports plain text, API 12 HTML (`OH_UdsHtml`), API 13+ file URIs (`OH_UdsFileUri`),
+/// and validated `image_rgba` (`<= MAX_CLIPBOARD_BYTES`) when a host/test
+/// [`OhosClipboardBridge`] is supplied; unbridged native `OH_Pasteboard` still honestly
+/// denies `image_rgba` until `OH_PixelmapNative` conversion is wired.
 ///
 /// # Errors
 /// Invalid/NUL/oversized payloads return [`FormaError::InvalidOperation`];
-/// `image_rgba`, missing symbols, or off-OHOS detached calls return [`FormaError::CapabilityDenied`].
+/// unbridged `image_rgba`, missing symbols, or off-OHOS detached calls return [`FormaError::CapabilityDenied`].
 pub fn write_pasteboard_payload_with(
     _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
     payload: &forma_kernel::ClipboardPayload,
     bridge: Option<&dyn OhosClipboardBridge>,
 ) -> Result<(), FormaError> {
     crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
-    if payload.image_rgba.is_some() {
-        return Err(capability_denied(
-            OHOS_PASTEBOARD_EXT,
-            "OH_UdsPixelMap requires OH_PixelmapNative bridge",
-        ));
-    }
+    validate_ohos_image_rgba_budget(payload)?;
     if let Some(b) = bridge {
         return b.write_payload(payload);
     }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
     {
+        if payload.image_rgba.is_some() {
+            return Err(capability_denied(
+                OHOS_PASTEBOARD_EXT,
+                "OH_UdsPixelMap requires OH_PixelmapNative bridge",
+            ));
+        }
         crate::harmonyos::ffi::ohos_write_pasteboard_payload(payload)
     }
     #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
@@ -272,19 +317,92 @@ pub fn query_window_avoid_area(
     }
 }
 
+/// HarmonyOS PC `2in1` 原生多窗口与标题栏装饰回调表（`SPEC-V6-03-R3`）。
+pub trait OhosPcWindowHooks: Send + Sync {
+    /// 创建原生 PC 子窗并返回正整数宿主窗口 ID。
+    ///
+    /// # Errors
+    /// 原生创建失败或被拒时返回 [`FormaError`]。
+    fn create_window(&self, config: &OhosCreateWindowConfig) -> Result<u64, FormaError>;
+
+    /// 销毁先前创建的原生 PC 子窗。
+    ///
+    /// # Errors
+    /// 原生销毁失败时返回 [`FormaError`]。
+    fn destroy_window(&self, window_id: u64, name: &str) -> Result<(), FormaError>;
+
+    /// 设置窗口标题栏装饰显隐（`setWindowDecorVisible`）。
+    ///
+    /// # Errors
+    /// 原生调用失败或不受支持时返回 [`FormaError`]。
+    fn set_window_decor_visible(&self, window_id: i32, visible: bool) -> Result<(), FormaError>;
+}
+
+static PC_WINDOW_HOOKS: Mutex<Option<Arc<dyn OhosPcWindowHooks>>> = Mutex::new(None);
+
+/// 注册进程级 HarmonyOS PC 原生多窗口与装饰回调表（替换先前注册）。
+pub fn register_pc_window_hooks(hooks: Arc<dyn OhosPcWindowHooks>) {
+    let mut guard = PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(hooks);
+}
+
+/// 清除已注册的进程级 HarmonyOS PC 原生多窗口与装饰回调表。
+pub fn clear_pc_window_hooks() {
+    let mut guard = PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = None;
+}
+
+/// 读取当前回调表副本（在锁外调用以避免重入死锁）。
+pub(crate) fn pc_window_hooks() -> Option<Arc<dyn OhosPcWindowHooks>> {
+    PC_WINDOW_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn lock_pc_window_hooks_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 设置窗口装饰显隐。
 ///
-/// OpenHarmony C NDK `libnative_window_manager.so` 未提供 `setWindowDecorVisible` C 符号；
-/// 该能力仅存在于 ArkTS `@ohos.window`，故在全部目标（含 OHOS C-only）上诚实返回
-/// [`FormaError::CapabilityDenied`]。
+/// 若已通过 [`register_pc_window_hooks`] 注入 ArkTS `@ohos.window` 回调则委托原生路径；
+/// 未注册回调时诚实返回 [`FormaError::CapabilityDenied`]。
 ///
 /// # Errors
-/// 恒返回 [`FormaError::CapabilityDenied`]。
-pub fn set_window_decor_visible(_window_id: i32, _visible: bool) -> Result<(), FormaError> {
+/// 未注册原生回调时返回 [`FormaError::CapabilityDenied`]；回调失败时透传错误。
+pub fn set_window_decor_visible(window_id: i32, visible: bool) -> Result<(), FormaError> {
+    if let Some(hooks) = pc_window_hooks() {
+        return hooks.set_window_decor_visible(window_id, visible);
+    }
     Err(capability_denied(
         OHOS_WINDOW_DECOR_EXT,
-        "setWindowDecorVisible 仅存在于 ArkTS @ohos.window，请由 EntryAbility.ets 调用",
+        "setWindowDecorVisible 仅存在于 ArkTS @ohos.window，请注册原生回调或由 EntryAbility.ets 调用",
     ))
+}
+
+/// 按设备形态设置窗口装饰显隐（`Mobile` 形态即使已注册回调也显式拒绝）。
+///
+/// # Errors
+/// 非 `Pc2In1` 形态或未注册回调时返回 [`FormaError::CapabilityDenied`]；回调失败时透传错误。
+pub fn set_window_decor_visible_for_form_factor(
+    form_factor: HarmonyFormFactor,
+    window_id: i32,
+    visible: bool,
+) -> Result<(), FormaError> {
+    if form_factor != HarmonyFormFactor::Pc2In1 {
+        return Err(capability_denied(
+            OHOS_WINDOW_DECOR_EXT,
+            "setWindowDecorVisible is only supported on HarmonyOS PC 2in1",
+        ));
+    }
+    set_window_decor_visible(window_id, visible)
 }
 
 /// 通过原生 UDMF（`libudmf.so`）对 [`UdmfDropPayload`] 执行往返校验探测。
@@ -376,9 +494,25 @@ mod tests {
             image_rgba: Some(ImageBuffer::new(1, 1, vec![255, 0, 0, 255])),
             file_uris: Vec::new(),
         };
+        // Bridged image_rgba validates and round-trips losslessly.
+        write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, Some(&mock)).unwrap();
+        assert_eq!(
+            read_pasteboard_payload_with(HarmonyFormFactor::Mobile, Some(&mock)).unwrap(),
+            img
+        );
+        // Unattached non-OHOS image write remains honest CapabilityDenied.
         assert!(matches!(
-            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, Some(&mock)),
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, None),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+        // Oversized image (> MAX_CLIPBOARD_BYTES) rejected even with bridge.
+        let huge_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(1025, 1025, vec![0; 1025 * 1025 * 4])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &huge_img, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
         ));
         // NUL in plain_text/html and control chars in file_uris + oversized payloads rejected.
         let nul_plain = ClipboardPayload::from_plain_text("bad\0text");
@@ -461,5 +595,56 @@ mod tests {
             uris2[MAX_CLIPBOARD_FILE_URIS - 1],
             format!("file://media/{}", MAX_CLIPBOARD_FILE_URIS + 1)
         );
+    }
+
+    #[test]
+    fn harmonyos_getdata_destroys_nonnull_on_error() {
+        use std::cell::Cell;
+
+        struct DropSpy<'a>(&'a Cell<usize>);
+        impl Drop for DropSpy<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        // Permission error (201) with non-null guard destroys before returning CapabilityDenied.
+        let dropped = Cell::new(0usize);
+        let res =
+            destroy_udmf_on_err_if_nonnull(201, Some(DropSpy(&dropped)), "OH_Pasteboard_GetData");
+        assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(dropped.get(), 1);
+
+        // Non-permission error with non-null guard destroys before returning InvalidOperation.
+        let dropped = Cell::new(0usize);
+        let res = destroy_udmf_on_err_if_nonnull(
+            12_900_003,
+            Some(DropSpy(&dropped)),
+            "OH_Pasteboard_GetData",
+        );
+        assert!(matches!(res, Err(FormaError::InvalidOperation { .. })));
+        assert_eq!(dropped.get(), 1);
+
+        // Permission error with null guard maps error without invoking drop.
+        let dropped = Cell::new(0usize);
+        let res: Result<Option<DropSpy<'_>>, FormaError> =
+            destroy_udmf_on_err_if_nonnull(201, None, "OH_Pasteboard_GetData");
+        assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(dropped.get(), 0);
+
+        // Success with null guard returns Ok(None).
+        let res: Result<Option<DropSpy<'_>>, FormaError> =
+            destroy_udmf_on_err_if_nonnull(0, None, "OH_Pasteboard_GetData");
+        assert!(matches!(res, Ok(None)));
+
+        // Success with non-null guard transfers ownership without premature drop.
+        let dropped = Cell::new(0usize);
+        let guard =
+            destroy_udmf_on_err_if_nonnull(0, Some(DropSpy(&dropped)), "OH_Pasteboard_GetData")
+                .unwrap();
+        assert!(guard.is_some());
+        assert_eq!(dropped.get(), 0);
+        drop(guard);
+        assert_eq!(dropped.get(), 1);
     }
 }

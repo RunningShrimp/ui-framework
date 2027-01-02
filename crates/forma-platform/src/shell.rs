@@ -8,6 +8,7 @@
 //! - Dropping a handle from any thread without explicit removal queues its `u64` ID onto the
 //!   owning surface's `Arc<Mutex<Vec<u64>>>`, drained safely on the owner thread.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use forma_kernel::{FormaError, Rect, WindowChromeSpec};
@@ -21,6 +22,13 @@ pub const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
 pub const MAX_GLOBAL_HOTKEY_BYTES: usize = 64;
 /// Maximum allowed extension filter entries in a save dialog.
 pub const MAX_SAVE_DIALOG_EXTENSIONS: usize = 64;
+/// Maximum UTF-8 byte length for a deep-link URI delivered via [`OsShell::dispatch_deep_link`].
+pub const MAX_DEEP_LINK_URI_BYTES: usize = 2048;
+/// Maximum queued [`ShellEvent`] entries retained per surface (drop-oldest FIFO).
+pub const MAX_SHELL_EVENT_QUEUE: usize = 256;
+
+/// Schemes blocked regardless of host platform due to script/payload execution risk.
+const BLOCKED_DEEP_LINK_SCHEMES: &[&str] = &["javascript", "vbscript", "data"];
 
 fn invalid(reason: impl Into<String>) -> FormaError {
     FormaError::InvalidOperation {
@@ -28,13 +36,204 @@ fn invalid(reason: impl Into<String>) -> FormaError {
     }
 }
 
-/// System tray item creation specification (`SPEC-V4-04-R5`).
+/// System tray context menu entry specification (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayMenuItem {
+    /// Stable caller-assigned menu item identifier echoed in [`ShellEvent::MenuItemTriggered`].
+    pub id: u64,
+    /// Display label (ignored when `separator` is `true`).
+    pub label: String,
+    /// Whether the menu item is interactive.
+    pub enabled: bool,
+    /// Whether this entry renders as a visual separator line.
+    pub separator: bool,
+    /// Optional keyboard shortcut descriptor (e.g. `"Cmd+Q"`).
+    pub shortcut: Option<String>,
+}
+
+/// System tray item creation specification (`SPEC-V4-04-R5`, `SPEC-V6-04-R1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraySpec {
     /// Accessibility / tooltip label.
     pub tooltip: String,
     /// Optional short text title displayed in status bar (e.g. macOS menu bar).
     pub title: Option<String>,
+    /// Optional encoded image bytes (PNG/TIFF/etc.) decoded into a native tray icon.
+    pub icon: Option<Vec<u8>>,
+    /// Ordered context menu entries attached to the tray item.
+    pub menu: Vec<TrayMenuItem>,
+}
+
+/// OS shell callback event emitted by tray icons, menus, global hotkeys, or deep links (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEvent {
+    /// Primary activation/click on a system tray item.
+    TrayActivated {
+        /// Identifier matching [`TrayHandle::id`].
+        tray_id: u64,
+    },
+    /// User triggered an item from a tray item's context menu.
+    MenuItemTriggered {
+        /// Identifier matching [`TrayHandle::id`].
+        tray_id: u64,
+        /// Identifier matching [`TrayMenuItem::id`].
+        item_id: u64,
+    },
+    /// System-wide global hotkey fired.
+    GlobalHotkeyTriggered {
+        /// Identifier matching [`GlobalHotkeyHandle::id`].
+        hotkey_id: u64,
+    },
+    /// OS routed a deep-link URI to this application.
+    DeepLinkOpened {
+        /// Raw URI string delivered by the OS.
+        uri: String,
+    },
+}
+
+/// Validate and normalize an OS-delivered deep-link URI (`SPEC-V6-04-R6`).
+///
+/// Enforces:
+/// - non-empty input within [`MAX_DEEP_LINK_URI_BYTES`];
+/// - no Unicode whitespace, control characters, or bidi override/isolate controls;
+/// - RFC 3986 scheme syntax (`[A-Za-z][A-Za-z0-9+.-]*:`) with non-empty scheme-specific part
+///   (bare `scheme://`, `scheme://?q`, and `scheme://#f` are rejected while `https://...` Universal
+///   Links, `file:///...` desktop URIs, opaque `scheme:value`, and custom app schemes are accepted);
+/// - rejection of `javascript:`, `vbscript:`, and `data:` schemes.
+///
+/// The scheme prefix is lowercased per RFC 3986 §3.1; path, query, and fragment preserve case.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `uri` violates any rule above.
+pub fn parse_deep_link_uri(uri: &str) -> Result<String, FormaError> {
+    if uri.is_empty() || uri.trim().is_empty() {
+        return Err(invalid("deep-link URI must not be empty"));
+    }
+    if uri.len() > MAX_DEEP_LINK_URI_BYTES {
+        return Err(invalid(format!(
+            "deep-link URI exceeds {MAX_DEEP_LINK_URI_BYTES} bytes"
+        )));
+    }
+    if uri.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err(invalid(
+            "deep-link URI must not contain control, bidi, or whitespace characters",
+        ));
+    }
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return Err(invalid("deep-link URI must include a ':' scheme separator"));
+    };
+    let mut scheme_bytes = scheme.bytes();
+    let Some(first) = scheme_bytes.next() else {
+        return Err(invalid("deep-link URI scheme must not be empty"));
+    };
+    if !first.is_ascii_alphabetic()
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err(invalid("deep-link URI scheme violates RFC 3986 syntax"));
+    }
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if BLOCKED_DEEP_LINK_SCHEMES.contains(&lower_scheme.as_str()) {
+        return Err(invalid(format!(
+            "deep-link URI scheme `{lower_scheme}` is disallowed"
+        )));
+    }
+    if rest.is_empty()
+        || rest
+            .strip_prefix("//")
+            .is_some_and(|after| after.is_empty() || after.starts_with(['?', '#']))
+    {
+        return Err(invalid(
+            "deep-link URI must include a non-empty scheme-specific part",
+        ));
+    }
+    Ok(format!("{lower_scheme}:{rest}"))
+}
+
+/// Push a [`ShellEvent`] onto a bounded drop-oldest FIFO capped at [`MAX_SHELL_EVENT_QUEUE`].
+pub(crate) fn push_shell_event_bounded(queue: &mut VecDeque<ShellEvent>, event: ShellEvent) {
+    if queue.len() >= MAX_SHELL_EVENT_QUEUE {
+        let overflow = queue.len() + 1 - MAX_SHELL_EVENT_QUEUE;
+        queue.drain(..overflow);
+    }
+    queue.push_back(event);
+}
+
+/// Validate `uri` via [`parse_deep_link_uri`] and enqueue [`ShellEvent::DeepLinkOpened`].
+pub(crate) fn enqueue_deep_link(
+    queue: &mut VecDeque<ShellEvent>,
+    uri: &str,
+) -> Result<(), FormaError> {
+    let normalized = parse_deep_link_uri(uri)?;
+    push_shell_event_bounded(queue, ShellEvent::DeepLinkOpened { uri: normalized });
+    Ok(())
+}
+
+/// Host callback bridge for mobile and HarmonyOS permission queries/requests (`SPEC-V6-04-R6`).
+///
+/// Implementations MUST report real OS authorization state and never fabricate
+/// [`PermissionStatus::Granted`].
+pub trait OsPermissionBridge: Send + Sync {
+    /// Query current OS permission status for `kind`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unsupported or unavailable.
+    fn query_permission(&self, kind: PermissionKind) -> Result<PermissionStatus, FormaError>;
+
+    /// Request an OS permission prompt for `kind`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unsupported or unavailable.
+    fn request_permission(&self, kind: PermissionKind) -> Result<PermissionStatus, FormaError>;
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "linux", target_env = "ohos"),
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn query_permission_via_bridge(
+    bridge: Option<&dyn OsPermissionBridge>,
+    platform: &str,
+    kind: PermissionKind,
+) -> Result<PermissionStatus, FormaError> {
+    let Some(bridge) = bridge else {
+        return Err(capability_denied(
+            "permissions",
+            format!("{platform} permission bridge not attached"),
+        ));
+    };
+    bridge.query_permission(kind)
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "linux", target_env = "ohos"),
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn request_permission_via_bridge(
+    bridge: Option<&dyn OsPermissionBridge>,
+    platform: &str,
+    kind: PermissionKind,
+) -> Result<PermissionStatus, FormaError> {
+    let Some(bridge) = bridge else {
+        return Err(capability_denied(
+            "permissions",
+            format!("{platform} permission bridge not attached"),
+        ));
+    };
+    bridge.request_permission(kind)
 }
 
 /// Owned handle for a live OS tray item.
@@ -473,6 +672,11 @@ pub trait OsShell {
 
     /// Query current OS permission status.
     ///
+    /// On platforms whose OS permission API delivers results via asynchronous callbacks (e.g.
+    /// macOS `UNUserNotificationCenter`), this returns the cached status without blocking the
+    /// main thread and is therefore eventually consistent (the first call may return
+    /// [`PermissionStatus::PromptRequired`] until the OS callback completes).
+    ///
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] if `PERMISSIONS` is unsupported.
     fn query_permission(&self, _kind: PermissionKind) -> Result<PermissionStatus, FormaError> {
@@ -512,6 +716,24 @@ pub trait OsShell {
             "drag_drop",
             "outbound drag-and-drop not supported on this platform",
         ))
+    }
+
+    /// Validate and enqueue an OS-delivered deep-link URI as [`ShellEvent::DeepLinkOpened`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `uri` fails [`parse_deep_link_uri`], or
+    /// [`FormaError::CapabilityDenied`] if deep-link dispatch is unsupported on this platform.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        let _ = parse_deep_link_uri(uri)?;
+        Err(capability_denied(
+            "deep_link",
+            "deep-link dispatch not supported on this platform",
+        ))
+    }
+
+    /// Drain pending OS shell callback events (tray activation, menu triggers, hotkeys, deep links).
+    fn drain_shell_events(&mut self) -> Vec<ShellEvent> {
+        Vec::new()
     }
 }
 
@@ -753,5 +975,360 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn os_shell_permission_query_honest_across_7_platforms() {
+        use std::sync::Arc;
+
+        struct FixedPermissionBridge(PermissionStatus);
+        impl OsPermissionBridge for FixedPermissionBridge {
+            fn query_permission(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<PermissionStatus, FormaError> {
+                Ok(self.0)
+            }
+            fn request_permission(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<PermissionStatus, FormaError> {
+                Ok(self.0)
+            }
+        }
+
+        let all_kinds = [
+            PermissionKind::Notifications,
+            PermissionKind::Microphone,
+            PermissionKind::Camera,
+            PermissionKind::Location,
+            PermissionKind::FileAccess,
+        ];
+
+        // 1. macOS (live surface when on main thread; otherwise contract checked in macos_main_thread).
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = crate::macos::MainThreadMarker::new() {
+            let mut mac = crate::macos::MacSurface::new(mtm);
+            for kind in all_kinds {
+                assert!(!matches!(
+                    mac.query_permission(kind),
+                    Ok(PermissionStatus::Granted)
+                ));
+                assert!(!matches!(
+                    mac.request_permission(kind),
+                    Ok(PermissionStatus::Granted)
+                ));
+            }
+        }
+
+        // 2. Win32 (real surface on Windows, honest stub elsewhere).
+        #[cfg(not(windows))]
+        {
+            let mut win = crate::win32::Win32Surface;
+            for kind in all_kinds {
+                assert!(matches!(
+                    win.query_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+                assert!(matches!(
+                    win.request_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut win = crate::win32::Win32Surface::default();
+            for kind in all_kinds {
+                assert!(matches!(
+                    win.query_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+                assert!(matches!(
+                    win.request_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+            }
+        }
+
+        // 3. Linux (WaylandWindowSurface + LinuxSurface).
+        let mut wayland = crate::linux::WaylandWindowSurface::new();
+        let mut linux_gtk = crate::linux::LinuxSurface::new();
+        for kind in all_kinds {
+            assert!(matches!(
+                wayland.query_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                wayland.request_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                linux_gtk.query_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                linux_gtk.request_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+
+        // 4. Android: detached => CapabilityDenied; attached => delegates without fake Granted.
+        let mut android = crate::android::AndroidSurface::new();
+        for kind in all_kinds {
+            assert!(matches!(
+                android.query_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                android.request_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+        android.set_permission_bridge(Some(Arc::new(FixedPermissionBridge(
+            PermissionStatus::PromptRequired,
+        ))));
+        assert_eq!(
+            android.query_permission(PermissionKind::Notifications),
+            Ok(PermissionStatus::PromptRequired)
+        );
+        android.set_permission_bridge(Some(Arc::new(FixedPermissionBridge(
+            PermissionStatus::Denied,
+        ))));
+        assert_eq!(
+            android.request_permission(PermissionKind::Camera),
+            Ok(PermissionStatus::Denied)
+        );
+        android.set_permission_bridge(None);
+        assert!(matches!(
+            android.query_permission(PermissionKind::Camera),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // 5. iOS: detached => CapabilityDenied; attached => delegates honestly.
+        let mut ios = crate::ios::IosSurface::new();
+        for kind in all_kinds {
+            assert!(matches!(
+                ios.query_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                ios.request_permission(kind),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+        ios.set_permission_bridge(Some(Arc::new(FixedPermissionBridge(
+            PermissionStatus::Restricted,
+        ))));
+        assert_eq!(
+            ios.query_permission(PermissionKind::Location),
+            Ok(PermissionStatus::Restricted)
+        );
+        ios.set_permission_bridge(None);
+        assert!(matches!(
+            ios.request_permission(PermissionKind::Location),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // 6. HarmonyOS-PC & 7. HarmonyOS-Mobile: both form factors honest + bridge-delegated.
+        for form_factor in [
+            crate::harmonyos::HarmonyFormFactor::Pc2In1,
+            crate::harmonyos::HarmonyFormFactor::Mobile,
+        ] {
+            let mut ohos = crate::harmonyos::HarmonyosSurface::with_form_factor(form_factor);
+            for kind in all_kinds {
+                assert!(matches!(
+                    ohos.query_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+                assert!(matches!(
+                    ohos.request_permission(kind),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+            }
+            ohos.set_permission_bridge(Some(Arc::new(FixedPermissionBridge(
+                PermissionStatus::Denied,
+            ))));
+            assert_eq!(
+                ohos.query_permission(PermissionKind::Microphone),
+                Ok(PermissionStatus::Denied)
+            );
+            ohos.set_permission_bridge(Some(Arc::new(FixedPermissionBridge(
+                PermissionStatus::Granted,
+            ))));
+            assert_eq!(
+                ohos.request_permission(PermissionKind::FileAccess),
+                Ok(PermissionStatus::Granted)
+            );
+            ohos.set_permission_bridge(None);
+            assert!(matches!(
+                ohos.query_permission(PermissionKind::FileAccess),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn os_shell_deeplink_dispatch_parses_uri_scheme() {
+        // Valid URIs (custom scheme normalized to lowercase, Universal Link, opaque, file URI).
+        assert_eq!(
+            parse_deep_link_uri("FORMA://open/item?id=42#top").unwrap(),
+            "forma://open/item?id=42#top"
+        );
+        assert_eq!(
+            parse_deep_link_uri("https://example.com/settings?tab=theme").unwrap(),
+            "https://example.com/settings?tab=theme"
+        );
+        assert_eq!(
+            parse_deep_link_uri("my.app+v1-beta:route").unwrap(),
+            "my.app+v1-beta:route"
+        );
+        assert_eq!(
+            parse_deep_link_uri("file:///tmp/demo.txt").unwrap(),
+            "file:///tmp/demo.txt"
+        );
+        assert_eq!(
+            parse_deep_link_uri("forma://host:8080/path").unwrap(),
+            "forma://host:8080/path"
+        );
+        assert_eq!(
+            parse_deep_link_uri("FORMA://open/路径/文件?k=值").unwrap(),
+            "forma://open/路径/文件?k=值"
+        );
+        let prefix = "forma://a/";
+        let exact_limit = format!(
+            "{prefix}{}",
+            "x".repeat(MAX_DEEP_LINK_URI_BYTES - prefix.len())
+        );
+        assert_eq!(exact_limit.len(), MAX_DEEP_LINK_URI_BYTES);
+        assert_eq!(parse_deep_link_uri(&exact_limit).unwrap(), exact_limit);
+
+        // Invalid URIs (empty, missing scheme, bad RFC 3986 scheme, script schemes, control/bidi/whitespace, empty authority, overlong).
+        let overlong = format!("{exact_limit}x");
+        assert_eq!(overlong.len(), MAX_DEEP_LINK_URI_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "noscheme",
+            "://empty-scheme",
+            "1abc://leading-digit",
+            "bad_scheme://underscore",
+            "forma://",
+            "forma://?q=1",
+            "forma://#f",
+            "forma:",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>",
+            "forma://bad\nnewline",
+            "forma://bad\rreturn",
+            "forma://bad\0nul",
+            "forma://bad space",
+            "forma://bad\ttab",
+            "forma://bad\u{00A0}nbsp",
+            "forma://bad\u{202E}rlo",
+            "forma://bad\u{2066}lri",
+            overlong.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    parse_deep_link_uri(bad),
+                    Err(FormaError::InvalidOperation { .. })
+                ),
+                "URI `{bad}` must be rejected"
+            );
+        }
+
+        // Dispatch across surfaces into bounded `drain_shell_events()` FIFO.
+        let mut wayland = crate::linux::WaylandWindowSurface::new();
+        assert!(matches!(
+            wayland.dispatch_deep_link("forma://bad\0nul"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        wayland.dispatch_deep_link("FORMA://docs/home").unwrap();
+        assert_eq!(
+            wayland.drain_shell_events(),
+            vec![ShellEvent::DeepLinkOpened {
+                uri: "forma://docs/home".to_owned(),
+            }]
+        );
+        assert!(wayland.drain_shell_events().is_empty());
+
+        let mut android = crate::android::AndroidSurface::new();
+        let mut ios = crate::ios::IosSurface::new();
+        let mut ohos_pc = crate::harmonyos::HarmonyosSurface::with_form_factor(
+            crate::harmonyos::HarmonyFormFactor::Pc2In1,
+        );
+        let mut ohos_mobile = crate::harmonyos::HarmonyosSurface::with_form_factor(
+            crate::harmonyos::HarmonyFormFactor::Mobile,
+        );
+        for surface in [
+            &mut android as &mut dyn OsShell,
+            &mut ios as &mut dyn OsShell,
+            &mut ohos_pc as &mut dyn OsShell,
+            &mut ohos_mobile as &mut dyn OsShell,
+        ] {
+            assert!(matches!(
+                surface.dispatch_deep_link(""),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            surface
+                .dispatch_deep_link("forma://shell/route?k=v")
+                .unwrap();
+            assert_eq!(
+                surface.drain_shell_events(),
+                vec![ShellEvent::DeepLinkOpened {
+                    uri: "forma://shell/route?k=v".to_owned(),
+                }]
+            );
+        }
+
+        // Verify bounded FIFO eviction at `MAX_SHELL_EVENT_QUEUE`.
+        for i in 0..(MAX_SHELL_EVENT_QUEUE + 5) {
+            android
+                .dispatch_deep_link(&format!("forma://ev/{i}"))
+                .unwrap();
+        }
+        let drained = android.drain_shell_events();
+        assert_eq!(drained.len(), MAX_SHELL_EVENT_QUEUE);
+        assert_eq!(
+            drained.first(),
+            Some(&ShellEvent::DeepLinkOpened {
+                uri: "forma://ev/5".to_owned(),
+            })
+        );
+        assert_eq!(
+            drained.last(),
+            Some(&ShellEvent::DeepLinkOpened {
+                uri: format!("forma://ev/{}", MAX_SHELL_EVENT_QUEUE + 4),
+            })
+        );
+
+        // Stub/unsupported surfaces still reject invalid URIs with InvalidOperation and valid URIs honestly.
+        #[cfg(not(windows))]
+        {
+            let mut win = crate::win32::Win32Surface;
+            assert!(matches!(
+                win.dispatch_deep_link("invalid"),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            assert!(matches!(
+                win.dispatch_deep_link("forma://ok"),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+        #[cfg(not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))))]
+        {
+            let mut linux = crate::linux::LinuxSurface::new();
+            assert!(matches!(
+                linux.dispatch_deep_link("invalid"),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            assert!(matches!(
+                linux.dispatch_deep_link("forma://ok"),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
     }
 }

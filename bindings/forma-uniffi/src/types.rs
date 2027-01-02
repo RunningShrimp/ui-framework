@@ -2,7 +2,7 @@
 
 use forma_design::dlp::CornerRadii;
 use forma_design::{Platform, SafeAreaInsets};
-use forma_kernel::{NodeId, Rect, ResolvedTokenSet};
+use forma_kernel::{ColorScheme, ContrastMode, NodeId, Rect, ResolvedTokenSet};
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     LengthPercentageAuto, Overflow, Size, Style,
@@ -485,6 +485,47 @@ impl From<FfiPlatform> for Platform {
     }
 }
 
+/// System color scheme matching `forma_kernel::ColorScheme`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiColorScheme {
+    /// Light color scheme.
+    #[default]
+    Light,
+    /// Dark color scheme.
+    Dark,
+}
+
+impl From<FfiColorScheme> for ColorScheme {
+    fn from(scheme: FfiColorScheme) -> Self {
+        match scheme {
+            FfiColorScheme::Light => Self::Light,
+            FfiColorScheme::Dark => Self::Dark,
+        }
+    }
+}
+
+/// Accessibility contrast mode matching `forma_kernel::ContrastMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiContrastMode {
+    /// Standard contrast.
+    #[default]
+    Standard,
+    /// High contrast.
+    High,
+    /// OS forced-colors contrast mode.
+    ForcedColors,
+}
+
+impl From<FfiContrastMode> for ContrastMode {
+    fn from(mode: FfiContrastMode) -> Self {
+        match mode {
+            FfiContrastMode::Standard => Self::Standard,
+            FfiContrastMode::High => Self::High,
+            FfiContrastMode::ForcedColors => Self::ForcedColors,
+        }
+    }
+}
+
 /// Theme polarity and contrast preset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiThemeMode {
@@ -493,8 +534,10 @@ pub enum FfiThemeMode {
     Light,
     /// Dark theme.
     Dark,
-    /// High-contrast accessibility theme.
+    /// High-contrast accessibility light theme.
     HighContrast,
+    /// High-contrast accessibility dark theme.
+    DarkHighContrast,
 }
 
 /// Pointer interaction phase.

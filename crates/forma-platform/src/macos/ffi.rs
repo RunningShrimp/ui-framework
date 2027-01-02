@@ -26,17 +26,20 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor,
-    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSAccessibilityCustomAction, NSAccessibilityElement, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackgroundColorAttributeName,
+    NSBackingStoreType, NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton,
+    NSCursor, NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingDestination,
     NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
-    NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel, NSPasteboard,
-    NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView,
+    NSMarkedClauseSegmentAttributeName, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSPanel, NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
+    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
-    NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSStatusItem, NSTextInputClient, NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
@@ -63,6 +66,43 @@ impl MenuTable {
     }
 }
 
+struct TrayMenuTable {
+    next_tag: isize,
+    entries: BTreeMap<isize, (u64, u64, u64)>,
+}
+
+impl TrayMenuTable {
+    const fn new() -> Self {
+        Self {
+            next_tag: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, surface_id: u64, tray_id: u64, item_id: u64) -> isize {
+        let mut candidate = self.next_tag;
+        while self.entries.contains_key(&candidate) {
+            candidate = candidate.checked_add(1).unwrap_or(0);
+        }
+        self.next_tag = candidate.checked_add(1).unwrap_or(0);
+        self.entries
+            .insert(candidate, (surface_id, tray_id, item_id));
+        candidate
+    }
+
+    fn get(&self, tag: isize) -> Option<(u64, u64, u64)> {
+        self.entries.get(&tag).copied()
+    }
+
+    fn remove_tray(&mut self, surface_id: u64, tray_id: u64) {
+        self.entries.retain(|_, (owner_surface, owner_tray, _)| {
+            *owner_surface != surface_id || *owner_tray != tray_id
+        });
+    }
+}
+
+const MAX_TRAY_SHELL_EVENTS: usize = 256;
+
 /// `NSTextInputClient` 回调产生、供 `MacSurface` 翻译为 `ShellEvent` 的中间派发项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MacImeDispatch {
@@ -84,7 +124,12 @@ pub(crate) enum MacImeDispatch {
 thread_local! {
     static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static MENU_TABLE: RefCell<MenuTable> = const { RefCell::new(MenuTable::new()) };
+    static TRAY_MENU_TABLE: RefCell<TrayMenuTable> = const { RefCell::new(TrayMenuTable::new()) };
+    static TRAY_SHELL_EVENTS: RefCell<VecDeque<(u64, crate::shell::ShellEvent)>> =
+        const { RefCell::new(VecDeque::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
+    static AX_CUSTOM_ACTIONS: RefCell<VecDeque<(u64, String)>> =
+        const { RefCell::new(VecDeque::new()) };
     static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
     static MAC_IME_HIT_TESTS: RefCell<BTreeMap<u64, ImeHitTestSnapshot>> = const { RefCell::new(BTreeMap::new()) };
@@ -96,6 +141,7 @@ thread_local! {
 }
 
 static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MAC_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -172,8 +218,62 @@ pub(crate) fn alloc_window_id() -> u64 {
     NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Allocate a process-unique macOS surface ID for per-surface tray event routing.
+pub(crate) fn alloc_surface_id() -> u64 {
+    NEXT_MAC_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) struct FormaAxCustomActionTargetIvars {
+    node_id: u64,
+    action_name: String,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaAxCustomActionTargetIvars]
+    #[name = "FormaAxCustomActionTarget"]
+    pub(crate) struct FormaAxCustomActionTarget;
+
+    impl FormaAxCustomActionTarget {
+        #[unsafe(method(performCustomAction))]
+        fn perform_custom_action(&self) -> bool {
+            let ivars = self.ivars();
+            AX_CUSTOM_ACTIONS.with(|queue| {
+                let Ok(mut q) = queue.try_borrow_mut() else {
+                    return false;
+                };
+                if q.len() >= MAX_TRAY_SHELL_EVENTS {
+                    let _ = q.pop_front();
+                }
+                q.push_back((ivars.node_id, ivars.action_name.clone()));
+                true
+            })
+        }
+    }
+
+    // SAFETY: `FormaAxCustomActionTarget` subclasses `NSObject`, satisfying `NSObjectProtocol`.
+    unsafe impl NSObjectProtocol for FormaAxCustomActionTarget {}
+);
+
+impl FormaAxCustomActionTarget {
+    fn new(mtm: MainThreadMarker, node_id: u64, action_name: String) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(FormaAxCustomActionTargetIvars {
+                node_id,
+                action_name,
+            });
+        // SAFETY: `NSObject` designated `init` on main thread after ivar initialization.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 pub(crate) struct FormaAxElementIvars {
     node_id: Cell<u64>,
+    // Keeps weak-referenced `NSAccessibilityCustomAction` targets alive for this element's lifetime
+    // with no back-reference cycle.
+    custom_targets: RefCell<Vec<Retained<FormaAxCustomActionTarget>>>,
 }
 
 define_class!(
@@ -202,6 +302,7 @@ impl FormaAxElement {
     pub(crate) fn new(mtm: MainThreadMarker, node_id: u64) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(FormaAxElementIvars {
             node_id: Cell::new(node_id),
+            custom_targets: RefCell::new(Vec::new()),
         });
         // SAFETY: NSAccessibilityElement inherits NSObject init; ivars are initialized above on main thread.
         unsafe { msg_send![super(this), init] }
@@ -211,6 +312,16 @@ impl FormaAxElement {
 /// 排空 VoiceOver 反向动作回调队列。
 pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
     AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+/// Drain queued executable `NSAccessibilityCustomAction` invocations `(packed_node_id, name)`.
+pub(crate) fn take_ax_custom_actions() -> Vec<(u64, String)> {
+    AX_CUSTOM_ACTIONS.with(|queue| {
+        queue
+            .try_borrow_mut()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// 计算字符串的 UTF-16 码元长度（emoji 代理对计为 2）。
@@ -226,6 +337,100 @@ pub(crate) fn clamp_utf16_cursor(preedit: &str, selected_location: usize) -> usi
     } else {
         selected_location.min(max_len)
     }
+}
+
+/// Maps a UTF-16 code-unit range onto UTF-8 byte bounds snapped outward to scalar boundaries
+/// so surrogate pairs are never split (`SPEC-V6-04-R1`).
+pub(crate) fn utf16_range_to_utf8_bounds(
+    s: &str,
+    location: usize,
+    length: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if location == NSNotFound as usize {
+        return None;
+    }
+    let total_u16 = utf16_len(s);
+    if location > total_u16 || (location == total_u16 && length > 0) {
+        return None;
+    }
+    if length == 0 {
+        let mut cur_u16 = 0usize;
+        for (byte_idx, ch) in s.char_indices() {
+            let ch_u16 = ch.len_utf16();
+            let next_u16 = cur_u16 + ch_u16;
+            if location == cur_u16 {
+                return Some((byte_idx, byte_idx, cur_u16, cur_u16));
+            }
+            if location < next_u16 {
+                // Interior of a surrogate pair: snap outward to cover the full scalar.
+                return Some((byte_idx, byte_idx + ch.len_utf8(), cur_u16, next_u16));
+            }
+            cur_u16 = next_u16;
+        }
+        return Some((s.len(), s.len(), total_u16, total_u16));
+    }
+    let raw_end = location.saturating_add(length).min(total_u16);
+    let mut byte_start = s.len();
+    let mut byte_end = s.len();
+    let mut u16_start = total_u16;
+    let mut u16_end = total_u16;
+    let mut found_start = false;
+    let mut found_end = false;
+    let mut cur_u16 = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        let ch_u16 = ch.len_utf16();
+        let next_u16 = cur_u16 + ch_u16;
+        if !found_start && location < next_u16 {
+            byte_start = byte_idx;
+            u16_start = cur_u16;
+            found_start = true;
+        }
+        if found_start && !found_end && raw_end <= next_u16 {
+            byte_end = byte_idx + ch.len_utf8();
+            u16_end = next_u16;
+            found_end = true;
+            break;
+        }
+        cur_u16 = next_u16;
+    }
+    if !found_start {
+        byte_start = s.len();
+        u16_start = total_u16;
+    }
+    if !found_end {
+        byte_end = s.len();
+        u16_end = total_u16;
+    }
+    if byte_end < byte_start {
+        byte_end = byte_start;
+        u16_end = u16_start;
+    }
+    Some((byte_start, byte_end, u16_start, u16_end))
+}
+
+/// Replaces `range` (UTF-16 units) in `base` with `replacement`, returning `(merged, start_u16)`.
+///
+/// `location == NSNotFound` replaces all of `base`. Out-of-bounds non-`NSNotFound` ranges are
+/// ignored (returning `base` unchanged rather than silently appending).
+pub(crate) fn apply_utf16_replacement(
+    base: &str,
+    range: NSRange,
+    replacement: &str,
+) -> (String, usize) {
+    if range.location == NSNotFound as usize {
+        return (replacement.to_owned(), 0);
+    }
+    let Some((byte_start, byte_end, u16_start, _u16_end)) =
+        utf16_range_to_utf8_bounds(base, range.location, range.length)
+    else {
+        return (base.to_owned(), utf16_len(base));
+    };
+    let mut merged =
+        String::with_capacity(byte_start + replacement.len() + (base.len() - byte_end));
+    merged.push_str(&base[..byte_start]);
+    merged.push_str(replacement);
+    merged.push_str(&base[byte_end..]);
+    (merged, u16_start)
 }
 
 /// 把 FormaUI 视图左上原点光标矩形转换为 AppKit 视图左下原点 `NSRect`；
@@ -344,6 +549,34 @@ fn ime_cursor_rect_for_window(window_id: u64) -> ImeCursorRect {
         })
 }
 
+fn handle_insert_text_with_range(window_id: u64, text: &str, replacement_range: NSRange) {
+    let prev = MAC_IME_STATES.with(|states| {
+        states.try_borrow().ok().and_then(|map| {
+            let state = map.get(&window_id)?;
+            state.is_composing().then(|| state.preedit().to_owned())
+        })
+    });
+    if let Some(preedit) = prev {
+        let effective = if replacement_range.location != NSNotFound as usize {
+            if utf16_range_to_utf8_bounds(
+                &preedit,
+                replacement_range.location,
+                replacement_range.length,
+            )
+            .is_none()
+            {
+                return;
+            }
+            apply_utf16_replacement(&preedit, replacement_range, text).0
+        } else {
+            text.to_owned()
+        };
+        handle_insert_text(window_id, &effective);
+    } else {
+        handle_insert_text(window_id, text);
+    }
+}
+
 fn handle_insert_text(window_id: u64, text: &str) {
     let was_composing = ime_has_marked_text(window_id);
     if was_composing {
@@ -366,6 +599,38 @@ fn handle_insert_text(window_id: u64, text: &str) {
         }
     } else if !text.is_empty() && !text.chars().all(char::is_control) {
         record_ime_dispatch(window_id, MacImeDispatch::TextInput(text.to_owned()), None);
+    }
+}
+
+fn handle_set_marked_text_with_range(
+    window_id: u64,
+    text: &str,
+    selected_location: usize,
+    replacement_range: NSRange,
+) {
+    let prev = MAC_IME_STATES.with(|states| {
+        states.try_borrow().ok().and_then(|map| {
+            let state = map.get(&window_id)?;
+            state.is_composing().then(|| state.preedit().to_owned())
+        })
+    });
+    if let Some(preedit) = prev
+        && replacement_range.location != NSNotFound as usize
+    {
+        if utf16_range_to_utf8_bounds(
+            &preedit,
+            replacement_range.location,
+            replacement_range.length,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let (merged, start_u16) = apply_utf16_replacement(&preedit, replacement_range, text);
+        let cursor = start_u16.saturating_add(clamp_utf16_cursor(text, selected_location));
+        handle_set_marked_text(window_id, &merged, cursor);
+    } else {
+        handle_set_marked_text(window_id, text, selected_location);
     }
 }
 
@@ -481,18 +746,22 @@ define_class!(
         }
     }
 
+    // SAFETY: `FormaContentView` is a `MainThreadOnly` `NSView` subclass implementing AppKit
+    // `NSTextInputClient` methods with exact Objective-C selector signatures on the main thread.
     unsafe impl NSTextInputClient for FormaContentView {
         #[unsafe(method(insertText:replacementRange:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid `NSString`/`NSAttributedString` object.
         unsafe fn insert_text_replacement_range(
             &self,
             string: &AnyObject,
-            _replacement_range: NSRange,
+            replacement_range: NSRange,
         ) {
             let text = extract_objc_text(string);
-            handle_insert_text(self.ivars().window_id.get(), &text);
+            handle_insert_text_with_range(self.ivars().window_id.get(), &text, replacement_range);
         }
 
         #[unsafe(method(doCommandBySelector:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid Objective-C `Sel`.
         unsafe fn do_command_by_selector(&self, selector: Sel) {
             let name = selector.name().to_string_lossy();
             if let Some((key, modifiers)) = map_ime_selector_to_command(&name) {
@@ -505,14 +774,20 @@ define_class!(
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid `NSString`/`NSAttributedString` object.
         unsafe fn set_marked_text_selected_range_replacement_range(
             &self,
             string: &AnyObject,
             selected_range: NSRange,
-            _replacement_range: NSRange,
+            replacement_range: NSRange,
         ) {
             let text = extract_objc_text(string);
-            handle_set_marked_text(self.ivars().window_id.get(), &text, selected_range.location);
+            handle_set_marked_text_with_range(
+                self.ivars().window_id.get(),
+                &text,
+                selected_range.location,
+                replacement_range,
+            );
         }
 
         #[unsafe(method(unmarkText))]
@@ -536,27 +811,63 @@ define_class!(
         }
 
         #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        // SAFETY: invoked by AppKit on the main thread; non-null `actual_range` must be writable.
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
-            _range: NSRange,
+            range: NSRange,
             actual_range: NSRangePointer,
         ) -> *mut NSAttributedString {
+            let window_id = self.ivars().window_id.get();
+            let preedit = MAC_IME_STATES.with(|states| {
+                states.try_borrow().ok().and_then(|map| {
+                    let state = map.get(&window_id)?;
+                    state.is_composing().then(|| state.preedit().to_owned())
+                })
+            });
+            let resolved = preedit.as_deref().and_then(|text| {
+                let (b_start, b_end, u_start, u_end) =
+                    utf16_range_to_utf8_bounds(text, range.location, range.length)?;
+                Some((&text[b_start..b_end], NSRange::new(u_start, u_end - u_start)))
+            });
+            let Some((slice, out_range)) = resolved else {
+                if !actual_range.is_null() {
+                    // SAFETY: caller guarantees `actual_range` is writable when non-null per NSTextInputClient.
+                    unsafe {
+                        actual_range.write(NSRange::new(NSNotFound as usize, 0));
+                    }
+                }
+                return core::ptr::null_mut();
+            };
             if !actual_range.is_null() {
                 // SAFETY: caller guarantees `actual_range` is writable when non-null per NSTextInputClient.
                 unsafe {
-                    actual_range.write(NSRange::new(NSNotFound as usize, 0));
+                    actual_range.write(out_range);
                 }
             }
-            core::ptr::null_mut()
+            let attr = NSAttributedString::initWithString(
+                NSAttributedString::alloc(),
+                &NSString::from_str(slice),
+            );
+            Retained::autorelease_return(attr)
         }
 
         #[unsafe(method(validAttributesForMarkedText))]
         fn valid_attributes_for_marked_text(&self) -> *mut NSArray<NSAttributedStringKey> {
-            // `validAttributesForMarkedText` is non-owning in ObjC; return an autoreleased empty array.
-            Retained::autorelease_return(NSArray::new())
+            // SAFETY: AppKit attribute-key constants are immutable static references.
+            let keys = unsafe {
+                [
+                    NSUnderlineStyleAttributeName,
+                    NSUnderlineColorAttributeName,
+                    NSMarkedClauseSegmentAttributeName,
+                    NSForegroundColorAttributeName,
+                    NSBackgroundColorAttributeName,
+                ]
+            };
+            Retained::autorelease_return(NSArray::from_slice(&keys))
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        // SAFETY: invoked by AppKit on the main thread; non-null `actual_range` must be writable.
         unsafe fn first_rect_for_character_range_actual_range(
             &self,
             range: NSRange,
@@ -631,8 +942,11 @@ define_class!(
         }
     }
 
+    // SAFETY: `FormaContentView` inherits from `NSView`/`NSObject`, satisfying `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for FormaContentView {}
 
+    // SAFETY: `FormaContentView` is a `MainThreadOnly` `NSView` implementing `NSDraggingDestination`
+    // callbacks with exact AppKit selector signatures on the main thread.
     unsafe impl NSDraggingDestination for FormaContentView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
@@ -1086,6 +1400,94 @@ pub fn ime_probe_character_index_for_point(view: &NSView, screen_x: f64, screen_
     idx as usize
 }
 
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `setMarkedText:selectedRange:replacementRange:`（含替换范围）。
+#[doc(hidden)]
+pub fn ime_probe_set_marked_text_with_range(
+    view: &NSView,
+    text: &str,
+    cursor_utf16: usize,
+    rep_loc: usize,
+    rep_len: usize,
+) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let ns = NSString::from_str(text);
+    let obj: &AnyObject = ns.as_ref();
+    let selected = NSRange::new(cursor_utf16, 0);
+    let replacement = NSRange::new(rep_loc, rep_len);
+    // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSString` and `NSRange`s.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            setMarkedText: obj,
+            selectedRange: selected,
+            replacementRange: replacement,
+        ];
+    }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `insertText:replacementRange:`（含替换范围）。
+#[doc(hidden)]
+pub fn ime_probe_insert_text_with_range(view: &NSView, text: &str, rep_loc: usize, rep_len: usize) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let ns = NSString::from_str(text);
+    let obj: &AnyObject = ns.as_ref();
+    let replacement = NSRange::new(rep_loc, rep_len);
+    // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSString` and `NSRange`.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            insertText: obj,
+            replacementRange: replacement,
+        ];
+    }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `attributedSubstringForProposedRange:actualRange:`。
+#[doc(hidden)]
+pub fn ime_probe_attributed_substring(
+    view: &NSView,
+    loc: usize,
+    len: usize,
+) -> Option<(String, (usize, usize))> {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let proposed = NSRange::new(loc, len);
+    let mut actual = NSRange::new(NSNotFound as usize, 0);
+    let ptr: NSRangePointer = &mut actual;
+    // SAFETY: `view` conforms to `NSTextInputClient` and `ptr` points to writable stack `NSRange`.
+    let attr: Option<Retained<NSAttributedString>> = unsafe {
+        msg_send![
+            view,
+            attributedSubstringForProposedRange: proposed,
+            actualRange: ptr,
+        ]
+    };
+    attr.map(|s| (s.string().to_string(), (actual.location, actual.length)))
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `validAttributesForMarkedText`。
+#[doc(hidden)]
+pub fn ime_probe_valid_attributes(view: &NSView) -> Vec<String> {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    // SAFETY: `view` conforms to `NSTextInputClient` and method returns an `NSArray<NSAttributedStringKey>`.
+    let attrs: Option<Retained<NSArray<NSAttributedStringKey>>> =
+        unsafe { msg_send![view, validAttributesForMarkedText] };
+    attrs
+        .map(|arr| arr.iter().map(|k| k.to_string()).collect())
+        .unwrap_or_default()
+}
+
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `doCommandBySelector:`。
 #[doc(hidden)]
 pub fn ime_probe_do_command_by_selector(view: &NSView, selector_name: &str) {
@@ -1482,8 +1884,11 @@ define_class!(
     #[ivars = FormaDragSourceIvars]
     pub(crate) struct FormaDragSource;
 
+    // SAFETY: `FormaDragSource` inherits from `NSObject`, satisfying `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for FormaDragSource {}
 
+    // SAFETY: `FormaDragSource` is a `MainThreadOnly` `NSObject` implementing `NSDraggingSource`
+    // callbacks with exact AppKit selector signatures on the main thread.
     unsafe impl NSDraggingSource for FormaDragSource {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn dragging_session_source_operation_mask(
@@ -1861,6 +2266,24 @@ pub(crate) fn run_save_panel_dialog(
         .next()
 }
 
+/// Returns whether standard macOS traffic-light buttons should be visible for `spec`.
+pub(crate) fn should_show_traffic_lights(spec: &forma_kernel::WindowChromeSpec) -> bool {
+    spec.decorations
+}
+
+/// Explicitly shows or hides the macOS close, miniaturize, and zoom standard window buttons.
+pub(crate) fn set_traffic_lights_visible(window: &NSWindow, visible: bool) {
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind) {
+            button.setHidden(!visible);
+        }
+    }
+}
+
 /// Apply bidirectional window chrome flags (always disables `isMovableByWindowBackground`).
 pub(crate) fn apply_window_chrome_flags(window: &NSWindow, spec: &forma_kernel::WindowChromeSpec) {
     let mut style = window.styleMask();
@@ -1880,6 +2303,8 @@ pub(crate) fn apply_window_chrome_flags(window: &NSWindow, spec: &forma_kernel::
         window.setTitlebarAppearsTransparent(false);
         window.setTitleVisibility(NSWindowTitleVisibility::Visible);
     }
+    // `setStyleMask:` can reset standard button state, so apply visibility afterward.
+    set_traffic_lights_visible(window, should_show_traffic_lights(spec));
     window.setMovableByWindowBackground(false);
 }
 
@@ -1936,15 +2361,240 @@ pub(crate) fn create_popup_panel(
     Ok((window, container, view))
 }
 
-/// Create an `NSStatusItem` on the system menu bar (main-thread only).
+/// Returns whether a tray button action event should pop up the context menu rather than emit
+/// `TrayActivated` (right-click or control-click).
+pub(crate) const fn should_popup_tray_menu(
+    is_right_mouse_up: bool,
+    has_control_modifier: bool,
+) -> bool {
+    is_right_mouse_up || has_control_modifier
+}
+
+pub(crate) struct FormaTrayTargetIvars {
+    mtm: MainThreadMarker,
+    surface_id: Cell<u64>,
+    tray_id: Cell<u64>,
+    // Weak reference to the menu owned by `MacTrayItem` prevents any retain cycle.
+    menu: RefCell<Option<objc2::rc::Weak<NSMenu>>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaTrayTargetIvars]
+    #[name = "FormaTrayTarget"]
+    pub(crate) struct FormaTrayTarget;
+
+    impl FormaTrayTarget {
+        #[unsafe(method(formaTrayActivated:))]
+        fn forma_tray_activated(&self, sender: &AnyObject) {
+            let ivars = self.ivars();
+            let app = NSApplication::sharedApplication(ivars.mtm);
+            let popup = app.currentEvent().is_some_and(|ev| {
+                should_popup_tray_menu(
+                    ev.r#type() == NSEventType::RightMouseUp,
+                    ev.modifierFlags().contains(NSEventModifierFlags::Control),
+                )
+            });
+            // Bind before the `if` so the RefCell borrow drops before entering the modal menu loop.
+            let menu = if popup {
+                ivars
+                    .menu
+                    .try_borrow()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().and_then(objc2::rc::Weak::load))
+            } else {
+                None
+            };
+            if let Some(menu) = menu {
+                let view = sender.downcast_ref::<NSView>();
+                let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(0.0, 0.0),
+                    view,
+                );
+                return;
+            }
+            push_tray_shell_event(
+                ivars.surface_id.get(),
+                crate::shell::ShellEvent::TrayActivated {
+                    tray_id: ivars.tray_id.get(),
+                },
+            );
+        }
+
+        #[unsafe(method(formaTrayMenuItem:))]
+        fn forma_tray_menu_item(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            if tag < 0 {
+                return;
+            }
+            let expected_surface = self.ivars().surface_id.get();
+            let expected_tray = self.ivars().tray_id.get();
+            let hit = TRAY_MENU_TABLE.with(|table| {
+                table
+                    .try_borrow()
+                    .ok()
+                    .and_then(|t| t.get(tag))
+                    .filter(|(owner_surface, owner_tray, _)| {
+                        *owner_surface == expected_surface && *owner_tray == expected_tray
+                    })
+            });
+            if let Some((surface_id, tray_id, item_id)) = hit {
+                push_tray_shell_event(
+                    surface_id,
+                    crate::shell::ShellEvent::MenuItemTriggered { tray_id, item_id },
+                );
+            }
+        }
+    }
+);
+
+impl FormaTrayTarget {
+    fn new(mtm: MainThreadMarker, surface_id: u64, tray_id: u64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(FormaTrayTargetIvars {
+            mtm,
+            surface_id: Cell::new(surface_id),
+            tray_id: Cell::new(tray_id),
+            menu: RefCell::new(None),
+        });
+        // SAFETY: `FormaTrayTarget` subclasses `NSObject`; ivars are initialized above on main thread.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_menu(&self, menu: Option<&NSMenu>) {
+        let weak = menu.map(objc2::rc::Weak::new);
+        if let Ok(mut slot) = self.ivars().menu.try_borrow_mut() {
+            *slot = weak;
+        }
+    }
+}
+
+/// Owned bundle keeping a live `NSStatusItem`, its dispatcher, and its popup-only `NSMenu`.
+///
+/// The menu is intentionally NOT attached via `item.setMenu(...)` so real left-clicks invoke
+/// `formaTrayActivated:` → `ShellEvent::TrayActivated`, while right/control-clicks pop it up.
+pub(crate) struct MacTrayItem {
+    item: Retained<NSStatusItem>,
+    _target: Retained<FormaTrayTarget>,
+    menu: Option<Retained<NSMenu>>,
+}
+
+fn push_tray_shell_event(surface_id: u64, event: crate::shell::ShellEvent) {
+    TRAY_SHELL_EVENTS.with(|queue| {
+        if let Ok(mut q) = queue.try_borrow_mut() {
+            if q.len() >= MAX_TRAY_SHELL_EVENTS {
+                let _ = q.pop_front();
+            }
+            q.push_back((surface_id, event));
+        }
+    });
+}
+
+/// Drain OS shell events emitted by live `NSStatusItem` buttons and menus owned by `surface_id`,
+/// preserving events belonging to other surfaces in FIFO order.
+pub(crate) fn drain_tray_shell_events_for_surface(
+    surface_id: u64,
+) -> Vec<crate::shell::ShellEvent> {
+    TRAY_SHELL_EVENTS.with(|queue| {
+        let Ok(mut q) = queue.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(q.len());
+        while let Some((owner, event)) = q.pop_front() {
+            if owner == surface_id {
+                matched.push(event);
+            } else {
+                remaining.push_back((owner, event));
+            }
+        }
+        *q = remaining;
+        matched
+    })
+}
+
+/// Drop any queued tray shell events belonging to `surface_id` when that surface is torn down.
+pub(crate) fn remove_tray_shell_events_for_surface(surface_id: u64) {
+    TRAY_SHELL_EVENTS.with(|queue| {
+        if let Ok(mut q) = queue.try_borrow_mut() {
+            q.retain(|(owner, _)| *owner != surface_id);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn probe_oob_insert_keeps_preedit(
+    window_id: u64,
+    preedit: &str,
+    insert: &str,
+    rep_loc: usize,
+    rep_len: usize,
+) -> bool {
+    handle_set_marked_text(window_id, preedit, 0);
+    let _ = take_mac_ime_dispatches();
+    let _ = take_ime_events();
+    handle_insert_text_with_range(window_id, insert, NSRange::new(rep_loc, rep_len));
+    let still_composing = ime_has_marked_text(window_id);
+    let dispatches = take_mac_ime_dispatches();
+    let _ = take_ime_events();
+    clear_ime_state_for_window(window_id, false);
+    still_composing && dispatches.is_empty()
+}
+
+#[cfg(test)]
+pub(crate) fn tray_menu_table_roundtrip_probe(
+    surface_a: u64,
+    tray_a: u64,
+    item_a: u64,
+    surface_b: u64,
+    tray_b: u64,
+    item_b: u64,
+) -> [Option<(u64, u64, u64)>; 2] {
+    let mut table = TrayMenuTable::new();
+    let tag_a = table.insert(surface_a, tray_a, item_a);
+    let tag_b = table.insert(surface_b, tray_b, item_b);
+    table.remove_tray(surface_b, tray_b);
+    [table.get(tag_a), table.get(tag_b)]
+}
+
+/// Safely decode raw image bytes into a valid, non-empty `NSImage` (never panics on bad data).
+pub(crate) fn decode_tray_icon(bytes: &[u8]) -> Option<Retained<NSImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let data = NSData::with_bytes(bytes);
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let size = image.size();
+    if !image.isValid()
+        || !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= 0.0
+        || size.height <= 0.0
+    {
+        return None;
+    }
+    Some(image)
+}
+
+/// Create an `NSStatusItem` with optional decoded icon, retained popup `NSMenu`, and
+/// left/right-click target/action dispatch (leaves `item.menu()` as `None`).
 pub(crate) fn create_status_item(
     mtm: MainThreadMarker,
+    surface_id: u64,
+    tray_id: u64,
     spec: &crate::shell::TraySpec,
-) -> Result<Retained<NSStatusItem>, FormaError> {
+) -> Result<MacTrayItem, FormaError> {
     const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
+    let target = FormaTrayTarget::new(mtm, surface_id, tray_id);
     if let Some(button) = item.button(mtm) {
+        if let Some(icon_bytes) = spec.icon.as_deref()
+            && let Some(image) = decode_tray_icon(icon_bytes)
+        {
+            button.setImage(Some(&image));
+        }
         if let Some(title) = spec.title.as_deref() {
             let as_button: &NSButton = &button;
             as_button.setTitle(&NSString::from_str(title));
@@ -1952,14 +2602,230 @@ pub(crate) fn create_status_item(
         if !spec.tooltip.is_empty() {
             button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));
         }
+        let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        // SAFETY: `target` is stored inside `MacTrayItem` alongside `item` and cleared on teardown;
+        // `formaTrayActivated:` matches `FormaTrayTarget`.
+        unsafe {
+            let target_obj: &AnyObject = target.as_ref();
+            button.setTarget(Some(target_obj));
+            button.setAction(Some(sel!(formaTrayActivated:)));
+        }
     }
-    Ok(item)
+    let menu = if spec.menu.is_empty() {
+        None
+    } else {
+        // Pre-allocate all non-separator menu tags atomically upfront so a borrow conflict
+        // cannot leave partially inserted orphan tags in `TRAY_MENU_TABLE`.
+        let non_sep_count = spec.menu.iter().filter(|e| !e.separator).count();
+        let mut allocated_tags = Vec::with_capacity(non_sep_count);
+        let alloc_res = TRAY_MENU_TABLE.with(|table| {
+            table.try_borrow_mut().map(|mut t| {
+                for entry in spec.menu.iter().filter(|e| !e.separator) {
+                    allocated_tags.push(t.insert(surface_id, tray_id, entry.id));
+                }
+            })
+        });
+        if alloc_res.is_err() {
+            if let Some(button) = item.button(mtm) {
+                // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
+                unsafe {
+                    button.setTarget(None);
+                    button.setAction(None);
+                }
+            }
+            bar.removeStatusItem(&item);
+            return Err(FormaError::InvalidOperation {
+                reason: "macOS tray menu table is already borrowed".to_owned(),
+            });
+        }
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&spec.tooltip));
+        menu.setAutoenablesItems(false);
+        let mut tag_iter = allocated_tags.into_iter();
+        for entry in &spec.menu {
+            if entry.separator {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                continue;
+            }
+            // SAFETY: `sel!(formaTrayMenuItem:)` matches `FormaTrayTarget` on the main thread.
+            let mi = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(&entry.label),
+                    Some(sel!(formaTrayMenuItem:)),
+                    &NSString::from_str(""),
+                )
+            };
+            if let Some(tag) = tag_iter.next() {
+                mi.setTag(tag);
+            }
+            // SAFETY: `target` stays alive inside `MacTrayItem` and is cleared in `remove_status_item`.
+            unsafe {
+                let target_obj: &AnyObject = target.as_ref();
+                mi.setTarget(Some(target_obj));
+            }
+            mi.setEnabled(entry.enabled);
+            if let Some(shortcut) = entry.shortcut.as_deref()
+                && let Some((key, mods)) = parse_shortcut(shortcut)
+            {
+                mi.setKeyEquivalent(&NSString::from_str(&key));
+                mi.setKeyEquivalentModifierMask(mods);
+            }
+            menu.addItem(&mi);
+        }
+        target.set_menu(Some(&menu));
+        Some(menu)
+    };
+    Ok(MacTrayItem {
+        item,
+        _target: target,
+        menu,
+    })
 }
 
-/// Remove an `NSStatusItem` from the system menu bar (caller guarantees `MainThreadMarker`).
-pub(crate) fn remove_status_item(_mtm: MainThreadMarker, item: &NSStatusItem) {
+/// Snapshot of one entry in a tray item's retained popup `NSMenu` (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacTrayMenuEntrySnapshot {
+    /// Entry title (empty for separators).
+    pub label: String,
+    /// Whether the entry is enabled.
+    pub enabled: bool,
+    /// Whether the entry is a separator item.
+    pub is_separator: bool,
+    /// Assigned keyboard equivalent string (empty if none).
+    pub key_equivalent: String,
+    /// Assigned `NSEventModifierFlags` raw bits for the keyboard equivalent.
+    pub key_equivalent_modifier_mask: usize,
+}
+
+/// Snapshot of live AppKit `NSStatusItem` state for tests (`SPEC-V6-04-R1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacTrayStateSnapshot {
+    /// Whether `button.image()` is present, valid, and has positive dimensions.
+    pub has_valid_image: bool,
+    /// `button.title()` text.
+    pub title: String,
+    /// `button.toolTip()` text, if set.
+    pub tooltip: Option<String>,
+    /// Number of items in the retained popup `NSMenu`, or `0` when absent.
+    pub menu_item_count: usize,
+    /// Metadata for each entry in the retained popup `NSMenu`.
+    pub menu_entries: Vec<MacTrayMenuEntrySnapshot>,
+    /// Whether `item.menu()` is `None` (required so left clicks trigger `button.action`).
+    pub item_menu_is_none: bool,
+    /// Whether `button.target()` and `button.action()` are wired.
+    pub has_button_action: bool,
+}
+
+/// Inspect live `NSStatusItem` and retained popup `NSMenu` state on the main thread.
+pub(crate) fn snapshot_status_item(
+    mtm: MainThreadMarker,
+    tray: &MacTrayItem,
+) -> MacTrayStateSnapshot {
+    let (has_valid_image, title, tooltip, has_button_action) =
+        if let Some(button) = tray.item.button(mtm) {
+            let has_img = button.image().is_some_and(|img| {
+                let sz = img.size();
+                img.isValid()
+                    && sz.width.is_finite()
+                    && sz.height.is_finite()
+                    && sz.width > 0.0
+                    && sz.height > 0.0
+            });
+            let as_button: &NSButton = &button;
+            let title = as_button.title().to_string();
+            let tooltip = button.toolTip().map(|s| s.to_string());
+            let has_action = button.target().is_some() && button.action().is_some();
+            (has_img, title, tooltip, has_action)
+        } else {
+            (false, String::new(), None, false)
+        };
+    let mut menu_entries = Vec::new();
+    if let Some(menu) = tray.menu.as_ref() {
+        for idx in 0..menu.numberOfItems() {
+            if let Some(mi) = menu.itemAtIndex(idx) {
+                menu_entries.push(MacTrayMenuEntrySnapshot {
+                    label: mi.title().to_string(),
+                    enabled: mi.isEnabled(),
+                    is_separator: mi.isSeparatorItem(),
+                    key_equivalent: mi.keyEquivalent().to_string(),
+                    key_equivalent_modifier_mask: mi.keyEquivalentModifierMask().bits(),
+                });
+            }
+        }
+    }
+    MacTrayStateSnapshot {
+        has_valid_image,
+        title,
+        tooltip,
+        menu_item_count: menu_entries.len(),
+        menu_entries,
+        item_menu_is_none: tray.item.menu(mtm).is_none(),
+        has_button_action,
+    }
+}
+
+/// Dispatch the status bar button's real Objective-C target/action.
+pub(crate) fn trigger_status_item_action(mtm: MainThreadMarker, tray: &MacTrayItem) -> bool {
+    let Some(button) = tray.item.button(mtm) else {
+        return false;
+    };
+    let (Some(target), Some(action)) = (button.target(), button.action()) else {
+        return false;
+    };
+    // SAFETY: `target` and `action` were read directly from the live `NSStatusBarButton` on the
+    // main thread; `sendAction:to:` invokes the configured AppKit selector safely.
+    unsafe { button.sendAction_to(Some(action), Some(&target)) }
+}
+
+/// Dispatch a retained tray popup menu entry's real Objective-C action by index.
+pub(crate) fn trigger_status_item_menu_action(tray: &MacTrayItem, index: usize) -> bool {
+    let Some(menu) = tray.menu.as_ref() else {
+        return false;
+    };
+    let Ok(idx) = isize::try_from(index) else {
+        return false;
+    };
+    if idx < 0 || idx >= menu.numberOfItems() {
+        return false;
+    }
+    menu.performActionForItemAtIndex(idx);
+    true
+}
+
+/// Remove an `NSStatusItem` and detach all target/action references before drop.
+pub(crate) fn remove_status_item(
+    mtm: MainThreadMarker,
+    surface_id: u64,
+    tray_id: u64,
+    tray: &MacTrayItem,
+) {
+    TRAY_MENU_TABLE.with(|table| {
+        if let Ok(mut t) = table.try_borrow_mut() {
+            t.remove_tray(surface_id, tray_id);
+        }
+    });
+    tray._target.set_menu(None);
+    if let Some(menu) = tray.menu.as_ref() {
+        for idx in 0..menu.numberOfItems() {
+            if let Some(mi) = menu.itemAtIndex(idx) {
+                // SAFETY: clearing weak/assign target and action before `FormaTrayTarget` drops.
+                unsafe {
+                    mi.setTarget(None);
+                    mi.setAction(None);
+                }
+            }
+        }
+    }
+    tray.item.setMenu(None);
+    if let Some(button) = tray.item.button(mtm) {
+        // SAFETY: clearing button target/action prevents dangling references after tray teardown.
+        unsafe {
+            button.setTarget(None);
+            button.setAction(None);
+        }
+    }
     let bar = NSStatusBar::systemStatusBar();
-    bar.removeStatusItem(item);
+    bar.removeStatusItem(&tray.item);
 }
 
 // ---------------------------------------------------------------------------
@@ -2374,11 +3240,82 @@ static NOTIF_AUTH_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
 
 static NOTIF_AUTH_GLOBAL_BLOCK: OnceLock<&'static ObjCGlobalBlock> = OnceLock::new();
 
-unsafe extern "C" fn noop_notification_auth_completion(
-    _block: *const ObjCGlobalBlock,
-    _granted: objc2::runtime::Bool,
-    _error: *mut AnyObject,
+static NOTIF_AUTH_STATUS: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+fn map_un_auth_status(raw: i8) -> crate::shell::PermissionStatus {
+    // Matches `UNAuthorizationStatus` in `UNNotificationSettings.h`:
+    // 0 = NotDetermined, 1 = Denied, 2 = Authorized, 3 = Provisional, 4 = Ephemeral.
+    match raw {
+        1 => crate::shell::PermissionStatus::Denied,
+        2..=4 => crate::shell::PermissionStatus::Granted,
+        _ => crate::shell::PermissionStatus::PromptRequired,
+    }
+}
+
+#[repr(C)]
+struct ObjCSettingsGlobalBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*const ObjCSettingsGlobalBlock, *mut AnyObject),
+    descriptor: *const ObjCBlockDescriptor,
+}
+
+// SAFETY: `_NSConcreteGlobalBlock` is immutable process-lifetime storage from `libSystem`;
+// `ObjCSettingsGlobalBlock` holds only static pointers and integer metadata.
+unsafe impl Sync for ObjCSettingsGlobalBlock {}
+// SAFETY: same immutability invariant as `Sync` above.
+unsafe impl Send for ObjCSettingsGlobalBlock {}
+
+static NOTIF_SETTINGS_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
+    reserved: 0,
+    size: core::mem::size_of::<ObjCSettingsGlobalBlock>(),
+};
+
+static NOTIF_SETTINGS_GLOBAL_BLOCK: OnceLock<&'static ObjCSettingsGlobalBlock> = OnceLock::new();
+
+// SAFETY: Objective-C block ABI callback matching `void (^)(UNNotificationSettings *)` in
+// `UNUserNotificationCenter.h:60`; `settings` is checked for null before messaging.
+unsafe extern "C" fn record_notification_settings_completion(
+    _block: *const ObjCSettingsGlobalBlock,
+    settings: *mut AnyObject,
 ) {
+    if settings.is_null() {
+        NOTIF_AUTH_STATUS.store(-1, Ordering::Release);
+        return;
+    }
+    // SAFETY: `UNUserNotificationCenter.h:60` guarantees a live `UNNotificationSettings *`
+    // for the duration of the completion callback; `authorizationStatus` returns `NSInteger`.
+    let status: isize = unsafe { msg_send![settings, authorizationStatus] };
+    let clamped = i8::try_from(status).unwrap_or(-1);
+    NOTIF_AUTH_STATUS.store(clamped, Ordering::Release);
+}
+
+fn static_notif_settings_block() -> &'static ObjCSettingsGlobalBlock {
+    NOTIF_SETTINGS_GLOBAL_BLOCK.get_or_init(|| {
+        let isa: *const c_void = &raw const _NSConcreteGlobalBlock;
+        Box::leak(Box::new(ObjCSettingsGlobalBlock {
+            isa,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: record_notification_settings_completion,
+            descriptor: &raw const NOTIF_SETTINGS_BLOCK_DESCRIPTOR,
+        }))
+    })
+}
+
+// SAFETY: Objective-C block ABI callback matching `void (^)(BOOL, NSError * _Nullable)` in
+// `UNUserNotificationCenter.h:53`; writes only to the lock-free `NOTIF_AUTH_STATUS` atomic.
+unsafe extern "C" fn record_notification_auth_completion(
+    _block: *const ObjCGlobalBlock,
+    granted: objc2::runtime::Bool,
+    error: *mut AnyObject,
+) {
+    if error.is_null() {
+        NOTIF_AUTH_STATUS.store(if granted.as_bool() { 2 } else { 1 }, Ordering::Release);
+    } else {
+        NOTIF_AUTH_STATUS.store(-1, Ordering::Release);
+    }
 }
 
 fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
@@ -2388,14 +3325,41 @@ fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
             isa,
             flags: BLOCK_IS_GLOBAL,
             reserved: 0,
-            invoke: noop_notification_auth_completion,
+            invoke: record_notification_auth_completion,
             descriptor: &raw const NOTIF_AUTH_BLOCK_DESCRIPTOR,
         }))
     })
 }
 
-/// Requests macOS notification authorization asynchronously with a static global no-op block.
-/// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
+/// Queries macOS notification authorization status asynchronously without blocking the main thread.
+///
+/// Dispatches `getNotificationSettingsWithCompletionHandler:` (deadlock-safe) and immediately
+/// returns the cached `NOTIF_AUTH_STATUS` value: the first call returns
+/// [`PermissionStatus::PromptRequired`], and subsequent calls reflect the latest completed OS
+/// callback (never fakes `Granted`).
+pub(crate) fn query_notification_permission(
+    _mtm: MainThreadMarker,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    let center = current_notification_center()?;
+    let completion: *const c_void =
+        (static_notif_settings_block() as *const ObjCSettingsGlobalBlock).cast();
+    // SAFETY: `center` is verified non-null; `UNUserNotificationCenter.h:60` requires a non-null
+    // `(UNNotificationSettings *) -> void` block, satisfied by the `'static` global block above.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            getNotificationSettingsWithCompletionHandler: completion
+        ]
+    };
+    Ok(map_un_auth_status(
+        NOTIF_AUTH_STATUS.load(Ordering::Acquire),
+    ))
+}
+
+/// Requests macOS notification authorization asynchronously via `record_notification_auth_completion`.
+///
+/// Records the OS decision into `NOTIF_AUTH_STATUS` when the completion callback fires and returns
+/// `Ok(PermissionStatus::PromptRequired)` while the prompt is unresolved — never fakes `Granted`.
 pub(crate) fn request_notification_permission(
     _mtm: MainThreadMarker,
 ) -> Result<crate::shell::PermissionStatus, FormaError> {
@@ -2711,15 +3675,27 @@ pub(crate) fn make_window(
     Ok((window, container, view))
 }
 
-/// 建合成器背景视图:behindWindow 混合 + 常驻激活态(E-M12j §2.2)。
+/// Sets `NSVisualEffectView` autoresizing mask: width+height sizable only for full-window backdrops.
+pub(crate) fn set_effect_autoresizing(view: &NSVisualEffectView, is_full: bool) {
+    let mask = if is_full {
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable
+    } else {
+        NSAutoresizingMaskOptions::ViewNotSizable
+    };
+    view.setAutoresizingMask(mask);
+}
+
+/// 建合成器背景视图:behindWindow 混合 + 常驻激活态 + 仅全窗模式随父视图缩放(E-M12j §2.2, `SPEC-V6-04-R1`)。
 pub(crate) fn make_effect_view(
     mtm: MainThreadMarker,
     material: NSVisualEffectMaterial,
+    is_full: bool,
 ) -> Retained<NSVisualEffectView> {
     let view = NSVisualEffectView::new(mtm);
     view.setMaterial(material);
     view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     view.setState(NSVisualEffectState::Active);
+    set_effect_autoresizing(&view, is_full);
     view
 }
 
@@ -3444,6 +4420,94 @@ pub(crate) fn post_ax_layout_changed(container: &NSView) {
     }
 }
 
+/// Projects semantic relations onto AppKit `accessibilityTitleUIElement` (weak) and
+/// `accessibilityLinkedUIElements` (copied array cleared on container teardown to prevent cycles).
+pub(crate) fn configure_ax_relations(
+    el: &FormaAxElement,
+    title_ui_element: Option<&NSAccessibilityElement>,
+    linked_ui_elements: &[&NSAccessibilityElement],
+) {
+    use objc2_app_kit::NSAccessibility;
+
+    // SAFETY: `accessibilityTitleUIElement` is declared weak in AppKit; passing a live sibling
+    // element or `None` avoids any retain cycle.
+    unsafe {
+        let target: Option<&AnyObject> = title_ui_element.map(AsRef::as_ref);
+        el.setAccessibilityTitleUIElement(target);
+    }
+    if linked_ui_elements.is_empty() {
+        // SAFETY: clearing `accessibilityLinkedUIElements` on main thread.
+        unsafe { el.setAccessibilityLinkedUIElements(None) };
+        return;
+    }
+    let typed = objc2_foundation::NSArray::from_slice(linked_ui_elements);
+    // SAFETY: `NSArray<NSAccessibilityElement>` and `NSArray<AnyObject>` share the same ObjC class.
+    let array: Retained<objc2_foundation::NSArray> = unsafe { Retained::cast_unchecked(typed) };
+    // SAFETY: all array entries are live `NSAccessibilityElement` instances on the main thread.
+    unsafe { el.setAccessibilityLinkedUIElements(Some(&array)) };
+}
+
+/// Projects `agent_actions` into executable `NSAccessibilityCustomAction` items on `el`.
+///
+/// Target instances are retained in `el.ivars().custom_targets` so AppKit's weak `target` remains
+/// valid for `el`'s lifetime without creating a retain cycle.
+pub(crate) fn configure_ax_custom_actions(
+    mtm: MainThreadMarker,
+    el: &FormaAxElement,
+    node_id: u64,
+    action_names: &[String],
+) {
+    use objc2_app_kit::NSAccessibility;
+
+    let mut targets = Vec::with_capacity(action_names.len());
+    let mut actions = Vec::with_capacity(action_names.len());
+    for name in action_names {
+        let target = FormaAxCustomActionTarget::new(mtm, node_id, name.clone());
+        let proto: &ProtocolObject<dyn NSObjectProtocol> = ProtocolObject::from_ref(&*target);
+        // SAFETY: `proto` stays retained in `el.ivars().custom_targets`, and `performCustomAction`
+        // matches `FormaAxCustomActionTarget`'s registered method on the main thread.
+        let action = unsafe {
+            NSAccessibilityCustomAction::initWithName_target_selector(
+                NSAccessibilityCustomAction::alloc(),
+                &NSString::from_str(name),
+                proto,
+                sel!(performCustomAction),
+            )
+        };
+        targets.push(target);
+        actions.push(action);
+    }
+    *el.ivars().custom_targets.borrow_mut() = targets;
+    if actions.is_empty() {
+        el.setAccessibilityCustomActions(None);
+    } else {
+        let array = NSArray::from_retained_slice(&actions);
+        el.setAccessibilityCustomActions(Some(&array));
+    }
+}
+
+fn clear_ax_relations_on_children(container: &NSView) {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(existing) = container.accessibilityChildren() else {
+        return;
+    };
+    for idx in 0..existing.len() {
+        if let Ok(el) = existing
+            .objectAtIndex(idx)
+            .downcast::<NSAccessibilityElement>()
+        {
+            // SAFETY: breaking copied `accessibilityLinkedUIElements` arrays and weak title links
+            // before dropping children prevents retain cycles between sibling AX elements.
+            unsafe {
+                el.setAccessibilityTitleUIElement(None);
+                el.setAccessibilityLinkedUIElements(None);
+            }
+            el.setAccessibilityCustomActions(None);
+        }
+    }
+}
+
 /// 把元素数组安全挂载到窗口容器的无障碍子节点列表(集中 unsafe 于 ffi.rs)。
 pub(crate) fn set_accessibility_children(
     container: &NSView,
@@ -3451,6 +4515,7 @@ pub(crate) fn set_accessibility_children(
 ) {
     use objc2_app_kit::NSAccessibility;
     use std::ops::Deref as _;
+    clear_ax_relations_on_children(container);
     if elements.is_empty() {
         // SAFETY: 主线程标记由调用方持有,AppKit 无障碍属性清空。
         unsafe { container.setAccessibilityChildren(None) };
@@ -3484,6 +4549,12 @@ pub struct MacAxNodeSnapshot {
     pub parent_matches_container: bool,
     /// Optional string representation of `accessibilityValue`.
     pub value: Option<String>,
+    /// Live `accessibilityTitleUIElement` identifier projected from `AxRelation::LabelledBy`.
+    pub title_ui_element: Option<String>,
+    /// Live `accessibilityLinkedUIElements` identifiers projected from `DescribedBy`/`ErrorMessage`/`Controls`.
+    pub linked_ui_elements: Vec<String>,
+    /// Live `accessibilityCustomActions` names projected from `agent_actions`.
+    pub custom_actions: Vec<String>,
 }
 
 /// Queries live `container.accessibilityChildren()` via AppKit `NSAccessibility` getters.
@@ -3528,6 +4599,29 @@ pub(crate) fn snapshot_ax_children(
             .accessibilityValue()
             .and_then(|v| v.downcast::<NSString>().ok())
             .map(|s| s.to_string());
+        let title_ui_element = el
+            .accessibilityTitleUIElement()
+            .and_then(|t| t.downcast::<NSAccessibilityElement>().ok())
+            .and_then(|t| t.accessibilityIdentifier())
+            .map(|s| s.to_string());
+        let linked_ui_elements = el
+            .accessibilityLinkedUIElements()
+            .map(|arr| {
+                (0..arr.len())
+                    .filter_map(|i| {
+                        arr.objectAtIndex(i)
+                            .downcast::<NSAccessibilityElement>()
+                            .ok()
+                            .and_then(|item| item.accessibilityIdentifier())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let custom_actions = el
+            .accessibilityCustomActions()
+            .map(|arr| arr.iter().map(|a| a.name().to_string()).collect())
+            .unwrap_or_default();
         out.push(MacAxNodeSnapshot {
             identifier,
             role,
@@ -3537,9 +4631,89 @@ pub(crate) fn snapshot_ax_children(
             selected: el.isAccessibilitySelected(),
             parent_matches_container,
             value,
+            title_ui_element,
+            linked_ui_elements,
+            custom_actions,
         });
     }
     Ok(out)
+}
+
+/// Invokes the named `NSAccessibilityCustomAction`'s live target/selector on the AX child matching
+/// `identifier` attached to `container`.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if the child or custom action is missing or returns `false`.
+pub(crate) fn perform_ax_custom_action_by_identifier(
+    container: &NSView,
+    identifier: &str,
+    action_name: &str,
+) -> Result<(), FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("no NSAccessibility children attached for '{identifier}'"),
+        });
+    };
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let Some(el_ref) = obj.downcast_ref::<NSAccessibilityElement>() else {
+            continue;
+        };
+        if !el_ref
+            .accessibilityIdentifier()
+            .is_some_and(|id| id.to_string() == identifier)
+        {
+            continue;
+        }
+        let Some(actions) = el_ref.accessibilityCustomActions() else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("AX child '{identifier}' has no custom actions"),
+            });
+        };
+        for a_idx in 0..actions.len() {
+            let action = actions.objectAtIndex(a_idx);
+            if action.name().to_string() != action_name {
+                continue;
+            }
+            let (Some(target), Some(selector)) = (action.target(), action.selector()) else {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("custom action '{action_name}' missing target or selector"),
+                });
+            };
+            let Ok(forma_target) = target.downcast::<FormaAxCustomActionTarget>() else {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "custom action '{action_name}' target is not a FormaAxCustomActionTarget"
+                    ),
+                });
+            };
+            if selector != sel!(performCustomAction) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "custom action '{action_name}' unexpected selector '{}'",
+                        selector.name().to_string_lossy()
+                    ),
+                });
+            }
+            // SAFETY: `forma_target` is verified to be a `FormaAxCustomActionTarget` and
+            // `selector` is verified equal to `sel!(performCustomAction)` returning `bool`.
+            let ok: bool = unsafe { msg_send![&forma_target, performCustomAction] };
+            if !ok {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("custom action '{action_name}' returned false"),
+                });
+            }
+            return Ok(());
+        }
+        return Err(FormaError::InvalidOperation {
+            reason: format!("custom action '{action_name}' not found on '{identifier}'"),
+        });
+    }
+    Err(FormaError::InvalidOperation {
+        reason: format!("AX child '{identifier}' not found on container"),
+    })
 }
 
 /// Invokes `accessibilityPerformPress` selector on the live [`FormaAxElement`] matching
@@ -4799,7 +5973,7 @@ mod tests {
         // SAFETY: descriptor points to static `NOTIF_AUTH_BLOCK_DESCRIPTOR`.
         let size = unsafe { (*block.descriptor).size };
         assert_eq!(size, core::mem::size_of::<ObjCGlobalBlock>());
-        // SAFETY: invoke points to `noop_notification_auth_completion` matching `(block, BOOL, NSError*)`.
+        // SAFETY: invoke points to `record_notification_auth_completion` matching `(block, BOOL, NSError*)`.
         unsafe {
             (block.invoke)(block, objc2::runtime::Bool::NO, std::ptr::null_mut());
         }

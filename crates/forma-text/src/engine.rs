@@ -1,7 +1,7 @@
 //! Parley 文本测量引擎([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md),
 //! [SPEC-03 §2](docs/sdd/SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md))。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parley::{
@@ -237,10 +237,10 @@ pub struct TextEngine {
     // Retained so `register_font_data` can reset `cache` without modifying `cache.rs`.
     cache_capacity: usize,
     /// 已解析字体面元数据缓存,键为 `(font.data.id(), font.index)`。
-    face_cache: HashMap<(u64, u32), FontFaceMeta>,
+    face_cache: Vec<((u64, u32), FontFaceMeta)>,
     face_cache_order: VecDeque<(u64, u32)>,
     /// 按非零 `font_id` 索引的字体原始字节共享句柄(仅在首次塑形命中时拷贝一次)。
-    font_blobs: HashMap<u64, Arc<[u8]>>,
+    font_blobs: Vec<(u64, Arc<[u8]>)>,
     font_blob_order: VecDeque<u64>,
     embedded_noto_registered: bool,
     loaded_packs: Vec<FontPackKind>,
@@ -267,9 +267,9 @@ impl TextEngine {
             layout_ctx: LayoutContext::new(),
             cache: ShapeCache::new(cache_capacity),
             cache_capacity,
-            face_cache: HashMap::new(),
+            face_cache: Vec::new(),
             face_cache_order: VecDeque::new(),
-            font_blobs: HashMap::new(),
+            font_blobs: Vec::new(),
             font_blob_order: VecDeque::new(),
             embedded_noto_registered: false,
             loaded_packs: Vec::new(),
@@ -279,7 +279,10 @@ impl TextEngine {
     /// 按 `font_id` 读取已塑形字体的共享原始字节（供 CPU/GPU 渲染后端注册；SPEC-V3-01-R2）。
     #[must_use]
     pub fn font_bytes(&self, font_id: u64) -> Option<Arc<[u8]>> {
-        self.font_blobs.get(&font_id).map(Arc::clone)
+        self.font_blobs
+            .iter()
+            .find(|(id, _)| *id == font_id)
+            .map(|(_, bytes)| Arc::clone(bytes))
     }
 
     /// 注册内嵌 Noto Sans 拉丁字体,并把内嵌 Noto Sans SC 设为 Han 脚本
@@ -477,14 +480,17 @@ impl TextEngine {
             let mut has_emoji = false;
             let mut script_seen = [false; 8];
             for info in fonts {
-                let Ok(face) = ttf_parser::Face::parse(raw_bytes, info.index()) else {
+                let Some(meta) = FontFaceMeta::from_sfnt_bytes(raw_bytes, info.index()) else {
                     continue;
                 };
-                if FontFaceMeta::from_face(&face).is_color_font {
+                if meta.is_color_font {
                     has_emoji = true;
                 }
                 for (slot, (_, probes)) in SCRIPT_PROBES.iter().enumerate() {
-                    if !script_seen[slot] && probes.iter().any(|&ch| face.glyph_index(ch).is_some())
+                    if !script_seen[slot]
+                        && probes.iter().any(|&ch| {
+                            crate::outline::sfnt_has_codepoint(raw_bytes, info.index(), ch)
+                        })
                     {
                         script_seen[slot] = true;
                     }
@@ -695,33 +701,32 @@ impl TextEngine {
     /// 获取或缓存字体面元数据(避免每帧每 run 重复扫描 raw TTF 表),容量有界。
     fn face_meta_for_font(&mut self, font: &parley::FontData) -> Option<FontFaceMeta> {
         let key = (font.data.id(), font.index);
-        if let Some(&meta) = self.face_cache.get(&key) {
+        if let Some(&(_, meta)) = self.face_cache.iter().find(|(k, _)| *k == key) {
             return Some(meta);
         }
-        let face = ttf_parser::Face::parse(font.data.as_ref(), font.index).ok()?;
-        let meta = FontFaceMeta::from_face(&face);
+        let meta = FontFaceMeta::from_sfnt_bytes(font.data.as_ref(), font.index)?;
         while self.face_cache.len() >= MAX_FACE_CACHE_ENTRIES {
             let Some(oldest) = self.face_cache_order.pop_front() else {
                 break;
             };
-            self.face_cache.remove(&oldest);
+            self.face_cache.retain(|(k, _)| *k != oldest);
         }
-        self.face_cache.insert(key, meta);
+        self.face_cache.push((key, meta));
         self.face_cache_order.push_back(key);
         Some(meta)
     }
 
     fn cache_font_blob(&mut self, font_id: u64, data: &[u8]) {
-        if self.font_blobs.contains_key(&font_id) {
+        if self.font_blobs.iter().any(|(id, _)| *id == font_id) {
             return;
         }
         while self.font_blobs.len() >= MAX_FONT_BLOBS_ENTRIES {
             let Some(oldest) = self.font_blob_order.pop_front() else {
                 break;
             };
-            self.font_blobs.remove(&oldest);
+            self.font_blobs.retain(|(id, _)| *id != oldest);
         }
-        self.font_blobs.insert(font_id, Arc::<[u8]>::from(data));
+        self.font_blobs.push((font_id, Arc::<[u8]>::from(data)));
         self.font_blob_order.push_back(font_id);
     }
 

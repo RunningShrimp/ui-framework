@@ -9,7 +9,7 @@ pub enum HarmonyFormFactor {
     /// 手机/平板/折叠屏(单主窗 + 安全区避让)。
     #[default]
     Mobile,
-    /// PC / 2in1 桌面(多窗、主机 ArkTS 窗口装饰、鼠标指针与 UDMF 拖拽)。
+    /// PC / 2in1 桌面(多窗、安全区避让、主机 ArkTS 窗口装饰与鼠标指针;未接通真实 UDMF 往返前不声明 `UDMF_DRAG_DROP`)。
     Pc2In1,
 }
 
@@ -32,6 +32,8 @@ pub fn classify_device_type(device_type: &str) -> HarmonyFormFactor {
 /// 注：`WINDOW_DECOR` 反映宿主 ArkTS `EntryAbility.ets` 对 `setWindowDecorVisible`/
 /// `setWindowTitleButtonVisible`/`setWindowLimits` 的支持；纯 Rust C 入口
 /// [`crate::harmonyos::pc_ffi::set_window_decor_visible`] 在未桥接 NAPI 前恒返回 `CapabilityDenied`。
+/// `Pc2In1` 已监听 `avoidAreaChange`，故上报 `SAFE_AREA`；未完成真实 `libudmf.so` 往返前
+/// 不声明 `UDMF_DRAG_DROP`（`SPEC-V6-03-R2`）。
 #[must_use]
 pub const fn capabilities_for_form_factor(form_factor: HarmonyFormFactor) -> PlatformCapabilities {
     match form_factor {
@@ -39,10 +41,10 @@ pub const fn capabilities_for_form_factor(form_factor: HarmonyFormFactor) -> Pla
             PlatformCapabilities::PRESENT_PIXELS.union(PlatformCapabilities::SAFE_AREA)
         }
         HarmonyFormFactor::Pc2In1 => PlatformCapabilities::PRESENT_PIXELS
+            .union(PlatformCapabilities::SAFE_AREA)
             .union(PlatformCapabilities::MULTI_WINDOW)
             .union(PlatformCapabilities::WINDOW_DECOR)
-            .union(PlatformCapabilities::MOUSE_POINTER)
-            .union(PlatformCapabilities::UDMF_DRAG_DROP),
+            .union(PlatformCapabilities::MOUSE_POINTER),
     }
 }
 
@@ -640,12 +642,24 @@ mod tests {
         assert_eq!(
             pc,
             PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::SAFE_AREA
                 | PlatformCapabilities::MULTI_WINDOW
                 | PlatformCapabilities::WINDOW_DECOR
                 | PlatformCapabilities::MOUSE_POINTER
-                | PlatformCapabilities::UDMF_DRAG_DROP
         );
-        assert!(!pc.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(pc.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(!pc.contains(PlatformCapabilities::UDMF_DRAG_DROP));
+    }
+
+    #[test]
+    fn pc_capabilities_match_wired_features() {
+        let caps = capabilities_for_form_factor(HarmonyFormFactor::Pc2In1);
+        assert!(!caps.contains(PlatformCapabilities::UDMF_DRAG_DROP));
+        assert!(caps.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(caps.contains(PlatformCapabilities::PRESENT_PIXELS));
+        assert!(caps.contains(PlatformCapabilities::MULTI_WINDOW));
+        assert!(caps.contains(PlatformCapabilities::WINDOW_DECOR));
+        assert!(caps.contains(PlatformCapabilities::MOUSE_POINTER));
     }
 
     #[test]

@@ -1076,6 +1076,12 @@ pub struct AddonState {
     pub pan: (f32, f32),
     /// Stage frame alignment (`TopLeft` / `Center` / `Stretch`).
     pub alignment: AlignmentOption,
+    /// Optional OS dynamic accent color override (e.g. Android Material You seed RGBA8).
+    pub dynamic_accent: Option<[u8; 4]>,
+    /// OS reduced-motion preference (`EI-05`).
+    pub reduced_motion: bool,
+    /// Optional OS glass-opacity override (`0.0..=1.0`); `None` keeps `AdaptiveEnvironment` default.
+    pub glass_opacity: Option<f32>,
 }
 
 impl Default for AddonState {
@@ -1091,6 +1097,9 @@ impl Default for AddonState {
             zoom: 1.0,
             pan: (0.0, 0.0),
             alignment: AlignmentOption::Center,
+            dynamic_accent: None,
+            reduced_motion: false,
+            glass_opacity: None,
         }
     }
 }
@@ -1151,6 +1160,43 @@ impl AddonState {
         ];
         for addon in addons {
             addon.apply(&mut env, &mut theme, &mut overlay);
+        }
+        if let Some(accent) = self.dynamic_accent
+            && theme.control_skin != ControlSkinSpec::HighContrast
+        {
+            // Keep theme tokens opaque (`theme.rs::opaque_tokens`) and preserve readable contrast.
+            let opaque_accent = [accent[0], accent[1], accent[2], 255];
+            let white = [255, 255, 255, 255];
+            let black = [0, 0, 0, 255];
+            let on_accent = if forma_kernel::contrast_ratio(white, opaque_accent)
+                >= forma_kernel::contrast_ratio(black, opaque_accent)
+            {
+                white
+            } else {
+                black
+            };
+            theme.tokens.colors.accent = opaque_accent;
+            theme.tokens.colors.on_accent = on_accent;
+            theme.tokens.colors.focus_ring = opaque_accent;
+            theme.focus_style.color = opaque_accent;
+        }
+        env.reduced_motion = self.reduced_motion;
+        if let Some(opacity) = self.glass_opacity
+            && opacity.is_finite()
+            && (0.0..=1.0).contains(&opacity)
+        {
+            env.glass_opacity = opacity;
+        }
+        if self.reduced_motion {
+            theme.tokens.motion.standard_ms = 0;
+            theme.tokens.motion.emphasized_ms = 0;
+            // Match `Theme::for_environment`: zero stiffness snaps spatial motion directly to 1.0.
+            let zero_spatial = forma_design::motion::SpringSpec::from_milli(1000, 0);
+            theme.tokens.physics.spatial = forma_design::motion::Springs {
+                fast: zero_spatial,
+                default: zero_spatial,
+                slow: zero_spatial,
+            };
         }
         (env, theme, overlay)
     }

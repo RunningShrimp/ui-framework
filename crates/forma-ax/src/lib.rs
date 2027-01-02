@@ -42,14 +42,14 @@ pub use governance::{
     params_digest,
 };
 pub use journal::{
-    AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
-    SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
+    AuditJournal, DevReloadAuditMeta, GENESIS_HASH, JournalLine, JournalRecord, JournalReport,
+    RETENTION_SEGMENTS, SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
 #[cfg(unix)]
 pub use live::validate_unix_socket_mode;
 pub use live::{
-    LiveAxBridge, LiveAxConfig, MAX_RELOAD_FUIC_BASE64_CHARS, MAX_RELOAD_FUIC_BYTES,
-    SSE_MIN_INTERVAL_NS, SemanticsEvent, dispatch_fuic_reload_rpc,
+    DevReloadPolicy, LiveAxBridge, LiveAxConfig, MAX_RELOAD_FUIC_BASE64_CHARS,
+    MAX_RELOAD_FUIC_BYTES, SSE_MIN_INTERVAL_NS, SemanticsEvent, dispatch_fuic_reload_rpc,
 };
 pub use server::{
     AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec, AxServer, UiResourceSpec,

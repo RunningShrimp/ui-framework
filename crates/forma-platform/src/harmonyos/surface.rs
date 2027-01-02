@@ -22,9 +22,10 @@ use crate::harmonyos::framebuffer::{HarmonyFormFactor, NativeRegionRect, sanitiz
 use crate::harmonyos::ime_a11y::{
     OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, ohos_semantic_to_ax_action,
 };
-use crate::harmonyos::keymap::map_harmonyos_key;
+use crate::harmonyos::keymap::map_harmonyos_key_full;
 use crate::harmonyos::stage::{
-    HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosPresentPath,
+    HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosAxisEvent, OhosHoverEvent,
+    OhosInputQueue, OhosPresentPath, OhosTouchPoint,
 };
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
@@ -130,10 +131,15 @@ pub struct HarmonyosSurface {
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
     pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
+    pending_extended_keys: Vec<forma_runtime::ExtendedEngineInput>,
+    input_queue: OhosInputQueue,
     ax_bridge: OhosAccessibilityBridge,
     pending_a11y_actions: VecDeque<(u64, AxAction)>,
+    registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     clipboard_bridge:
         crate::common::stub::BridgeSlot<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>,
+    permission_bridge: crate::common::stub::BridgeSlot<dyn crate::shell::OsPermissionBridge>,
+    pending_shell_events: VecDeque<crate::shell::ShellEvent>,
     #[cfg(test)]
     vulkan_probe_override: Option<VulkanProbeFn>,
     #[cfg(test)]
@@ -175,9 +181,14 @@ impl HarmonyosSurface {
             pending_pointer_buttons: Vec::new(),
             pending_key_modifiers: Vec::new(),
             pending_wheel_2d: Vec::new(),
+            pending_extended_keys: Vec::new(),
+            input_queue: OhosInputQueue::new(),
             ax_bridge: OhosAccessibilityBridge::new(),
             pending_a11y_actions: VecDeque::new(),
+            registered_fonts: BTreeMap::new(),
             clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+            permission_bridge: crate::common::stub::BridgeSlot::default(),
+            pending_shell_events: VecDeque::new(),
             #[cfg(test)]
             vulkan_probe_override: None,
             #[cfg(test)]
@@ -201,6 +212,14 @@ impl HarmonyosSurface {
             return true;
         }
         ffi::vulkan_scene_direct_ready()
+    }
+
+    /// Install or clear an optional ArkTS/host permission callback bridge (`SPEC-V6-04-R6`).
+    pub fn set_permission_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::shell::OsPermissionBridge>>,
+    ) {
+        self.permission_bridge.set(bridge);
     }
 
     /// 返回当前设备形态。
@@ -283,7 +302,11 @@ impl HarmonyosSurface {
 
     /// 挂接 `OH_ArkUI_SurfaceHolder` 宿主传入的安全不透明 `OHNativeWindow` 句柄。
     pub fn attach_window(&mut self, window: OpaqueWindowHandle) -> Result<(), FormaError> {
-        self.pending_window = Some(window);
+        if let Some(prev) = self.pending_window.replace(window)
+            && prev != window
+        {
+            ffi::evict_vulkan_window_backend(prev);
+        }
         Ok(())
     }
 
@@ -329,9 +352,26 @@ impl HarmonyosSurface {
 
     /// 宿主投递 KeyCode:未知键返回 `None` 并安全忽略(严禁误发 `Escape`)。
     pub fn push_key_code(&mut self, id: WindowId, key_code: i32, shift: bool) {
-        if let Some(key) = map_harmonyos_key(key_code) {
-            self.core
-                .push_native(NativeEvent::KeyPressed { id, key, shift });
+        if let Some(mapping) = map_harmonyos_key_full(key_code) {
+            let modifiers = if shift {
+                KeyModifiers::from_bits(KeyModifiers::SHIFT)
+            } else {
+                KeyModifiers::default()
+            };
+            push_bounded(
+                &mut self.pending_extended_keys,
+                forma_runtime::ExtendedEngineInput::Key {
+                    key: mapping.key.map(NativeKey::to_kernel),
+                    key_name: Some(mapping.key_name),
+                    modifiers,
+                    pressed: true,
+                    source: forma_kernel::InputSource::Human,
+                },
+            );
+            if let Some(key) = mapping.key {
+                self.core
+                    .push_native(NativeEvent::KeyPressed { id, key, shift });
+            }
         }
     }
 
@@ -345,12 +385,25 @@ impl HarmonyosSurface {
         modifiers: KeyModifiers,
         pressed: bool,
     ) {
-        let key = map_harmonyos_key(key_code);
+        let mapping = map_harmonyos_key_full(key_code);
+        let key = mapping.as_ref().and_then(|m| m.key);
         self.last_modifiers = modifiers;
         push_bounded(
             &mut self.pending_key_modifiers,
             (id, key, modifiers, pressed),
         );
+        if let Some(mapped) = mapping {
+            push_bounded(
+                &mut self.pending_extended_keys,
+                forma_runtime::ExtendedEngineInput::Key {
+                    key: mapped.key.map(NativeKey::to_kernel),
+                    key_name: Some(mapped.key_name),
+                    modifiers,
+                    pressed,
+                    source: forma_kernel::InputSource::Human,
+                },
+            );
+        }
         if let Some(key) = key {
             let shift = modifiers.contains(KeyModifiers::SHIFT);
             let event = if pressed {
@@ -424,14 +477,122 @@ impl HarmonyosSurface {
         pressed: bool,
         modifiers: forma_kernel::Modifiers,
     ) {
-        if let Some(key) = map_harmonyos_key(key_code) {
-            self.core.push_native(NativeEvent::Key {
+        if let Some(mapping) = map_harmonyos_key_full(key_code) {
+            push_bounded(
+                &mut self.pending_extended_keys,
+                forma_runtime::ExtendedEngineInput::Key {
+                    key: mapping.key.map(NativeKey::to_kernel),
+                    key_name: Some(mapping.key_name),
+                    modifiers: modifiers.into(),
+                    pressed,
+                    source: forma_kernel::InputSource::Human,
+                },
+            );
+            if let Some(key) = mapping.key {
+                self.core.push_native(NativeEvent::Key {
+                    id,
+                    key,
+                    pressed,
+                    modifiers,
+                });
+            }
+        }
+    }
+
+    /// 宿主投递多指触控批次（保留各触点 `pointer_id` 与压感 `pressure`，`SPEC-V6-03-R2`）。
+    ///
+    /// # Errors
+    /// 批次为空、超出 `MAX_TOUCH_POINTS`、含非有限分量或非法 `kind` 时返回 [`FormaError::InvalidOperation`]。
+    pub fn push_touch_batch(
+        &mut self,
+        id: WindowId,
+        points: &[OhosTouchPoint],
+    ) -> Result<(), FormaError> {
+        let clean = self.input_queue.push_touch_batch(id.0, points)?;
+        let modifiers = forma_kernel::Modifiers {
+            shift: self.last_modifiers.contains(KeyModifiers::SHIFT),
+            ctrl: self.last_modifiers.contains(KeyModifiers::CTRL),
+            alt: self.last_modifiers.contains(KeyModifiers::ALT),
+            meta: self.last_modifiers.contains(KeyModifiers::META),
+        };
+        for pt in clean {
+            let event_type = match pt.kind {
+                0 => forma_kernel::EventType::PointerDown,
+                1 => forma_kernel::EventType::PointerMove,
+                2 => forma_kernel::EventType::PointerUp,
+                _ => {
+                    self.core.push_native(NativeEvent::PointerCancel {
+                        id,
+                        pointer_id: pt.pointer_id,
+                    });
+                    continue;
+                }
+            };
+            self.core.push_native(NativeEvent::Pointer {
                 id,
-                key,
-                pressed,
+                event_type,
+                sample: forma_kernel::PointerSample {
+                    pointer_id: pt.pointer_id,
+                    kind: forma_kernel::PointerKind::Touch,
+                    button: (pt.kind != 1).then_some(forma_kernel::MouseButton::Primary),
+                    buttons_mask: u16::from(pt.kind == 0 || pt.kind == 1),
+                    x: pt.x,
+                    y: pt.y,
+                    pressure: pt.pressure,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                },
                 modifiers,
             });
         }
+        Ok(())
+    }
+
+    /// 宿主投递双轴滚动/触控板 Axis 事件(`SPEC-V6-03-R2`)。非有限分量直接丢弃。
+    pub fn push_axis(&mut self, id: WindowId, delta_x: f32, delta_y: f32) {
+        if self.input_queue.push_axis(id.0, delta_x, delta_y) {
+            self.push_wheel_2d(id, 0.0, 0.0, delta_x, delta_y);
+        }
+    }
+
+    /// 宿主投递悬停状态变化事件(`SPEC-V6-03-R2`)。非有限坐标直接丢弃。
+    pub fn push_hover(&mut self, id: WindowId, is_hover: bool, x: f32, y: f32) {
+        if self.input_queue.push_hover(id.0, is_hover, x, y) && is_hover {
+            self.push_pointer_moved(id, x, y);
+        }
+    }
+
+    /// 取走累积的多指触控批次。
+    pub fn take_touch_batches(&mut self) -> Vec<(WindowId, Vec<OhosTouchPoint>)> {
+        self.input_queue
+            .take_touch_batches()
+            .into_iter()
+            .map(|(w, pts)| (WindowId(w), pts))
+            .collect()
+    }
+
+    /// 取走累积的双轴 Axis 事件。
+    pub fn take_axis_events(&mut self) -> Vec<(WindowId, OhosAxisEvent)> {
+        self.input_queue
+            .take_axis_events()
+            .into_iter()
+            .map(|(w, ev)| (WindowId(w), ev))
+            .collect()
+    }
+
+    /// 取走累积的悬停 Hover 事件。
+    pub fn take_hover_events(&mut self) -> Vec<(WindowId, OhosHoverEvent)> {
+        self.input_queue
+            .take_hover_events()
+            .into_iter()
+            .map(|(w, ev)| (WindowId(w), ev))
+            .collect()
+    }
+
+    /// 取走累积的携带 `key_name` 的扩展键盘事件。
+    pub fn take_extended_key_events(&mut self) -> Vec<forma_runtime::ExtendedEngineInput> {
+        std::mem::take(&mut self.pending_extended_keys)
     }
 
     /// 宿主投递带按键身份的鼠标/指针事件(`Primary`/`Secondary`/`Middle`/`Back`/`Forward`)。
@@ -732,13 +893,59 @@ impl HarmonyosSurface {
     }
 }
 
+impl Drop for HarmonyosSurface {
+    fn drop(&mut self) {
+        // Evict cached `wgpu::Surface` swapchains before the host destroys native windows.
+        for (_, entry) in self.core.iter_mut() {
+            if entry.open {
+                entry.open = false;
+                ffi::evict_vulkan_window_backend(entry.handle);
+            }
+        }
+        if let Some(pending) = self.pending_window.take() {
+            ffi::evict_vulkan_window_backend(pending);
+        }
+    }
+}
+
 impl Default for HarmonyosSurface {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl crate::shell::OsShell for HarmonyosSurface {}
+impl crate::shell::OsShell for HarmonyosSurface {
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        let label = match self.form_factor {
+            HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+            HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+        };
+        crate::shell::query_permission_via_bridge(self.permission_bridge.as_deref(), label, kind)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        let label = match self.form_factor {
+            HarmonyFormFactor::Pc2In1 => "HarmonyOS PC",
+            HarmonyFormFactor::Mobile => "HarmonyOS Mobile",
+        };
+        crate::shell::request_permission_via_bridge(self.permission_bridge.as_deref(), label, kind)
+    }
+
+    /// Forwarded from `UIAbility.onNewWant` / `want.uri`.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.pending_shell_events.drain(..).collect()
+    }
+}
 
 impl Surface for HarmonyosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
@@ -780,7 +987,8 @@ impl Surface for HarmonyosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if self.core.close_window_checked(id, "鸿蒙")?.is_some() {
+        if let Some(entry) = self.core.close_window_checked(id, "鸿蒙")? {
+            ffi::evict_vulkan_window_backend(entry.handle);
             if let Some(mut adapter) = self.adapters.remove(&id.0) {
                 adapter.on_surface_destroyed();
             }
@@ -837,6 +1045,21 @@ impl PresentTarget for HarmonyosSurface {
         saw_open && all_vulkan
     }
 
+    fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        crate::harmonyos::stage::validate_ohos_font_registration(font_id, &bytes)?;
+        for (_, entry) in self.core.iter_mut() {
+            if entry.open {
+                ffi::register_vulkan_window_font(entry.handle, font_id, &bytes)?;
+            }
+        }
+        self.registered_fonts.insert(font_id, bytes);
+        Ok(())
+    }
+
     fn present_frame(
         &mut self,
         window: WindowId,
@@ -847,6 +1070,7 @@ impl PresentTarget for HarmonyosSurface {
         let probe_override = self.vulkan_probe_override.as_ref();
         #[cfg(test)]
         let present_override = self.scene_direct_override.as_ref();
+        let registered_fonts = &self.registered_fonts;
         let adapter =
             self.adapters
                 .get_mut(&window.0)
@@ -887,6 +1111,7 @@ impl PresentTarget for HarmonyosSurface {
                         decision,
                         (phys_w, phys_h),
                         scale_factor,
+                        registered_fonts,
                     )
                 };
                 return adapter.dispatch_scene_direct_with(
@@ -905,6 +1130,7 @@ impl PresentTarget for HarmonyosSurface {
         {
             adapter.fallback_to_cpu(err.to_string());
         }
+        ffi::evict_vulkan_window_backend(native_window);
         let (plan_damage, clamped) = sanitize_damage_pair(&damage, pixels.width, pixels.height);
         let decision = adapter.plan_present((pixels.width, pixels.height), &plan_damage);
         let flush_damage = match decision {
@@ -994,12 +1220,16 @@ mod tests {
         assert_eq!(
             pc.capabilities(),
             PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::SAFE_AREA
                 | PlatformCapabilities::MULTI_WINDOW
                 | PlatformCapabilities::WINDOW_DECOR
                 | PlatformCapabilities::MOUSE_POINTER
-                | PlatformCapabilities::UDMF_DRAG_DROP
         );
-        assert!(!pc.capabilities().contains(PlatformCapabilities::SAFE_AREA));
+        assert!(pc.capabilities().contains(PlatformCapabilities::SAFE_AREA));
+        assert!(
+            !pc.capabilities()
+                .contains(PlatformCapabilities::UDMF_DRAG_DROP)
+        );
     }
 
     #[test]
@@ -1035,6 +1265,42 @@ mod tests {
     #[test]
     fn harmonyos_surface_lifecycle_hide_skip_and_close_idempotent() {
         let mut surface = HarmonyosSurface::new();
+        #[cfg(feature = "gpu")]
+        surface.set_vulkan_hooks(
+            Some(Arc::new(|_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "dummy handle in unit test".to_owned(),
+                })
+            })),
+            None,
+        );
+        let minimal_sfnt: Arc<[u8]> =
+            Arc::from(*b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert!(matches!(
+            surface.register_font_bytes(0, Arc::clone(&minimal_sfnt)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.register_font_bytes(1, Arc::from([])),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.register_font_bytes(1, Arc::from([1u8, 2, 3, 4])),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.register_font_bytes(
+                1,
+                Arc::from(*b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(
+            surface.registered_fonts.is_empty(),
+            "rejected font bytes must not mutate registered_fonts"
+        );
+        surface.register_font_bytes(1, minimal_sfnt).unwrap();
+        assert_eq!(surface.registered_fonts.len(), 1);
         surface.attach_window(dummy_window()).unwrap();
         let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
         assert!(matches!(
@@ -1455,7 +1721,7 @@ mod tests {
     #[test]
     fn harmonyos_mobile_and_pc_deny_cursor_honestly() {
         let mut mobile = HarmonyosSurface::new();
-        let mut pc = HarmonyosSurface::with_form_factor(OhosFormFactor::Pc2In1);
+        let mut pc = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
         for surface in [&mut mobile, &mut pc] {
             assert!(
                 !surface
@@ -1481,8 +1747,11 @@ mod tests {
         }
     }
 
+    /// Verifies only the `HarmonySurfaceAdapter` dispatch/fallback contract with mock closures.
+    ///
+    /// Does NOT exercise real hardware `VK_OHOS_surface` swapchain presentation (`FG-16`).
     #[test]
-    fn harmonyos_surface_scene_direct_ok_with_injected_vulkan_hook() {
+    fn harmonyos_surface_scene_direct_dispatch_contract_with_mock_hook() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let probe_calls = Arc::new(AtomicUsize::new(0));
@@ -1664,5 +1933,107 @@ mod tests {
         let _ = surface.poll();
         let ts = surface.last_vsync_ns();
         assert!(ts.is_none_or(|v| v > 0));
+    }
+
+    #[test]
+    fn harmonyos_surface_multi_touch_axis_hover_and_image_clipboard() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, ImageBuffer};
+
+        struct Bridge(Mutex<ClipboardPayload>);
+        impl crate::harmonyos::pc_ffi::OhosClipboardBridge for Bridge {
+            fn read_payload(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_payload(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+        }
+
+        let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+        let id = WindowId(7);
+        let pts = [
+            OhosTouchPoint {
+                pointer_id: 1,
+                x: 12.0,
+                y: 24.0,
+                pressure: 1.4,
+                kind: 0,
+            },
+            OhosTouchPoint {
+                pointer_id: 5,
+                x: 60.0,
+                y: 80.0,
+                pressure: -0.2,
+                kind: 1,
+            },
+        ];
+        surface.push_touch_batch(id, &pts).unwrap();
+        let batches = surface.take_touch_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].1[0].pointer_id, 1);
+        assert_eq!(batches[0].1[0].pressure, 1.0);
+        assert_eq!(batches[0].1[1].pointer_id, 5);
+        assert_eq!(batches[0].1[1].pressure, 0.0);
+
+        surface.push_axis(id, 4.0, -8.0);
+        assert_eq!(
+            surface.take_axis_events(),
+            vec![(
+                id,
+                OhosAxisEvent {
+                    delta_x: 4.0,
+                    delta_y: -8.0
+                }
+            )]
+        );
+        surface.push_hover(id, true, 30.0, 40.0);
+        assert_eq!(
+            surface.take_hover_events(),
+            vec![(
+                id,
+                OhosHoverEvent {
+                    is_hover: true,
+                    x: 30.0,
+                    y: 40.0
+                }
+            )]
+        );
+
+        surface.push_key_code(id, crate::harmonyos::keymap::KEYCODE_A, false);
+        let ext_keys = surface.take_extended_key_events();
+        assert_eq!(ext_keys.len(), 1);
+        assert!(matches!(
+            &ext_keys[0],
+            forma_runtime::ExtendedEngineInput::Key {
+                key: None,
+                key_name: Some(name),
+                ..
+            } if name == "a"
+        ));
+
+        surface.set_clipboard_bridge(Some(Arc::new(Bridge(Mutex::new(
+            ClipboardPayload::default(),
+        )))));
+        let image = ImageBuffer::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        surface
+            .write_clipboard_payload(&ClipboardPayload {
+                image_rgba: Some(image.clone()),
+                ..ClipboardPayload::default()
+            })
+            .unwrap();
+        assert_eq!(
+            surface.read_clipboard_payload().unwrap().image_rgba,
+            Some(image)
+        );
     }
 }

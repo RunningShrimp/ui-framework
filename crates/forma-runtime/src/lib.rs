@@ -42,7 +42,7 @@ pub use command::{
 };
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeCapabilityStatus, ComputeEvent,
-    ComputePool, JobHandle, JobId, JobStatus, TaskPriority, WebComputeCapabilities,
+    ComputePool, JobHandle, JobId, JobStatus, TaskPriority, WaitMode, WebComputeCapabilities,
     WorkerComputePool, WorkerTaskRequest, WorkerTaskResponse, WorkerTransport,
     check_shared_memory_ready,
 };

@@ -3,8 +3,8 @@
 //! Replaces unbounded font/image caches and full-pool blur texture wipes with
 //! deterministic per-entry LRU eviction and zero-loop oversized-entry rejection.
 
-use core::hash::Hash;
-use std::collections::HashMap;
+use core::hash::{Hash, Hasher};
+use std::collections::hash_map::DefaultHasher;
 use std::sync::Arc;
 
 /// Default byte budget for per-backend font caches (`32 MiB`).
@@ -58,10 +58,21 @@ struct LruNode<K, V> {
     next: Option<usize>,
 }
 
+#[inline(never)]
+fn lower_bound_hash(buckets: &[(u64, usize)], h: u64) -> usize {
+    buckets.partition_point(|&(bh, _)| bh < h)
+}
+
+fn key_hash<K: Hash + ?Sized>(key: &K) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Byte-budgeted O(1) LRU cache with safe oversized-entry rejection (`SPEC-V4-03-R5`).
 #[derive(Debug)]
 pub struct ByteBudgetLru<K, V> {
-    map: HashMap<Arc<K>, usize>,
+    buckets: Vec<(u64, usize)>,
     nodes: Vec<Option<LruNode<K, V>>>,
     free: Vec<usize>,
     head: Option<usize>, // LRU (oldest)
@@ -75,13 +86,46 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
     #[must_use]
     pub fn new(budget_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            buckets: Vec::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
             tail: None,
             bytes_used: 0,
             budget_bytes,
+        }
+    }
+
+    fn find_bucket_pos(&self, key: &K, h: u64) -> Option<(usize, usize)> {
+        let mut pos = lower_bound_hash(&self.buckets, h);
+        while let Some(&(bh, slot)) = self.buckets.get(pos) {
+            if bh != h {
+                break;
+            }
+            if self
+                .nodes
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|n| &*n.key == key)
+            {
+                return Some((pos, slot));
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    fn remove_bucket_slot(&mut self, h: u64, target_slot: usize) {
+        let mut pos = lower_bound_hash(&self.buckets, h);
+        while let Some(&(bh, slot)) = self.buckets.get(pos) {
+            if bh != h {
+                break;
+            }
+            if slot == target_slot {
+                self.buckets.remove(pos);
+                return;
+            }
+            pos += 1;
         }
     }
 
@@ -93,7 +137,8 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
             let _ = self.remove(&key);
             return false;
         }
-        if let Some(&idx) = self.map.get(&key) {
+        let h = key_hash(&key);
+        if let Some((_, idx)) = self.find_bucket_pos(&key, h) {
             self.move_to_tail(idx);
             let old_bytes = match self.nodes.get_mut(idx).and_then(Option::as_mut) {
                 Some(node) => {
@@ -152,7 +197,8 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
             self.head = Some(idx);
         }
         self.tail = Some(idx);
-        self.map.insert(key_arc, idx);
+        let ins = lower_bound_hash(&self.buckets, h);
+        self.buckets.insert(ins, (h, idx));
         self.bytes_used = self.bytes_used.saturating_add(bytes);
         true
     }
@@ -160,7 +206,8 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
     /// Lookup `key` and promote it to MRU (`tail`) on hit.
     /// Elided borrow tied to `&mut self` (no explicit `<'a>` lifetime parameter).
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        let idx = self.map.get(key).copied()?;
+        let h = key_hash(key);
+        let (_, idx) = self.find_bucket_pos(key, h)?;
         self.move_to_tail(idx);
         self.nodes.get(idx)?.as_ref().map(|node| &node.value)
     }
@@ -168,13 +215,16 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
     /// Non-mutating lookup without promoting recency.
     #[must_use]
     pub fn peek(&self, key: &K) -> Option<&V> {
-        let idx = self.map.get(key).copied()?;
+        let h = key_hash(key);
+        let (_, idx) = self.find_bucket_pos(key, h)?;
         self.nodes.get(idx)?.as_ref().map(|node| &node.value)
     }
 
     /// Remove `key` if present, releasing its slot to `free` and subtracting its bytes.
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let idx = self.map.remove(key)?;
+        let h = key_hash(key);
+        let (pos, idx) = self.find_bucket_pos(key, h)?;
+        self.buckets.remove(pos);
         let node = self.nodes.get_mut(idx)?.take()?;
         self.unlink_neighbors(node.prev, node.next, idx);
         self.bytes_used = self.bytes_used.saturating_sub(node.bytes);
@@ -184,7 +234,7 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
 
     /// Drop all entries and reset `bytes_used` to `0`.
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.buckets.clear();
         self.nodes.clear();
         self.free.clear();
         self.head = None;
@@ -207,13 +257,13 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
     /// Number of resident entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.buckets.len()
     }
 
     /// Whether the cache holds zero entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.buckets.is_empty()
     }
 
     /// Visit every cached key/value pair without returning a borrowed iterator.
@@ -233,7 +283,8 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
             self.tail = None;
             return false;
         };
-        self.map.remove(&node.key);
+        let h = key_hash(&*node.key);
+        self.remove_bucket_slot(h, head_idx);
         self.bytes_used = self.bytes_used.saturating_sub(node.bytes);
         self.unlink_neighbors(node.prev, node.next, head_idx);
         self.free.push(head_idx);

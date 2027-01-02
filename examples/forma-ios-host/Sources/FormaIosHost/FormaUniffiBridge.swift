@@ -4,9 +4,9 @@ import Foundation
 /// Host-side bridge wrapping live `FormaSession` and `FormaIosSurfaceBridge` UniFFI objects.
 ///
 /// All conversions stay owned, total, and free of force-unwraps or raw pointers. Live text
-/// geometry snapshots populate caret and selection rectangles from Rust and leave `glyphRects`
-/// empty; accordingly, `UITextInput.characterRange(at:)` returns `nil` on live snapshots until
-/// per-glyph bounds are exported over UniFFI.
+/// geometry snapshots populate caret and selection rectangles from Rust; when `glyphRects` is
+/// empty, `characterUtf16Range(nodeId:text:x:y:)` queries Rust's live `closestTextByteOffset`
+/// guarded by the node's world rect.
 public final class FormaUniffiBridge: Sendable {
     public let session: FormaSession
     public let iosSurface: FormaIosSurfaceBridge
@@ -47,6 +47,15 @@ public final class FormaUniffiBridge: Sendable {
         try session.setFoldPosture(posture: posture)
     }
 
+    /// Forwards dark mode, high contrast, and reduced-motion flags into the live Rust session.
+    public func setAppearance(environment: FormaEnvironmentState) throws {
+        try session.setAppearance(
+            colorScheme: environment.isDark ? .dark : .light,
+            contrastMode: environment.highContrast ? .high : .standard,
+            reducedMotion: environment.reduceMotion
+        )
+    }
+
     /// Queries the nearest UTF-16 offset in `text` for a world-space point `(x, y)`.
     public func closestUtf16Offset(
         nodeId: UInt64,
@@ -60,6 +69,26 @@ public final class FormaUniffiBridge: Sendable {
             return nil
         }
         return FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: byteOffset, in: text)
+    }
+
+    /// Queries the live character UTF-16 range at `(x, y)` guarded by the node's world bounds.
+    public func characterUtf16Range(
+        nodeId: UInt64,
+        text: String,
+        x: Float,
+        y: Float
+    ) throws -> NSRange? {
+        guard x.isFinite, y.isFinite, !text.isEmpty else { return nil }
+        guard let rect = try session.nodeWorldRect(nodeId: nodeId), rect.width > 0, rect.height > 0 else {
+            return nil
+        }
+        guard x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height else {
+            return nil
+        }
+        guard let offset = try closestUtf16Offset(nodeId: nodeId, text: text, x: x, y: y) else {
+            return nil
+        }
+        return FormaTextGeometrySnapshot.characterUtf16Range(atUtf16Offset: offset, in: text)
     }
 
     /// Pulls the latest AX tree and focused text geometry snapshot into `registry`.
@@ -115,6 +144,29 @@ public final class FormaUniffiBridge: Sendable {
             _ = try session.dispatchAxAction(nodeId: item.nodeId, action: item.action)
         }
         return actions.count
+    }
+
+    /// Maps a VoiceOver custom action name to a Rust `FfiAxAction` and dispatches it via
+    /// `iosSurface` (on iOS) or `session` (on host). Returns `false` for unmapped action names
+    /// or when Rust rejects the action.
+    @discardableResult
+    public func dispatchCustomAction(nodeId: UInt64, actionName: String) throws -> Bool {
+        let semanticAction: FfiAxAction
+        switch actionName.lowercased() {
+        case "focus":
+            semanticAction = .focus
+        case "press", "activate":
+            semanticAction = .press
+        default:
+            return false
+        }
+        if (try? iosSurface.platformSupported()) == true {
+            return (try? iosSurface.pushSemanticAction(
+                nodeId: nodeId,
+                action: semanticAction
+            )) != nil
+        }
+        return try session.dispatchAxAction(nodeId: nodeId, action: semanticAction)
     }
 
     /// Converts an `FfiTextGeometrySnapshot` into the host-neutral snapshot type.

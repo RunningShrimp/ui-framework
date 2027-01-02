@@ -791,4 +791,60 @@ mod tests {
         );
         assert_eq!(calls[2].0, "unmount:0");
     }
+
+    #[test]
+    fn node_content_hooks_reject_null_handle_cleanly() {
+        let bridge = std::sync::Arc::new(RecordingOhosBridge::default());
+        let slot = sample_slot(9, 10);
+        let pc_geom = resolve_ohos_pc_geometry(&slot, 7);
+        let mobile_geom =
+            resolve_ohos_mobile_geometry(&slot, 400.0, 800.0, HarmonySafeInsets::default());
+
+        let mut pc = OhosPcHybridSurfaceHost::new(7);
+        assert!(matches!(
+            pc.attach_node_content(0, bridge.clone()),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(!pc.node_content_attached());
+        pc.set_content_handle(0);
+        assert!(matches!(
+            pc.mount(&slot),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(pc.geometry_for(slot.view_id), None);
+
+        let mut mobile =
+            OhosMobileHybridSurfaceHost::new(400.0, 800.0, HarmonySafeInsets::default());
+        assert!(matches!(
+            mobile.attach_node_content(0, bridge.clone()),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(!mobile.node_content_attached());
+        assert!(matches!(
+            mobile.mount(&slot),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(mobile.geometry_for(slot.view_id), None);
+
+        // Even with a bridge passed directly, null content_handle=0 must fail before invoking hooks.
+        assert!(matches!(
+            dispatch_mount(EXT_PC, 0, Some(bridge.as_ref()), slot.view_id, &pc_geom),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            dispatch_sync(
+                EXT_MOBILE,
+                0,
+                Some(bridge.as_ref()),
+                slot.view_id,
+                &mobile_geom
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            dispatch_unmount(EXT_PC, 0, Some(bridge.as_ref()), 7, slot.view_id),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(bridge.calls.lock().unwrap().is_empty());
+    }
 }

@@ -33,6 +33,7 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("WebKit", .when(platforms: [.iOS])),
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
+                .linkedFramework("Carbon", .when(platforms: [.macOS])),
             ]
         ),
         .testTarget(

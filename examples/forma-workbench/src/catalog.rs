@@ -61,6 +61,16 @@ pub trait UseCaseCatalog {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+fn wb_text(_s: &str) -> String {
+    String::new()
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+fn wb_text(s: &str) -> String {
+    String::from(s)
+}
+
 /// Built-in catalog of 25 interactive stories spanning Forma-Rust and Forma-TS.
 #[derive(Clone, Debug)]
 pub struct DefaultCatalog {
@@ -92,7 +102,7 @@ impl DefaultCatalog {
                     String::from("intent"),
                 ],
                 frontend: FrontendKind::Rust,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "Element::row(10.0)\n  .push(Button::new(label).variant(TriggerIntent::Primary))\n  .push(Button::new(\"Secondary\").variant(TriggerIntent::Secondary))\n  .push(Button::new(\"Delete\").destructive())",
                 ),
                 ts_script: None,
@@ -136,7 +146,7 @@ impl DefaultCatalog {
                     String::from("toggle"),
                 ],
                 frontend: FrontendKind::Rust,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "Element::column(12.0)\n  .push(Checkbox::new(\"Auto-save\").checked(checked))\n  .push(Radio::new(\"Option A\").checked(selected == 0))\n  .push(Toggle::new(\"Sync Cloud\").checked(switch_on))",
                 ),
                 ts_script: None,
@@ -171,7 +181,7 @@ impl DefaultCatalog {
                     String::from("search"),
                 ],
                 frontend: FrontendKind::Rust,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "Element::column(12.0)\n  .push(Slider::new(\"Volume\", ratio).width(240.0))\n  .push(Input::new(\"Display Name\", value))\n  .push(SearchInput::new(\"Filter\", query))",
                 ),
                 ts_script: None,
@@ -207,7 +217,7 @@ impl DefaultCatalog {
                     String::from("hierarchy"),
                 ],
                 frontend: FrontendKind::Rust,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "Element::column(12.0)\n  .push(Tabs::new(\"Workspace Tabs\", [\"Overview\", \"Tokens\", \"Events\"], &tabs_state))\n  .push(TreeView::new(\"Package Tree\", roots))",
                 ),
                 ts_script: None,
@@ -274,7 +284,7 @@ impl DefaultCatalog {
                     String::from("signal"),
                 ],
                 frontend: FrontendKind::TypeScript,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "const app = FormaTS.defineView({\n  state: () => ({ count: 0 }),\n  render: (vm) => FormaTS.h(\"view\", { width: 420, height: 260, padding: 18, gap: 10 },\n    FormaTS.h(\"text\", { role: \"title\", text: \"Forma-TS Counter\" }),\n    FormaTS.h(\"text\", { role: \"body\", text: \"Count: \" + vm.state.count.get() }),\n    FormaTS.h(\"button\", { label: \"Increment\", name: \"Increment\" })\n  )\n});",
                 ),
                 #[cfg(feature = "ts")]
@@ -324,7 +334,7 @@ globalThis.__wb_bump = () => {
                     String::from("theme"),
                 ],
                 frontend: FrontendKind::TypeScript,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "const card = FormaTS.defineView({\n  state: () => ({ selected: false }),\n  render: (vm) => FormaTS.h(\"view\", { padding: 20, gap: 10 },\n    FormaTS.h(\"text\", { role: \"title\", text: \"Theme Card\" }),\n    FormaTS.h(\"button\", { label: vm.state.selected.get() ? \"Selected\" : \"Select\" })\n  )\n});",
                 ),
                 #[cfg(feature = "ts")]
@@ -992,7 +1002,7 @@ globalThis.__wb_toggle = () => {
                     String::from("approval"),
                 ],
                 frontend: FrontendKind::TypeScript,
-                source_snippet: String::from(
+                source_snippet: wb_text(
                     "const app = FormaTS.defineView({\n  state: () => ({ approvals: 0, risk: \"Destructive\" }),\n  render: (vm) => FormaTS.h(\"view\", { padding: 20, gap: 10 },\n    FormaTS.h(\"text\", { role: \"title\", text: \"Agent Approval Status\" }),\n    FormaTS.h(\"text\", { role: \"body\", text: \"Tier: \" + vm.state.risk.get() }),\n    FormaTS.h(\"button\", { label: \"Human Confirm (\" + vm.state.approvals.get() + \")\" })\n  )\n});",
                 ),
                 #[cfg(feature = "ts")]
@@ -1059,7 +1069,8 @@ fn title_case_id(id: &str) -> String {
             let mut chars = part.chars();
             match chars.next() {
                 Some(first) => {
-                    let mut out = first.to_uppercase().to_string();
+                    let mut out = String::with_capacity(part.len());
+                    out.push(first.to_ascii_uppercase());
                     out.push_str(chars.as_str());
                     out
                 }
@@ -1071,11 +1082,9 @@ fn title_case_id(id: &str) -> String {
 }
 
 fn entry_from_meta(meta: &ComponentMeta) -> UseCaseEntry {
-    let mut tags = vec![
-        String::from(meta.id),
-        meta.category.to_ascii_lowercase(),
-        format!("{:?}", meta.role).to_ascii_lowercase(),
-    ];
+    let mut tags = vec![String::from(meta.id), meta.category.to_ascii_lowercase()];
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+    tags.push(format!("{:?}", meta.role).to_ascii_lowercase());
     for part in meta.parts {
         tags.push(String::from(part.id));
     }
@@ -1088,7 +1097,7 @@ fn entry_from_meta(meta: &ComponentMeta) -> UseCaseEntry {
         case_name,
         tags,
         frontend: FrontendKind::Rust,
-        source_snippet: String::from(meta.snippet),
+        source_snippet: wb_text(meta.snippet),
         ts_script: None,
         knobs: meta.props.iter().map(knob_from_prop).collect(),
     }

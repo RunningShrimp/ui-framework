@@ -86,6 +86,19 @@
 | Wave 46 | [SPEC-V5-05](./v5/SPEC-V5-05-DEVICE-CI-OS-SHELL-AND-LIVE-A11Y.md) | [wave-46-device-ci-os-shell-and-live-a11y.md](../superpowers/plans/2026-12-31-wave-46-device-ci-os-shell-and-live-a11y.md) | `P1-5`：点亮 3 个 `runner-pending`、iOS `rquickjs`/goldens、OS 壳与移动剪贴板/IME/折叠屏、跨端 `live_ax_attach_e2e` | 📝 Planned |
 | Wave 47 | [SPEC-V5-06](./v5/SPEC-V5-06-WEB-GPU-EXT-TEXTURES-GOLDENS-AND-DX.md) | [wave-47-web-gpu-ext-textures-goldens-and-dx.md](../superpowers/plans/2026-12-31-wave-47-web-gpu-ext-textures-goldens-and-dx.md) | `P2-1..4`：`wasm32` `SceneDirect` GPU 光栅与 Worker、真实外部纹理绑定/`WideColor`、多 OS 金图与 RSS/`ttff_ms`、BiDi/Emoji/出站 DnD/`.fuic` 热重载 | 📝 Planned |
 
+### SDD v6（Waves 48–53）— 2026-12-31 第三轮复审整改、鸿蒙对等、壳收敛与超越路线
+
+总任务书见 [v6/TASK-CHARTER.md](./v6/TASK-CHARTER.md)，总览、波次依赖拓扑、预留 ADR 与跨波次 SSOT 矩阵见 [v6/README.md](./v6/README.md)，上游终审报告见 [FINAL_AUDIT_REPORT.md](../../.audit/FINAL_AUDIT_REPORT.md)（基线 `main` `c6825fc` / `dev` `dc62f18`，`round3_post_sdd_v5`；100% 映射 `P0-1..6`/`P1-1..6`/`P2-1..5`、`FG-01..17`、`IC-01..10`、`PG-01..14` 及全部遗留项）。
+
+| 波次 | 对应规格 | 可执行计划 | 交付范围 | 状态 |
+| --- | --- | --- | --- | --- |
+| Wave 48 | [SPEC-V6-01](./v6/SPEC-V6-01-SECURITY-CI-TRUTH-AND-SAFETY-HYGIENE.md) | [wave-48-security-ci-truth-and-safety-hygiene.md](../superpowers/plans/2026-12-31-wave-48-security-ci-truth-and-safety-hygiene.md) | `P0-2/5/6`：`dev/reload_script` 治理与 SHA-256 审计、跨平台 `dev_reload_fuic` E2E、孤儿测试入 CI、锁 `@master` SHA、去 `--allow-skip-podman`、加固 `e2e-cron.yml`、`android-e2e` 28 处 `// SAFETY:` + `arch-lint` 守卫、Wave 46 3 细项与 X11 `dlclose` | 📝 Planned |
+| Wave 49 | [SPEC-V6-02](./v6/SPEC-V6-02-GPU-WINDOW-EXT-TEXTURES-HDR-AND-WEB-PIPELINE.md) | [wave-49-gpu-window-ext-textures-hdr-and-web-pipeline.md](../superpowers/plans/2026-12-31-wave-49-gpu-window-ext-textures-hdr-and-web-pipeline.md) | `P0-1/4`, `P1-2`：`GpuWindowBackend` 外部纹理/`WideColor`/HDR 动态协商、墓碑回收、iOS EDR、Web 回退/遥测、`full_demo <= 1,228,800 B` + 归档 JSON、Rust WASM Worker + `Atomics` 环形缓冲、清 3 处闭包泄漏与图集/图片缓存 LRU | 📝 Planned |
+| Wave 50 | [SPEC-V6-03](./v6/SPEC-V6-03-HARMONYOS-PARITY-SCENEDIRECT-AND-MULTIWINDOW.md) | [wave-50-harmonyos-parity-scenedirect-and-multiwindow.md](../superpowers/plans/2026-12-31-wave-50-harmonyos-parity-scenedirect-and-multiwindow.md) | `P0-3`, `P2-5`（OHOS）：`HarmonyDesktop`/`HarmonyCapsule` 分立、多折痕/DPI/返回、收口 `UDMF_DRAG_DROP`、Axis/Hover/多点/键值/IME/A11y/可选字体、每窗口 `HostState` + `node_content_register`、`OhosNativeWindow` `wgpu` 桥、`manifest.json` 槽位与 `ADR-029` | 📝 Planned |
+| Wave 51 | [SPEC-V6-04](./v6/SPEC-V6-04-DESKTOP-MOBILE-SHELL-THEMES-AND-LIVE-A11Y.md) | [wave-51-desktop-mobile-shell-themes-and-live-a11y.md](../superpowers/plans/2026-12-31-wave-51-desktop-mobile-shell-themes-and-live-a11y.md) | `P1-3/6`：macOS `NSStatusItem`/缩放/交通灯/IME/A11y、iOS `set_appearance`/XCFramework 体积门禁、Android 动态色/多点压感 JNI、Linux `explicit_theme`/Portal `reduced-motion`/桌面 `OsShell`、`ADR-030` + Win32 `IFileOpenDialog`/DWM/TSF/活体 UIA、7 非 Web 端权限与深链契约 | 📝 Planned |
+| Wave 52 | [SPEC-V6-05](./v6/SPEC-V6-05-LAYOUT-PERF-GOLDENS-TEXT-AND-PROTOCOLS.md) | [wave-52-layout-perf-goldens-text-and-protocols.md](../superpowers/plans/2026-12-31-wave-52-layout-perf-goldens-text-and-protocols.md) | `P1-1/4/5`：`ADR-027` 常量对账、去 `StyleTable` 全克隆与全缓存清空、完整回滚快照、粘滞表头、TS 可变行高、真实 100k 基准 + `VmHWM <= 48 MiB` + 跨 OS RSS、`GlyphCacheKey`/`wasm32` BiDi/`subpixel`、Web 路由/DPI、X11/Wayland/AT-SPI2 闭环、`38/51` 原生 CI 金图与严格 manifest v2 | 📝 Planned |
+| Wave 53 | [SPEC-V6-06](./v6/SPEC-V6-06-TRANSCEND-RICH-TEXT-GRID-REMOTE-AX-AND-MULTIMODAL.md) | [wave-53-transcend-rich-text-grid-remote-ax-and-multimodal.md](../superpowers/plans/2026-12-31-wave-53-transcend-rich-text-grid-remote-ax-and-multimodal.md) | `P2-1..4`, `P2-5`（GTK4）：`ADR-025` 修订 + `OP_GRID`、实时 `ContainerQueryBox`、真多格式 `RichEditor` + 防空壳门禁、远程 `LiveAxBridge` + ARIA 反向监听、多模态压感/手势/`CADisplayLink`/内存裁剪/`cold_ttff_ms`/GPU 故障注入、L0 `forma-kernel::i18n` + 离线字体包零豆腐块、`ADR-028` 与 Round 4 复审包 | 📝 Planned |
+
 ---
 
 ## 3. 编号与措辞规范

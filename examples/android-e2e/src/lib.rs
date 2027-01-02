@@ -36,6 +36,95 @@ mod session {
     pub(crate) const MAX_PENDING_HYBRID_OPS: usize = 256;
     /// Upper bound for pending JNI clipboard / drag-drop operations drained per tick.
     pub(crate) const MAX_PENDING_CLIPBOARD_OPS: usize = 64;
+    /// Upper bound for pointers accepted in a single Android `MotionEvent` JNI batch.
+    pub(crate) const MAX_MOTION_POINTERS: usize = 32;
+    /// Upper bound for queued native input events awaiting `nativeTick` (matches `AndroidSurface`).
+    pub(crate) const MAX_PENDING_NATIVE_EVENTS: usize =
+        forma_platform::android::MAX_ANDROID_EVENT_QUEUE;
+    /// Logical dp per Android `AXIS_VSCROLL` / `AXIS_HSCROLL` wheel notch.
+    pub(crate) const ANDROID_SCROLL_STEP_DP: f32 = 48.0;
+
+    /// Append native events into `queue` while keeping `queue.len() <= max_len` (evicting oldest).
+    pub(crate) fn push_pending_events_bounded(
+        queue: &mut Vec<forma_runtime::native::NativeEvent>,
+        incoming: impl IntoIterator<Item = forma_runtime::native::NativeEvent>,
+        max_len: usize,
+    ) {
+        if max_len == 0 {
+            queue.clear();
+            return;
+        }
+        queue.extend(incoming);
+        if queue.len() > max_len {
+            let overflow = queue.len() - max_len;
+            queue.drain(..overflow);
+        }
+    }
+
+    /// Contiguous run of legacy or extended inputs preserving arrival order across event kinds.
+    #[derive(Clone, Debug)]
+    pub(crate) enum NativeInputBatch {
+        Legacy(Vec<forma_runtime::EngineInput>),
+        Extended(Vec<forma_runtime::ExtendedEngineInput>),
+    }
+
+    /// Split native events into maximal contiguous legacy/extended batches in strict arrival order.
+    #[must_use]
+    pub(crate) fn split_native_events_chronological(
+        events: &[forma_runtime::native::NativeEvent],
+    ) -> Vec<NativeInputBatch> {
+        use forma_runtime::native::{NativeEvent, extended_input_event, input_event};
+
+        let mut batches: Vec<NativeInputBatch> = Vec::new();
+        for ev in events {
+            match ev {
+                NativeEvent::Pointer { .. }
+                | NativeEvent::PointerCancel { .. }
+                | NativeEvent::Scroll { .. }
+                | NativeEvent::Key { .. } => {
+                    if let Some(ext) = extended_input_event(ev) {
+                        if let Some(NativeInputBatch::Extended(batch)) = batches.last_mut() {
+                            batch.push(ext);
+                        } else {
+                            batches.push(NativeInputBatch::Extended(vec![ext]));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(inp) = input_event(ev) {
+                        if let Some(NativeInputBatch::Legacy(batch)) = batches.last_mut() {
+                            batch.push(inp);
+                        } else {
+                            batches.push(NativeInputBatch::Legacy(vec![inp]));
+                        }
+                    }
+                }
+            }
+        }
+        batches
+    }
+
+    /// Convert world-logical `ImeCursorRect` into screen-pixel `[x, baseline, lineTop, lineBottom]`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn ime_cursor_rect_to_screen(
+        rect: forma_runtime::ImeCursorRect,
+        metrics: ViewportMetrics,
+    ) -> Option<[f32; 4]> {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.height <= 0.0
+        {
+            return None;
+        }
+        let (x, top) = metrics.logical_to_screen(rect.x, rect.y);
+        let (_, bottom) = metrics.logical_to_screen(rect.x, rect.y + rect.height);
+        let line_top = top as f32;
+        let line_bottom = bottom.max(top) as f32;
+        Some([x as f32, line_bottom, line_top, line_bottom])
+    }
 
     /// Single-pass wire escaper keeping tab-delimited JNI rows lossless and NUL-free.
     #[must_use]
@@ -489,6 +578,192 @@ mod session {
         }
     }
 
+    /// Apply drained Android environment events onto `theme_provider`, `last_dynamic_accent`, and `app`.
+    ///
+    /// Returns `Ok(true)` iff theme appearance, reduced-motion, or dynamic accent changed.
+    pub(crate) fn apply_android_env_to_app(
+        theme_provider: &mut forma_runtime::ThemeProvider,
+        last_dynamic_accent: &mut Option<[u8; 4]>,
+        app: &mut forma_workbench::WorkbenchApp,
+        events: &[forma_platform::android::AndroidEnvironmentEvent],
+    ) -> Result<bool, FormaError> {
+        use forma_platform::android::{AndroidEnvironmentEvent, apply_android_environment_events};
+
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let mut next_accent = *last_dynamic_accent;
+        for ev in events {
+            if let AndroidEnvironmentEvent::DynamicAccentChanged([r, g, b, _]) = *ev {
+                next_accent = Some([r, g, b, 255]);
+            }
+        }
+        let accent_changed = next_accent != *last_dynamic_accent;
+        *last_dynamic_accent = next_accent;
+        let appearance_changed = apply_android_environment_events(theme_provider, events);
+        if !appearance_changed && !accent_changed {
+            return Ok(false);
+        }
+        let appearance = theme_provider.appearance();
+        app.apply_os_appearance(
+            theme_mode_from_appearance(appearance),
+            appearance.reduced_motion,
+            *last_dynamic_accent,
+        )?;
+        Ok(true)
+    }
+
+    fn android_modifiers(meta_state: i32) -> forma_kernel::Modifiers {
+        forma_kernel::Modifiers {
+            shift: (meta_state & 1) != 0,
+            alt: (meta_state & 2) != 0,
+            ctrl: (meta_state & 0x1000) != 0,
+            meta: (meta_state & 0x1_0000) != 0,
+        }
+    }
+
+    /// Translate validated Android multi-pointer JNI arrays into lossless [`forma_runtime::native::NativeEvent`]s.
+    ///
+    /// Rejects zero-length, oversized (`> MAX_MOTION_POINTERS`), or mismatched-length arrays and skips non-finite coordinates.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub(crate) fn translate_android_motion_samples(
+        window_id: forma_runtime::WindowId,
+        action: i32,
+        pointer_ids: &[i32],
+        tool_types: &[i32],
+        xs: &[f32],
+        ys: &[f32],
+        pressures: &[f32],
+        tilts: &[f32],
+        orientations: &[f32],
+        meta_state: i32,
+        metrics: ViewportMetrics,
+    ) -> Vec<forma_runtime::native::NativeEvent> {
+        use forma_kernel::{EventType, MouseButton, PointerKind, PointerSample};
+        use forma_runtime::native::NativeEvent;
+
+        let count = pointer_ids.len();
+        if count == 0
+            || count > MAX_MOTION_POINTERS
+            || tool_types.len() != count
+            || xs.len() != count
+            || ys.len() != count
+            || pressures.len() != count
+            || tilts.len() != count
+            || orientations.len() != count
+        {
+            return Vec::new();
+        }
+        let modifiers = android_modifiers(meta_state);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let pointer_id = pointer_ids[i].max(0) as u32;
+            if action == 3 {
+                out.push(NativeEvent::PointerCancel {
+                    id: window_id,
+                    pointer_id,
+                });
+                continue;
+            }
+            let (ev_type, is_hover) = match action {
+                0 => (EventType::PointerDown, false),
+                1 => (EventType::PointerMove, false),
+                2 => (EventType::PointerUp, false),
+                4 => (EventType::PointerMove, true),
+                _ => return Vec::new(),
+            };
+            let (raw_x, raw_y) = (xs[i], ys[i]);
+            if !raw_x.is_finite() || !raw_y.is_finite() {
+                continue;
+            }
+            let (x, y) = metrics.screen_to_logical(raw_x, raw_y);
+            let kind = match tool_types[i] {
+                2 | 4 => PointerKind::Pen,
+                3 => PointerKind::Mouse,
+                _ => PointerKind::Touch,
+            };
+            let tilt_deg = if tilts[i].is_finite() {
+                tilts[i].to_degrees()
+            } else {
+                0.0
+            };
+            let orient_rad = orientations[i];
+            let (sin_o, cos_o, twist) = if orient_rad.is_finite() {
+                (orient_rad.sin(), orient_rad.cos(), orient_rad.to_degrees())
+            } else {
+                (0.0, 1.0, 0.0)
+            };
+            let sample = PointerSample {
+                pointer_id,
+                kind,
+                button: if matches!(ev_type, EventType::PointerMove) || pointer_id != 0 {
+                    None
+                } else {
+                    Some(MouseButton::Primary)
+                },
+                buttons_mask: if matches!(ev_type, EventType::PointerUp) || is_hover {
+                    0
+                } else {
+                    0x01
+                },
+                x,
+                y,
+                pressure: if is_hover { 0.0 } else { pressures[i] },
+                tilt_x: tilt_deg * sin_o,
+                tilt_y: tilt_deg * cos_o,
+                twist,
+            }
+            .sanitized();
+            out.push(NativeEvent::Pointer {
+                id: window_id,
+                event_type: ev_type,
+                sample,
+                modifiers,
+            });
+        }
+        out
+    }
+
+    /// Translate Android `ACTION_SCROLL` axes into a canonical [`forma_runtime::native::NativeEvent::Scroll`].
+    ///
+    /// Negates `AXIS_VSCROLL` so `+dy` scrolls down (matching DOM `WheelEvent` / `ScrollDelta`).
+    #[must_use]
+    pub(crate) fn translate_android_scroll(
+        window_id: forma_runtime::WindowId,
+        raw_x: f32,
+        raw_y: f32,
+        hscroll: f32,
+        vscroll: f32,
+        meta_state: i32,
+        metrics: ViewportMetrics,
+    ) -> Option<forma_runtime::native::NativeEvent> {
+        use forma_kernel::{ScrollDelta, ScrollPhase};
+        use forma_runtime::native::NativeEvent;
+
+        if !raw_x.is_finite() || !raw_y.is_finite() || !hscroll.is_finite() || !vscroll.is_finite()
+        {
+            return None;
+        }
+        let dx = hscroll * ANDROID_SCROLL_STEP_DP;
+        let dy = -vscroll * ANDROID_SCROLL_STEP_DP;
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return None;
+        }
+        let (x, y) = metrics.screen_to_logical(raw_x, raw_y);
+        Some(NativeEvent::Scroll {
+            id: window_id,
+            x,
+            y,
+            delta: ScrollDelta {
+                dx,
+                dy,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: android_modifiers(meta_state),
+        })
+    }
+
     /// Rebuild `WorkbenchApp` for `hash` while preserving live surface, navigation, and OS theme.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rebuild_app_for_route(
@@ -500,6 +775,7 @@ mod session {
         prev_palette: bool,
         prev_search: &str,
         appearance: forma_runtime::ThemeAppearance,
+        last_dynamic_accent: Option<[u8; 4]>,
     ) -> Result<forma_workbench::WorkbenchApp, FormaError> {
         let mut next_app = forma_workbench::WorkbenchApp::from_router_hash(
             hash,
@@ -509,7 +785,11 @@ mod session {
         next_app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
         next_app.set_safe_area(live_safe_area)?;
         next_app.set_fold_posture(live_fold_posture)?;
-        next_app.set_theme(theme_mode_from_appearance(appearance))?;
+        next_app.apply_os_appearance(
+            theme_mode_from_appearance(appearance),
+            appearance.reduced_motion,
+            last_dynamic_accent,
+        )?;
         next_app.set_mobile_tab(prev_tab)?;
         if next_app.command_palette_open() != prev_palette {
             next_app.toggle_command_palette()?;
@@ -1308,6 +1588,7 @@ mod tests {
                 false,
                 "",
                 appearance,
+                None,
             )
             .unwrap();
             assert_eq!(app.preview().addons().theme, expected);
@@ -1474,5 +1755,411 @@ mod tests {
             validate_android_clipboard_payload(&over_4mib),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn dynamic_accent_recolors_theme_and_forwards_reduced_motion() {
+        use forma_design::Platform;
+        use forma_kernel::{ColorRole, ColorScheme, ContrastMode};
+        use forma_platform::android::AndroidEnvironmentEvent;
+        use forma_runtime::ThemeProvider;
+        use forma_workbench::WorkbenchApp;
+
+        let metrics = ViewportMetrics::from_display_and_dpr(1080, 2400, 2.625);
+        let mut app = WorkbenchApp::new_for_platform(
+            Platform::Android,
+            metrics.logical_width,
+            metrics.logical_height,
+            SafeAreaInsets::zero(),
+        )
+        .unwrap();
+        let mut provider = ThemeProvider::new(
+            Platform::Android,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        let mut last_dynamic_accent = None;
+        let accent = [0x12, 0x88, 0x44, 0xFF];
+        let events = [
+            AndroidEnvironmentEvent::DynamicAccentChanged(accent),
+            AndroidEnvironmentEvent::ReducedMotionChanged(true),
+        ];
+
+        assert!(
+            apply_android_env_to_app(&mut provider, &mut last_dynamic_accent, &mut app, &events)
+                .unwrap()
+        );
+        assert_eq!(last_dynamic_accent, Some(accent));
+        assert_eq!(app.preview().theme().tokens.colors.accent, accent);
+        assert_eq!(
+            app.preview().resolved_tokens().get(ColorRole::Accent),
+            accent
+        );
+        assert!(app.preview().env().reduced_motion);
+        assert_eq!(app.preview().theme().tokens.motion.standard_ms, 0);
+
+        // Repeated identical dynamic accent + reduced_motion must not trigger redundant rebuilds.
+        assert!(
+            !apply_android_env_to_app(&mut provider, &mut last_dynamic_accent, &mut app, &events)
+                .unwrap()
+        );
+        // Alpha-only change normalizes to opaque 255 and must not trigger a rebuild.
+        assert!(
+            !apply_android_env_to_app(
+                &mut provider,
+                &mut last_dynamic_accent,
+                &mut app,
+                &[AndroidEnvironmentEvent::DynamicAccentChanged([
+                    0x12, 0x88, 0x44, 0x40
+                ])],
+            )
+            .unwrap()
+        );
+        assert_eq!(last_dynamic_accent, Some([0x12, 0x88, 0x44, 0xFF]));
+
+        // A second dynamic accent recolors the active theme and survives route rebuilds.
+        let accent2 = [0xEE, 0xCC, 0x11, 0xFF];
+        assert!(
+            apply_android_env_to_app(
+                &mut provider,
+                &mut last_dynamic_accent,
+                &mut app,
+                &[AndroidEnvironmentEvent::DynamicAccentChanged(accent2)],
+            )
+            .unwrap()
+        );
+        assert_eq!(app.preview().theme().tokens.colors.accent, accent2);
+        // Bright yellow seed must choose dark foreground text for contrast.
+        assert_eq!(
+            app.preview().theme().tokens.colors.on_accent,
+            [0, 0, 0, 255]
+        );
+        let rebuilt = rebuild_app_for_route(
+            "#case=buttons-variants",
+            metrics,
+            SafeAreaInsets::zero(),
+            forma_kernel::FoldPosture::default(),
+            0,
+            false,
+            "",
+            provider.appearance(),
+            last_dynamic_accent,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.preview().theme().tokens.colors.accent, accent2);
+        assert!(rebuilt.preview().env().reduced_motion);
+
+        // High contrast preserves accessibility contrast skin while keeping reduced_motion active.
+        assert!(
+            apply_android_env_to_app(
+                &mut provider,
+                &mut last_dynamic_accent,
+                &mut app,
+                &[AndroidEnvironmentEvent::ContrastModeChanged(
+                    ContrastMode::High
+                )],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            app.preview().theme().control_skin,
+            forma_design::ControlSkinSpec::HighContrast
+        );
+        assert_ne!(app.preview().theme().tokens.colors.accent, accent2);
+        assert!(app.preview().env().reduced_motion);
+    }
+
+    #[test]
+    fn android_motion_and_scroll_validate_bounds_and_preserve_stylus_fields() {
+        use forma_kernel::{EventType, PointerKind, ScrollPhase};
+        use forma_runtime::WindowId;
+        use forma_runtime::native::NativeEvent;
+
+        let id = WindowId(1);
+        let metrics = ViewportMetrics::from_display_and_dpr(1000, 2000, 2.0);
+
+        // Zero-length, mismatched-length, and oversized (>32) arrays return empty cleanly.
+        assert!(
+            translate_android_motion_samples(id, 1, &[], &[], &[], &[], &[], &[], &[], 0, metrics,)
+                .is_empty()
+        );
+        assert!(
+            translate_android_motion_samples(
+                id,
+                1,
+                &[0, 1],
+                &[1],
+                &[10.0, 20.0],
+                &[10.0, 20.0],
+                &[0.5, 0.5],
+                &[0.0, 0.0],
+                &[0.0, 0.0],
+                0,
+                metrics,
+            )
+            .is_empty()
+        );
+        let too_many_i = vec![0i32; MAX_MOTION_POINTERS + 1];
+        let too_many_f = vec![1.0f32; MAX_MOTION_POINTERS + 1];
+        assert!(
+            translate_android_motion_samples(
+                id,
+                1,
+                &too_many_i,
+                &too_many_i,
+                &too_many_f,
+                &too_many_f,
+                &too_many_f,
+                &too_many_f,
+                &too_many_f,
+                0,
+                metrics,
+            )
+            .is_empty()
+        );
+
+        // Multi-touch move: finger + stylus with NaN sample skipped, negative pointerId clamped.
+        let moved = translate_android_motion_samples(
+            id,
+            1,
+            &[-3, 7, 9],
+            &[1, 2, 1],
+            &[200.0, 400.0, f32::NAN],
+            &[600.0, 800.0, 100.0],
+            &[0.4, 0.75, 0.5],
+            &[0.0, core::f32::consts::FRAC_PI_6, 0.0],
+            &[0.0, 0.0, 0.0],
+            1 | 0x1000,
+            metrics,
+        );
+        assert_eq!(moved.len(), 2);
+        match &moved[0] {
+            NativeEvent::Pointer {
+                event_type,
+                sample,
+                modifiers,
+                ..
+            } => {
+                assert_eq!(*event_type, EventType::PointerMove);
+                assert_eq!(sample.pointer_id, 0);
+                assert_eq!(sample.kind, PointerKind::Touch);
+                assert!((sample.x - 100.0).abs() < 0.01);
+                assert!((sample.y - 300.0).abs() < 0.01);
+                assert!((sample.pressure - 0.4).abs() < 0.01);
+                assert!(modifiers.shift && modifiers.ctrl);
+            }
+            other => panic!("expected Pointer, got {other:?}"),
+        }
+        match &moved[1] {
+            NativeEvent::Pointer { sample, .. } => {
+                assert_eq!(sample.pointer_id, 7);
+                assert_eq!(sample.kind, PointerKind::Pen);
+                assert!((sample.pressure - 0.75).abs() < 0.01);
+                assert!((sample.tilt_y - 30.0).abs() < 0.1);
+                assert!(sample.tilt_x.abs() < 0.1);
+            }
+            other => panic!("expected Pointer, got {other:?}"),
+        }
+
+        // Hover clears contact pressure and button mask.
+        let hover = translate_android_motion_samples(
+            id,
+            4,
+            &[2],
+            &[3],
+            &[100.0],
+            &[200.0],
+            &[0.9],
+            &[0.0],
+            &[0.0],
+            0,
+            metrics,
+        );
+        assert_eq!(hover.len(), 1);
+        match &hover[0] {
+            NativeEvent::Pointer {
+                event_type, sample, ..
+            } => {
+                assert_eq!(*event_type, EventType::PointerMove);
+                assert_eq!(sample.kind, PointerKind::Mouse);
+                assert_eq!(sample.pressure, 0.0);
+                assert_eq!(sample.buttons_mask, 0);
+            }
+            other => panic!("expected hover Pointer, got {other:?}"),
+        }
+
+        // Cancel emits PointerCancel per pointer ID.
+        let cancelled = translate_android_motion_samples(
+            id,
+            3,
+            &[4, 5],
+            &[1, 1],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            0,
+            metrics,
+        );
+        assert_eq!(
+            cancelled,
+            vec![
+                NativeEvent::PointerCancel { id, pointer_id: 4 },
+                NativeEvent::PointerCancel { id, pointer_id: 5 },
+            ]
+        );
+
+        // Scroll negates AXIS_VSCROLL (`+dy` down) and preserves AXIS_HSCROLL (`+dx` right).
+        assert_eq!(
+            translate_android_scroll(id, f32::NAN, 10.0, 1.0, -1.0, 0, metrics),
+            None
+        );
+        assert_eq!(
+            translate_android_scroll(id, 10.0, 10.0, 0.0, 0.0, 0, metrics),
+            None
+        );
+        match translate_android_scroll(id, 200.0, 400.0, 1.0, -1.0, 2, metrics).unwrap() {
+            NativeEvent::Scroll {
+                x,
+                y,
+                delta,
+                modifiers,
+                ..
+            } => {
+                assert!((x - 100.0).abs() < 0.01);
+                assert!((y - 200.0).abs() < 0.01);
+                assert_eq!(delta.dx, ANDROID_SCROLL_STEP_DP);
+                assert_eq!(delta.dy, ANDROID_SCROLL_STEP_DP);
+                assert_eq!(delta.phase, ScrollPhase::Update);
+                assert!(modifiers.alt);
+            }
+            other => panic!("expected Scroll, got {other:?}"),
+        }
+
+        // Secondary pointer (`pointer_id != 0`) must not claim `MouseButton::Primary` on up/down.
+        let secondary_up = translate_android_motion_samples(
+            id,
+            2,
+            &[0, 1],
+            &[1, 1],
+            &[10.0, 20.0],
+            &[10.0, 20.0],
+            &[0.5, 0.5],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            0,
+            metrics,
+        );
+        assert_eq!(secondary_up.len(), 2);
+        match (&secondary_up[0], &secondary_up[1]) {
+            (NativeEvent::Pointer { sample: s0, .. }, NativeEvent::Pointer { sample: s1, .. }) => {
+                assert_eq!(s0.button, Some(forma_kernel::MouseButton::Primary));
+                assert_eq!(s1.button, None);
+            }
+            other => panic!("expected two Pointer events, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_events_queue_caps_at_256_and_evicts_oldest() {
+        use forma_runtime::WindowId;
+        use forma_runtime::native::NativeEvent;
+
+        let id = WindowId(1);
+        let mut queue = Vec::new();
+        let incoming: Vec<NativeEvent> = (0..(MAX_PENDING_NATIVE_EVENTS + 12))
+            .map(|i| NativeEvent::PointerMoved {
+                id,
+                x: i as f32,
+                y: 0.0,
+            })
+            .collect();
+        push_pending_events_bounded(&mut queue, incoming, MAX_PENDING_NATIVE_EVENTS);
+        assert_eq!(queue.len(), MAX_PENDING_NATIVE_EVENTS);
+        assert_eq!(
+            queue.first(),
+            Some(&NativeEvent::PointerMoved {
+                id,
+                x: 12.0,
+                y: 0.0,
+            })
+        );
+        assert_eq!(
+            queue.last(),
+            Some(&NativeEvent::PointerMoved {
+                id,
+                x: (MAX_PENDING_NATIVE_EVENTS + 11) as f32,
+                y: 0.0,
+            })
+        );
+        push_pending_events_bounded(&mut queue, [], 0);
+        assert!(queue.is_empty());
+
+        let metrics = ViewportMetrics::from_display_and_dpr(1000, 2000, 2.0);
+        assert_eq!(
+            ime_cursor_rect_to_screen(
+                forma_runtime::ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 2.0,
+                    height: 16.0,
+                },
+                metrics,
+            ),
+            Some([20.0, 72.0, 40.0, 72.0])
+        );
+        assert_eq!(
+            ime_cursor_rect_to_screen(
+                forma_runtime::ImeCursorRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 2.0,
+                    height: 0.0,
+                },
+                metrics,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn split_native_events_chronological_preserves_mixed_run_order() {
+        use forma_kernel::{EventType, Modifiers, PointerKind, PointerSample};
+        use forma_runtime::WindowId;
+        use forma_runtime::native::NativeEvent;
+
+        let id = WindowId(1);
+        let pointer = |pointer_id: u32, ev_type: EventType| NativeEvent::Pointer {
+            id,
+            event_type: ev_type,
+            sample: PointerSample {
+                pointer_id,
+                kind: PointerKind::Touch,
+                button: None,
+                buttons_mask: 0x01,
+                x: 10.0,
+                y: 20.0,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::default(),
+        };
+        let events = [
+            pointer(1, EventType::PointerDown),
+            NativeEvent::PointerPressed {
+                id,
+                x: 15.0,
+                y: 25.0,
+            },
+            pointer(1, EventType::PointerUp),
+        ];
+        let batches = split_native_events_chronological(&events);
+        assert_eq!(batches.len(), 3);
+        assert!(matches!(&batches[0], NativeInputBatch::Extended(v) if v.len() == 1));
+        assert!(matches!(&batches[1], NativeInputBatch::Legacy(v) if v.len() == 1));
+        assert!(matches!(&batches[2], NativeInputBatch::Extended(v) if v.len() == 1));
     }
 }

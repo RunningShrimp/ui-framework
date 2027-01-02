@@ -486,6 +486,7 @@ mod gtk_ffi {
     /// # Safety
     /// 调用方须保证非空指针指向有效的 `GtkWidget` 实例且在挂接期间存活。
     #[must_use]
+    // SAFETY: caller guarantees any non-null `ptr` points to a live `GtkWidget` for the attach lifetime.
     pub unsafe fn window_handle_from_raw(ptr: *mut GtkWidget) -> Option<OpaqueWindowHandle> {
         OpaqueWindowHandle::from_raw_addr(ptr as usize)
     }

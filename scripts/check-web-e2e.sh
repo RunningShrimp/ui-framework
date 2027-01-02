@@ -13,6 +13,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 MAX_GZ_BYTES=1258291 # 1.2 MiB full Workbench demo ceiling (ADR-026: NEVER loosened)
+INTERNAL_FULL_DEMO_GZ_BYTES=1228800 # Wave 49 internal gate (>= 29,491 B / 28.80 KiB headroom; 30 KiB ref 1,227,571 B)
 TARGET_HEADROOM_GZ_BYTES=1192755 # >= 64 KiB headroom below 1.2 MiB for web-slim core runtime
 SIZE_REPORT_PATH="${WASM_SIZE_REPORT_PATH:-$TARGET_DIR/wasm-size-report.json}"
 
@@ -149,6 +150,7 @@ if [[ -z "$CHROME" ]]; then
 fi
 [[ -n "$CHROME" ]] || die "Chrome/Chromium not found (set CHROME_BIN)"
 
+command -v jq >/dev/null 2>&1 || die "jq not found"
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
 command -v node >/dev/null 2>&1 || die "node not found"
 command -v npm >/dev/null 2>&1 || die "npm not found"
@@ -184,8 +186,9 @@ done
 SLIM_CRATES=$(printf '%s\n' "$SLIM_FEAT_TREE" | wc -l | tr -d ' ')
 step "graph checks PASS: full_demo=${FULL_CRATES} entries, web_slim=${SLIM_CRATES} entries (zero embedded fonts)"
 
-cargo build -p forma-shell-web-demo --example web_slim_probe --no-default-features --features web-slim-probe --profile release-small --target wasm32-unknown-unknown
-cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
+WASM_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$REPO_ROOT=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=c"
+RUSTFLAGS="$WASM_RUSTFLAGS" cargo build -p forma-shell-web-demo --example web_slim_probe --no-default-features --features web-slim-probe --profile release-small --target wasm32-unknown-unknown
+RUSTFLAGS="$WASM_RUSTFLAGS" cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
 
 SLIM_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/examples/web_slim_probe.wasm"
 FULL_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
@@ -210,7 +213,7 @@ run_wasm_opt_o1 "$BG_WASM" "$OPT_WASM"
 
 GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 mkdir -p "$(dirname "$SIZE_REPORT_PATH")"
-python3 - "$GIT_COMMIT" "$SLIM_RAW_IN" "$SLIM_BG_WASM" "$SLIM_OPT_WASM" "$SLIM_BG_JS" "$SLIM_CRATES" "$FULL_RAW_IN" "$BG_WASM" "$OPT_WASM" "$BG_JS" "$FULL_CRATES" "$MAX_GZ_BYTES" "$TARGET_HEADROOM_GZ_BYTES" "$SIZE_REPORT_PATH" <<'PY'
+python3 - "$GIT_COMMIT" "$SLIM_RAW_IN" "$SLIM_BG_WASM" "$SLIM_OPT_WASM" "$SLIM_BG_JS" "$SLIM_CRATES" "$FULL_RAW_IN" "$BG_WASM" "$OPT_WASM" "$BG_JS" "$FULL_CRATES" "$MAX_GZ_BYTES" "$INTERNAL_FULL_DEMO_GZ_BYTES" "$TARGET_HEADROOM_GZ_BYTES" "$SIZE_REPORT_PATH" <<'PY'
 import gzip, json, sys
 from pathlib import Path
 
@@ -218,9 +221,10 @@ from pathlib import Path
     commit,
     slim_raw, slim_bg, slim_opt, slim_js, slim_crates,
     full_raw, full_bg, full_opt, full_js, full_crates,
-    max_gz, target_headroom, out_path,
+    max_gz, internal_full_gz, target_headroom, out_path,
 ) = sys.argv[1:]
 max_gz = int(max_gz)
+internal_full_gz = int(internal_full_gz)
 target_headroom = int(target_headroom)
 
 def gz9(path: str) -> int:
@@ -252,21 +256,25 @@ def wasm_sections(path: str) -> dict:
             pos += size
     return {"code_raw": code_raw, "data_raw": data_raw}
 
-def measure(raw_p, bg_p, opt_p, js_p, crates, ceiling):
-    opt_gz = gz9(opt_p)
-    js_gz = gz9(js_p)
+def measure(raw_p, bg_p, opt_p, js_p, crates, ceiling, internal_target=None):
+    opt_bytes = Path(opt_p).read_bytes()
+    opt_gz = len(gzip.compress(opt_bytes, compresslevel=9))
+    snippet_files = sorted(Path(js_p).parent.glob("snippets/**/*.js"))
+    js_blob = Path(js_p).read_bytes() + b"".join(p.read_bytes() for p in snippet_files)
+    js_gz = len(gzip.compress(js_blob, compresslevel=9))
     total = opt_gz + js_gz
-    concat = len(gzip.compress(Path(opt_p).read_bytes() + Path(js_p).read_bytes(), compresslevel=9))
-    return {
+    concat = len(gzip.compress(opt_bytes + js_blob, compresslevel=9))
+    entry = {
         "reachable_entries": int(crates),
         "raw_in_bytes": raw(raw_p),
         "raw_in_gz9": gz9(raw_p),
         "bindgen_wasm_bytes": raw(bg_p),
         "bindgen_wasm_gz9": gz9(bg_p),
-        "opt_wasm_bytes": raw(opt_p),
+        "opt_wasm_bytes": len(opt_bytes),
         "opt_wasm_gz9": opt_gz,
-        "js_glue_bytes": raw(js_p),
+        "js_glue_bytes": len(js_blob),
         "js_glue_gz9": js_gz,
+        "snippet_files": len(snippet_files),
         "total_gz9": total,
         "concat_gz9": concat,
         "ceiling_gz9": ceiling,
@@ -274,9 +282,13 @@ def measure(raw_p, bg_p, opt_p, js_p, crates, ceiling):
         "pass": total <= ceiling,
         "sections": wasm_sections(raw_p),
     }
+    if internal_target is not None:
+        entry["internal_target_gz9"] = internal_target
+        entry["internal_pass"] = total <= internal_target
+    return entry
 
 slim_m = measure(slim_raw, slim_bg, slim_opt, slim_js, slim_crates, target_headroom)
-full_m = measure(full_raw, full_bg, full_opt, full_js, full_crates, max_gz)
+full_m = measure(full_raw, full_bg, full_opt, full_js, full_crates, max_gz, internal_full_gz)
 report = {
     "commit": commit,
     "target": "wasm32-unknown-unknown",
@@ -311,7 +323,13 @@ if not slim_m["pass"]:
 if not full_m["pass"]:
     sys.stderr.write(f"[web-e2e] FAIL: full_demo total_gz9={full_m['total_gz9']} > {max_gz}\n")
     sys.exit(1)
+if not full_m["internal_pass"]:
+    sys.stderr.write(f"[web-e2e] FAIL: full_demo total_gz9={full_m['total_gz9']} > internal target {internal_full_gz}\n")
+    sys.exit(1)
 PY
+
+jq -e '(.full_demo.total_gz9 | type == "number") and (.web_slim.total_gz9 | type == "number") and .full_demo.total_gz9 <= 1228800 and .web_slim.total_gz9 <= 1192755' "$SIZE_REPORT_PATH" >/dev/null \
+  || die "wasm-size-report.json failed AC5 jq gate"
 
 cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
@@ -373,7 +391,7 @@ const events = [];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function send(method, params = {}, sessionId = undefined) {
+function send(method, params = {}, sessionId = undefined, customTimeoutMs = timeoutMs) {
   const id = nextId++;
   const payload = { id, method, params };
   if (sessionId) payload.sessionId = sessionId;
@@ -383,9 +401,9 @@ function send(method, params = {}, sessionId = undefined) {
     setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
-        reject(new Error(`CDP ${method} timed out (${timeoutMs}ms)`));
+        reject(new Error(`CDP ${method} timed out (${customTimeoutMs}ms)`));
       }
-    }, timeoutMs);
+    }, customTimeoutMs);
   });
 }
 
@@ -393,11 +411,12 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-async function evaluate(sessionId, expression) {
+async function evaluate(sessionId, expression, customTimeoutMs = timeoutMs) {
   const res = await send(
     "Runtime.evaluate",
     { expression, returnByValue: true, awaitPromise: true },
     sessionId,
+    customTimeoutMs,
   );
   if (res.exceptionDetails) {
     throw new Error(`evaluate failed: ${res.exceptionDetails.text}`);
@@ -414,7 +433,7 @@ async function waitFor(sessionId, expr, label) {
   throw new Error(`timeout waiting for ${label}`);
 }
 
-async function openTrackedTab(url) {
+async function openTrackedTab(url, initScript = null) {
   const bucket = { consoleErrors: [], pageErrors: [], logErrors: [], badHttp: [] };
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
@@ -423,6 +442,9 @@ async function openTrackedTab(url) {
   await send("Runtime.enable", {}, sessionId);
   await send("Network.enable", {}, sessionId);
   await send("Log.enable", {}, sessionId);
+  if (initScript) {
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript }, sessionId);
+  }
   await send("Page.navigate", { url }, sessionId);
   await waitFor(
     sessionId,
@@ -432,19 +454,22 @@ async function openTrackedTab(url) {
   return { targetId, sessionId, bucket };
 }
 
-function assertClean(label, bucket) {
-  assert(
-    bucket.consoleErrors.length === 0,
-    `${label} console.error count=${bucket.consoleErrors.length}: ${JSON.stringify(bucket.consoleErrors)}`,
-  );
-  assert(
-    bucket.pageErrors.length === 0,
-    `${label} pageerror count=${bucket.pageErrors.length}: ${JSON.stringify(bucket.pageErrors)}`,
-  );
-  assert(
-    bucket.logErrors.length === 0,
-    `${label} browser error log count=${bucket.logErrors.length}: ${JSON.stringify(bucket.logErrors)}`,
-  );
+function assertNoDroppedClosure(label, bucket) {
+  const needle = "closure invoked recursively or after being dropped";
+  const all = [...bucket.consoleErrors, ...bucket.pageErrors, ...bucket.logErrors];
+  const hits = all.filter((m) => String(m).includes(needle));
+  assert(hits.length === 0, `${label} dropped-closure errors: ${JSON.stringify(hits)}`);
+}
+
+function assertClean(label, bucket, allowSubstrings = []) {
+  assertNoDroppedClosure(label, bucket);
+  const keep = (arr) => arr.filter((m) => !allowSubstrings.some((s) => String(m).includes(s)));
+  const ce = keep(bucket.consoleErrors);
+  const pe = keep(bucket.pageErrors);
+  const le = keep(bucket.logErrors);
+  assert(ce.length === 0, `${label} console.error count=${ce.length}: ${JSON.stringify(ce)}`);
+  assert(pe.length === 0, `${label} pageerror count=${pe.length}: ${JSON.stringify(pe)}`);
+  assert(le.length === 0, `${label} browser error log count=${le.length}: ${JSON.stringify(le)}`);
   assert(
     bucket.badHttp.length === 0,
     `${label} HTTP >=400 count=${bucket.badHttp.length}: ${JSON.stringify(bucket.badHttp)}`,
@@ -481,7 +506,7 @@ try {
     }
   };
 
-  // A) Bare `/` without COOP/COEP: zero errors + worker smoke tests.
+  // A) Bare `/` without COOP/COEP: zero errors + real WASM worker smoke tests + 100-cycle closure leak check.
   const bare = await openTrackedTab(`${baseUrl}/`);
   await sleep(300);
   const wStatus = await evaluate(bare.sessionId, "JSON.parse(window.__forma.debug_worker_status())");
@@ -491,6 +516,8 @@ try {
     wStatus.capability === "message-workers-only",
     `expected message-workers-only on plain server, got ${JSON.stringify(wStatus)}`,
   );
+  assert(wStatus.worker_kind === "wasm", `expected worker_kind=wasm, got ${JSON.stringify(wStatus)}`);
+  assert(wStatus.wait_mode === "async-poll", `expected wait_mode=async-poll, got ${JSON.stringify(wStatus)}`);
   const shmReject = await evaluate(
     bare.sessionId,
     `(async () => {
@@ -519,24 +546,139 @@ try {
     })()`,
   );
   assert(
-    panicRes.ok === false && panicRes.err.includes("panic_test"),
-    `expected worker panic_test error propagation, got ${JSON.stringify(panicRes)}`,
+    panicRes.ok === false && panicRes.err.includes("wasm-trap") && panicRes.err.includes("panic_test"),
+    `expected real WASM trap + panic_test error propagation, got ${JSON.stringify(panicRes)}`,
+  );
+  const postPanicEcho = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      const bytes = await window.__forma.debug_worker_smoke("echo");
+      return new TextDecoder().decode(bytes);
+    })()`,
+  );
+  assert(
+    postPanicEcho === "forma-ok",
+    `expected worker echo recovery after WASM trap, got ${JSON.stringify(postPanicEcho)}`,
   );
   const cancelRes = await evaluate(
     bare.sessionId,
     `(async () => {
       const t0 = performance.now();
       const val = await window.__forma.debug_worker_smoke("cancel");
-      return { val, ms: performance.now() - t0 };
+      const status = JSON.parse(window.__forma.debug_worker_status());
+      return { val, ms: performance.now() - t0, cancel_mode: status.cancel_mode };
     })()`,
   );
   assert(
-    cancelRes.val === "cancelled" && cancelRes.ms < 2000,
-    `expected cancelled within 2s, got ${JSON.stringify(cancelRes)}`,
+    cancelRes.val === "cancelled" && cancelRes.ms < 2000 && cancelRes.cancel_mode === "cooperative",
+    `expected cooperative cancel within 2s, got ${JSON.stringify(cancelRes)}`,
+  );
+  const leakA = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      const c0 = JSON.parse(window.__forma.debug_worker_status()).closure_live_count;
+      for (let i = 0; i < 100; i++) {
+        const cv = await window.__forma.debug_worker_smoke("cancel");
+        if (cv !== "cancelled") throw new Error("cycle " + i + " cancel=" + cv);
+        const ev = new TextDecoder().decode(await window.__forma.debug_worker_smoke("echo"));
+        if (ev !== "forma-ok") throw new Error("cycle " + i + " echo=" + ev);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      const c1 = JSON.parse(window.__forma.debug_worker_status()).closure_live_count;
+      return { c0, c1, delta: c1 - c0 };
+    })()`,
+    60000,
+  );
+  assert(
+    Number.isFinite(leakA.c0) && leakA.c0 >= 0 && leakA.delta === 0,
+    `expected 100-cycle closure_live_count delta=0 (no COOP/COEP), got ${JSON.stringify(leakA)}`,
   );
   assertClean("bare /", bare.bucket);
   await send("Target.closeTarget", { targetId: bare.targetId });
-  console.log(`PASS worker (no COOP/COEP): status=${wStatus.capability} shm_reject_ms=${shmReject.ms.toFixed(1)} echo=${echoRes} panic=propagated cancel=${cancelRes.val}`);
+  console.log(`PASS worker (no COOP/COEP): kind=${wStatus.worker_kind} wait=${wStatus.wait_mode} status=${wStatus.capability} shm_reject_ms=${shmReject.ms.toFixed(1)} echo=${echoRes} panic=wasm-trap+recovered cancel=${cancelRes.cancel_mode} leak_delta=${leakA.delta}`);
+
+  // A2) Isolated tab: 2-frame SceneDirect effects probe (warm scene_tex + partial damage + BackdropBlur + WideRect).
+  const fxTab = await openTrackedTab(`${baseUrl}/?font=./fonts/NotoSans-Regular.ttf`);
+  const fxStats = await evaluate(fxTab.sessionId, "JSON.parse(window.__forma.debug_probe_scene_effects())");
+  assert(
+    fxStats.dirty_rects_honored >= 1,
+    `A2 expected dirty_rects_honored >= 1, got ${JSON.stringify(fxStats)}`,
+  );
+  assert(
+    fxStats.backdrop_blur_mode === "kawase" ||
+      (fxStats.backdrop_blur_mode === "fallback-tint" && fxStats.backdrop_blur_fallbacks >= 1),
+    `A2 unexpected backdrop_blur telemetry: ${JSON.stringify(fxStats)}`,
+  );
+  assert(
+    fxStats.wide_color_mode === "hdr-p3" ||
+      (fxStats.wide_color_mode === "srgb8-clamped" && fxStats.wide_color_clamped >= 1),
+    `A2 unexpected wide_color telemetry: ${JSON.stringify(fxStats)}`,
+  );
+  assertClean("A2 scene effects", fxTab.bucket);
+  await send("Target.closeTarget", { targetId: fxTab.targetId });
+  console.log(`PASS A2 scene effects: dirty_rects_honored=${fxStats.dirty_rects_honored} blur=${fxStats.backdrop_blur_mode}(fb=${fxStats.backdrop_blur_fallbacks}) wide=${fxStats.wide_color_mode}(clamp=${fxStats.wide_color_clamped})`);
+
+  // A3) Isolated tab: inject WebGPU failure -> verify fallback + mandatory WEBGL_lose_context restore when webgl2.
+  const a3Init = `(() => {
+    if (navigator.gpu) {
+      const rejectFail = () => Promise.reject(new Error("injected-webgpu-fail"));
+      try { navigator.gpu.requestAdapter = rejectFail; } catch {
+        Object.defineProperty(navigator.gpu, "requestAdapter", { value: rejectFail, configurable: true });
+      }
+    }
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      const ctx = origGetContext.call(this, type, ...args);
+      if (type === "webgl2" && ctx) window.__forma_test_gl = ctx;
+      return ctx;
+    };
+  })();`;
+  const a3Tab = await openTrackedTab(`${baseUrl}/`, a3Init);
+  const a3Stats = await evaluate(a3Tab.sessionId, "JSON.parse(window.__forma.debug_stats())");
+  assert(
+    (a3Stats.backend === "webgl2" || a3Stats.backend === "canvas2d") &&
+      a3Stats.context_lost === false &&
+      String(a3Stats.last_negotiation_error || "").includes("injected-webgpu-fail"),
+    `A3 expected WebGPU fallback with injected-webgpu-fail, got ${JSON.stringify(a3Stats)}`,
+  );
+  let a3RestoreSummary = "canvas2d-fallback";
+  if (a3Stats.backend === "webgl2") {
+    const extOk = await evaluate(
+      a3Tab.sessionId,
+      `(() => {
+        const gl = window.__forma_test_gl;
+        if (!gl) return { ok: false, reason: "missing __forma_test_gl" };
+        const ext = gl.getExtension("WEBGL_lose_context");
+        if (!ext) return { ok: false, reason: "WEBGL_lose_context unavailable" };
+        window.__forma_lose_ext = ext;
+        ext.loseContext();
+        return { ok: true };
+      })()`,
+    );
+    assert(extOk.ok === true, `A3 WEBGL_lose_context failed (no skip allowed): ${JSON.stringify(extOk)}`);
+    await waitFor(
+      a3Tab.sessionId,
+      "JSON.parse(window.__forma.debug_stats()).context_lost === true",
+      "A3 context_lost === true",
+    );
+    await evaluate(a3Tab.sessionId, "window.__forma_lose_ext.restoreContext(); true;");
+    await waitFor(
+      a3Tab.sessionId,
+      `(() => {
+        const s = JSON.parse(window.__forma.debug_stats());
+        return s.context_lost === false && s.context_restored_count >= 1;
+      })()`,
+      "A3 context_restored_count >= 1",
+    );
+    const afterRestore = await evaluate(a3Tab.sessionId, "JSON.parse(window.__forma.debug_stats())");
+    a3RestoreSummary = `webgl2-restored(${afterRestore.context_restored_count})`;
+  }
+  assertClean("A3 fallback & lose_context", a3Tab.bucket, [
+    "injected-webgpu-fail",
+    "WebGL: CONTEXT_LOST_WEBGL",
+  ]);
+  await send("Target.closeTarget", { targetId: a3Tab.targetId });
+  console.log(`PASS A3 fallback: backend=${a3Stats.backend} restore=${a3RestoreSummary}`);
 
   // B) Font loader hardening.
   const fontTab = await openTrackedTab(`${baseUrl}/?font=./fonts/NotoSans-Regular.ttf`);
@@ -576,7 +718,7 @@ try {
   await send("Target.closeTarget", { targetId: hashTab.targetId });
   console.log(`PASS #case=selection-controls canonical=${afterStats.hash} rebuilds_700ms=${rebuildDelta} console_errors=0 pageerrors=0`);
 
-  // D) Mandatory Pass 1b: COOP/COEP server proves cross_origin_isolated=true && shared_array_buffer=true.
+  // D) Mandatory Pass 1b: COOP/COEP server proves Atomics ring + cooperative cancel + zero closure leak.
   const coopTab = await openTrackedTab(`${coopUrl}/`);
   const coopStatus = await evaluate(coopTab.sessionId, "JSON.parse(window.__forma.debug_worker_status())");
   assert(
@@ -587,6 +729,10 @@ try {
     coopStatus.capability === "shared-memory-workers",
     `Pass 1b expected shared-memory-workers, got ${JSON.stringify(coopStatus)}`,
   );
+  assert(coopStatus.worker_kind === "wasm", `Pass 1b expected worker_kind=wasm, got ${JSON.stringify(coopStatus)}`);
+  assert(coopStatus.wait_mode === "async-poll", `Pass 1b expected wait_mode=async-poll, got ${JSON.stringify(coopStatus)}`);
+  assert(coopStatus.transport_mode === "atomics-ring", `Pass 1b expected transport_mode=atomics-ring, got ${JSON.stringify(coopStatus)}`);
+  const rt0 = coopStatus.atomics_roundtrips;
   const shmOk = await evaluate(
     coopTab.sessionId,
     `(async () => {
@@ -595,9 +741,47 @@ try {
     })()`,
   );
   assert(shmOk === "shm-ok", `Pass 1b shared_memory smoke expected 'shm-ok', got ${JSON.stringify(shmOk)}`);
+  const coopAfterShm = await evaluate(coopTab.sessionId, "JSON.parse(window.__forma.debug_worker_status())");
+  assert(
+    coopAfterShm.atomics_roundtrips > rt0,
+    `Pass 1b expected atomics_roundtrips to increase (${rt0} -> ${coopAfterShm.atomics_roundtrips})`,
+  );
+  const coopCancel = await evaluate(
+    coopTab.sessionId,
+    `(async () => {
+      const t0 = performance.now();
+      const val = await window.__forma.debug_worker_smoke("cancel");
+      const status = JSON.parse(window.__forma.debug_worker_status());
+      return { val, ms: performance.now() - t0, cancel_mode: status.cancel_mode };
+    })()`,
+  );
+  assert(
+    coopCancel.val === "cancelled" && coopCancel.ms < 2000 && coopCancel.cancel_mode === "cooperative",
+    `Pass 1b expected cooperative cancel within 2s, got ${JSON.stringify(coopCancel)}`,
+  );
+  const leakD = await evaluate(
+    coopTab.sessionId,
+    `(async () => {
+      const c0 = JSON.parse(window.__forma.debug_worker_status()).closure_live_count;
+      for (let i = 0; i < 100; i++) {
+        const cv = await window.__forma.debug_worker_smoke("cancel");
+        if (cv !== "cancelled") throw new Error("cycle " + i + " cancel=" + cv);
+        const ev = new TextDecoder().decode(await window.__forma.debug_worker_smoke("shared_memory"));
+        if (ev !== "shm-ok") throw new Error("cycle " + i + " shm=" + ev);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      const c1 = JSON.parse(window.__forma.debug_worker_status()).closure_live_count;
+      return { c0, c1, delta: c1 - c0 };
+    })()`,
+    60000,
+  );
+  assert(
+    Number.isFinite(leakD.c0) && leakD.c0 >= 0 && leakD.delta === 0,
+    `Pass 1b expected 100-cycle closure_live_count delta=0, got ${JSON.stringify(leakD)}`,
+  );
   assertClean("pass 1b COOP/COEP", coopTab.bucket);
   await send("Target.closeTarget", { targetId: coopTab.targetId });
-  console.log(`PASS Pass 1b COOP/COEP cross_origin_isolated=${coopStatus.cross_origin_isolated} shared_array_buffer=${coopStatus.shared_array_buffer} capability=${coopStatus.capability}`);
+  console.log(`PASS Pass 1b COOP/COEP kind=${coopStatus.worker_kind} wait=${coopStatus.wait_mode} transport=${coopStatus.transport_mode} rt=${rt0}->${coopAfterShm.atomics_roundtrips} cancel=${coopCancel.cancel_mode} leak_delta=${leakD.delta}`);
 } finally {
   ws?.close();
 }

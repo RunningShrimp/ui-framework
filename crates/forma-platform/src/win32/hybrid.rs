@@ -1,8 +1,8 @@
-//! Windows child `HWND` + optional DirectComposition hybrid native view host (`SPEC-V5-03-R1`, `SPEC-V4-06-R1`).
+//! Windows child `HWND` + optional DirectComposition hybrid native view host (`SPEC-V5-03-R1`, `SPEC-V4-06-R1`, `ADR-030`).
 //!
 //! Geometry resolution and coordinate clamping compile and test on every non-`wasm32` target.
-//! Nested child `HWND` management, GDI region clipping, lazy `LoadLibraryW` probing of
-//! `WebView2Loader.dll` / `dcomp.dll`, and verified `dcomp.h` COM vtables live strictly inside
+//! Nested child `HWND` management, GDI region clipping, lazy `LoadLibraryW` loading of
+//! `dcomp.dll`, and verified `dcomp.h` COM vtables live strictly inside
 //! `win32/ffi.rs` (`#[cfg(windows)]`).
 
 use forma_kernel::{
@@ -242,7 +242,7 @@ impl Win32HybridSurfaceHost {
         }
     }
 
-    /// Whether both `WebView2Loader.dll` and `dcomp.dll` are loadable at runtime.
+    /// Whether DirectComposition (`dcomp.dll`) is loadable at runtime (`ADR-030`).
     #[must_use]
     pub fn runtime_available(&self) -> bool {
         #[cfg(windows)]

@@ -5,7 +5,7 @@
 //! `web/navigation.rs` route normalization so web, desktop, and mobile shells share a
 //! single security-hardened source of truth (`ADR-017`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -224,8 +224,8 @@ struct CompiledRoute {
 pub struct Router {
     entries: Vec<String>,
     routes: Vec<CompiledRoute>,
-    route_patterns: BTreeSet<String>,
-    allowed_schemes: BTreeSet<String>,
+    route_patterns: Vec<String>,
+    allowed_schemes: Vec<String>,
 }
 
 impl fmt::Debug for Router {
@@ -248,8 +248,8 @@ impl Router {
         Ok(Self {
             entries: vec![initial],
             routes: Vec::new(),
-            route_patterns: BTreeSet::new(),
-            allowed_schemes: BTreeSet::new(),
+            route_patterns: Vec::new(),
+            allowed_schemes: Vec::new(),
         })
     }
 
@@ -281,8 +281,8 @@ impl Router {
         Ok(Self {
             entries: normalized,
             routes: Vec::new(),
-            route_patterns: BTreeSet::new(),
-            allowed_schemes: BTreeSet::new(),
+            route_patterns: Vec::new(),
+            allowed_schemes: Vec::new(),
         })
     }
 
@@ -295,7 +295,7 @@ impl Router {
         let joined = join_route_pattern(def.parent.as_deref(), &def.pattern)?;
         if let Some(parent_raw) = def.parent.as_deref() {
             let parent_norm = join_route_pattern(None, parent_raw)?;
-            if !self.route_patterns.contains(&parent_norm) {
+            if !self.route_patterns.iter().any(|p| p == &parent_norm) {
                 return Err(invalid(format!("unknown parent route `{parent_norm}`")));
             }
             let depth = self.pattern_depth(&parent_norm).saturating_add(1);
@@ -305,7 +305,7 @@ impl Router {
                 )));
             }
         }
-        if self.route_patterns.contains(&joined) {
+        if self.route_patterns.iter().any(|p| p == &joined) {
             return Err(invalid(format!("duplicate route pattern `{joined}`")));
         }
         let parent_norm = match def.parent.as_deref() {
@@ -313,7 +313,9 @@ impl Router {
             None => None,
         };
         let segments = split_segments(&joined);
-        self.route_patterns.insert(joined.clone());
+        if !self.route_patterns.iter().any(|p| p == &joined) {
+            self.route_patterns.push(joined.clone());
+        }
         self.routes.push(CompiledRoute {
             pattern: joined,
             parent: parent_norm,
@@ -342,7 +344,9 @@ impl Router {
         if BLOCKED_SCHEMES.contains(&lower.as_str()) {
             return Err(invalid(format!("deep-link scheme `{lower}` is disallowed")));
         }
-        self.allowed_schemes.insert(lower);
+        if !self.allowed_schemes.iter().any(|s| s == &lower) {
+            self.allowed_schemes.push(lower);
+        }
         Ok(())
     }
 
@@ -359,7 +363,7 @@ impl Router {
             return Err(invalid("deep-link missing allowed scheme:// prefix"));
         };
         let lower_scheme = scheme.to_ascii_lowercase();
-        if !self.allowed_schemes.contains(&lower_scheme) {
+        if !self.allowed_schemes.iter().any(|s| s == &lower_scheme) {
             return Err(invalid(format!(
                 "deep-link scheme `{lower_scheme}` is not allowed"
             )));
@@ -549,11 +553,12 @@ impl Router {
         let from = self.entries.last().cloned();
         let mut target = initial_target.to_owned();
         let mut redirected = false;
-        let mut seen = BTreeSet::new();
+        let mut seen: Vec<String> = Vec::new();
         for _ in 0..=MAX_ROUTE_REDIRECTS {
-            if !seen.insert(target.clone()) {
+            if seen.iter().any(|s| s == &target) {
                 return Err(invalid(format!("route redirect cycle at `{target}`")));
             }
+            seen.push(target.clone());
             let matched = self.resolve_match(&target);
             let ctx = RouteContext {
                 from: from.clone(),

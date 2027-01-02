@@ -13,7 +13,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -24,11 +24,12 @@ use forma_runtime::FrameEngine;
 use forma_runtime::reactor::AsyncSignal;
 
 use crate::compact::{CompactDiff, CompactProjector};
+use crate::governance::AuditVerdict;
 use crate::http::{
     MAX_BODY_BYTES, MAX_HEADER_BYTES, parse_request, response, sse_frame, sse_headers,
     validate_http_request,
 };
-use crate::journal::AuditJournal;
+use crate::journal::{AuditJournal, DevReloadAuditMeta};
 use crate::{AxContext, AxServer, GovernedSession, SessionProfile};
 
 /// Minimum interval between emitted SSE `semantics_diff` frames (30 Hz cap).
@@ -53,8 +54,43 @@ const REPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_POLL_SLICE: Duration = Duration::from_millis(50);
 /// Method name matched for opt-in `forma dev` hot-reload routing (`SPEC-V4-05-R4`).
 const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
+/// Actor label recorded for live bridge audit entries.
+const LIVE_ACTOR: &str = "live-mcp";
+/// Session label recorded for live bridge audit entries.
+const LIVE_SESSION: &str = "live";
 /// Bounded queue depth for pending hot-reload RPCs.
 const MAX_PENDING_DEV_RELOADS: usize = 4;
+
+/// Explicit authorization policy for `dev/reload_script` on [`LiveAxBridge`]
+/// (`SPEC-V6-01-R1`, `ADR-025` non-breaking alternative to extending [`SessionProfile`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevReloadPolicy {
+    /// Fail-closed default: reject `dev/reload_script` with `-32604` even when
+    /// [`LiveAxBridge::with_dev_reload`] is enabled on [`SessionProfile::Sandbox`].
+    #[default]
+    Disabled,
+    /// Explicit dev-mode opt-in: allow `dev/reload_script` only when the session profile
+    /// is not [`SessionProfile::ReadOnly`] and a writable [`AuditJournal`] is attached.
+    AllowExplicitDev,
+}
+
+impl DevReloadPolicy {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Disabled => 0,
+            Self::AllowExplicitDev => 1,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::AllowExplicitDev,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+type SharedJournalSlot = Arc<Mutex<Option<Arc<Mutex<AuditJournal>>>>>;
 /// Maximum raw `.fuic` v2 binary payload accepted per hot reload (512 KiB; `SPEC-V5-06-R4`).
 pub const MAX_RELOAD_FUIC_BYTES: usize = 512 * 1024;
 /// Maximum base64-encoded length for `MAX_RELOAD_FUIC_BYTES` (`ceil(512 KiB / 3) * 4`).
@@ -364,6 +400,9 @@ struct ReaderCtx {
     expected_host: Arc<str>,
     profile: SessionProfile,
     dev_reload_enabled: Arc<AtomicBool>,
+    dev_reload_policy: Arc<AtomicU8>,
+    journal_slot: SharedJournalSlot,
+    dev_tick_ns: Arc<AtomicU64>,
     dev_tx: SyncSender<PendingDevReload>,
     tx: SyncSender<PendingItem>,
     async_signal: Arc<Mutex<Option<AsyncSignal>>>,
@@ -388,6 +427,9 @@ pub struct LiveAxBridge {
     rx: Receiver<PendingItem>,
     peeked: Option<PendingItem>,
     dev_reload_enabled: Arc<AtomicBool>,
+    dev_reload_policy: Arc<AtomicU8>,
+    journal_slot: SharedJournalSlot,
+    dev_tick_ns: Arc<AtomicU64>,
     dev_rx: Receiver<PendingDevReload>,
     dev_peeked: Option<PendingDevReload>,
     shutdown: Arc<AtomicBool>,
@@ -539,6 +581,9 @@ impl LiveAxBridge {
         let (tx, rx) = mpsc::sync_channel::<PendingItem>(MAX_PENDING_REQUESTS);
         let (dev_tx, dev_rx) = mpsc::sync_channel::<PendingDevReload>(MAX_PENDING_DEV_RELOADS);
         let dev_reload_enabled = Arc::new(AtomicBool::new(false));
+        let dev_reload_policy = Arc::new(AtomicU8::new(DevReloadPolicy::Disabled.as_u8()));
+        let journal_slot: SharedJournalSlot = Arc::new(Mutex::new(None));
+        let dev_tick_ns = Arc::new(AtomicU64::new(0));
         let async_signal: Arc<Mutex<Option<AsyncSignal>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let reader_ctx = ReaderCtx {
@@ -546,6 +591,9 @@ impl LiveAxBridge {
             expected_host,
             profile: cfg.profile,
             dev_reload_enabled: Arc::clone(&dev_reload_enabled),
+            dev_reload_policy: Arc::clone(&dev_reload_policy),
+            journal_slot: Arc::clone(&journal_slot),
+            dev_tick_ns: Arc::clone(&dev_tick_ns),
             dev_tx,
             tx,
             async_signal: Arc::clone(&async_signal),
@@ -579,8 +627,8 @@ impl LiveAxBridge {
 
         let session = GovernedSession::new(AxServer::new(), 0)
             .with_profile(cfg.profile)
-            .with_actor("live-mcp")
-            .with_session_name("live");
+            .with_actor(LIVE_ACTOR)
+            .with_session_name(LIVE_SESSION);
 
         Ok(Self {
             local_addr,
@@ -598,6 +646,9 @@ impl LiveAxBridge {
             rx,
             peeked: None,
             dev_reload_enabled,
+            dev_reload_policy,
+            journal_slot,
+            dev_tick_ns,
             dev_rx,
             dev_peeked: None,
             shutdown,
@@ -609,14 +660,38 @@ impl LiveAxBridge {
     ///
     /// # Security
     ///
-    /// Dev-mode only: any caller holding `FORMA_ATTACH_TOKEN` (the bridge Bearer token) can
-    /// execute arbitrary QuickJS code inside the host's `TsRuntime` sandbox, and
-    /// `dev/reload_script` bypasses `GovernanceGate` and `AuditJournal`. Even when enabled,
-    /// bridges configured with [`SessionProfile::ReadOnly`] fail closed with `-32604`.
+    /// Routing alone does **not** authorize script execution. Every `dev/reload_script` RPC
+    /// requires all four gates: HTTP `Bearer` + `Host` + `Origin` verification, a session
+    /// profile other than [`SessionProfile::ReadOnly`], explicit
+    /// [`DevReloadPolicy::AllowExplicitDev`] via [`Self::with_dev_reload_policy`], and an
+    /// attached writable [`AuditJournal`] via [`Self::with_journal`]. All `allowed`, `denied`,
+    /// and `rolled_back` outcomes are sealed into the SHA-256 hash-chained journal (storing
+    /// only payload SHA-256, byte length, classification, and outcome — never raw payloads).
+    /// Journal failures fail closed with `-32604`.
     #[must_use]
     pub fn with_dev_reload(self) -> Self {
         self.dev_reload_enabled.store(true, Ordering::Release);
         self
+    }
+
+    /// Configure the explicit authorization policy for `dev/reload_script` RPCs
+    /// (`SPEC-V6-01-R1`).
+    ///
+    /// Setting [`DevReloadPolicy::AllowExplicitDev`] also enables `dev/reload_script` routing.
+    /// [`SessionProfile::ReadOnly`] and missing or unwritable [`AuditJournal`] instances still
+    /// fail closed with `-32604`.
+    #[must_use]
+    pub fn with_dev_reload_policy(self, policy: DevReloadPolicy) -> Self {
+        self.dev_reload_policy
+            .store(policy.as_u8(), Ordering::Release);
+        if policy == DevReloadPolicy::AllowExplicitDev {
+            self.dev_reload_enabled.store(true, Ordering::Release);
+        }
+        self
+    }
+
+    fn dev_reload_policy(&self) -> DevReloadPolicy {
+        DevReloadPolicy::from_u8(self.dev_reload_policy.load(Ordering::Acquire))
     }
 
     /// Drain up to `MAX_PENDING_DEV_RELOADS` queued `dev/reload_script` RPCs on the UI owner
@@ -634,29 +709,107 @@ impl LiveAxBridge {
             let Some(item) = item else {
                 break;
             };
-            let reply = if !self.session.server().is_initialized() {
-                jsonrpc_error_response(item.id, -32002, "server not initialized")
-            } else if self.session.profile() == Some(SessionProfile::ReadOnly) {
-                jsonrpc_error_response(
-                    item.id,
-                    -32604,
-                    "dev/reload_script blocked by session profile (readonly)",
-                )
-            } else {
-                match handler(&item.params) {
-                    Ok(result) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": item.id,
-                        "result": result,
-                    })
-                    .to_string(),
-                    Err((code, message)) => jsonrpc_error_response(item.id, code, &message),
-                }
-            };
+            let reply = self.dispatch_single_dev_reload(item.id, &item.params, &mut handler);
             let _ = item.reply_tx.try_send(reply.into_bytes());
             served += 1;
         }
         served
+    }
+
+    fn dispatch_single_dev_reload<F>(
+        &self,
+        id: serde_json::Value,
+        params: &serde_json::Value,
+        handler: &mut F,
+    ) -> String
+    where
+        F: FnMut(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>,
+    {
+        let profile = self.session.profile().unwrap_or(SessionProfile::ReadOnly);
+        if let Some(reason) = dev_reload_denial_reason(profile, self.dev_reload_policy()) {
+            let msg = match audit_dev_reload(
+                &self.journal_slot,
+                &self.dev_tick_ns,
+                params,
+                AuditVerdict::Blocked,
+                "denied",
+                false,
+            ) {
+                Ok(()) => reason.to_owned(),
+                Err(err) => format!("{reason}; audit journal write failed: {err}"),
+            };
+            return jsonrpc_error_response(id, -32604, &msg);
+        }
+        let journal = match clone_journal(&self.journal_slot) {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                return jsonrpc_error_response(
+                    id,
+                    -32604,
+                    "dev/reload_script requires an attached AuditJournal",
+                );
+            }
+            Err(err) => return jsonrpc_error_response(id, -32604, err),
+        };
+        let preflight = match journal.lock() {
+            Ok(mut guard) => guard.prepare_write().map_err(|err| err.to_string()),
+            Err(_) => Err("audit journal lock poisoned".to_owned()),
+        };
+        if let Err(err) = preflight {
+            return jsonrpc_error_response(
+                id,
+                -32604,
+                &format!("dev/reload_script blocked: audit journal write failed: {err}"),
+            );
+        }
+        if !self.session.server().is_initialized() {
+            return match audit_dev_reload(
+                &self.journal_slot,
+                &self.dev_tick_ns,
+                params,
+                AuditVerdict::Blocked,
+                "denied",
+                true,
+            ) {
+                Ok(()) => jsonrpc_error_response(id, -32002, "server not initialized"),
+                Err(err) => jsonrpc_error_response(
+                    id,
+                    -32604,
+                    &format!("dev/reload_script blocked: audit journal write failed: {err}"),
+                ),
+            };
+        }
+        let handler_res = handler(params);
+        let (verdict, outcome) = match &handler_res {
+            Ok(result) if result.get("ok").and_then(serde_json::Value::as_bool) == Some(false) => {
+                (AuditVerdict::Blocked, "rolled_back")
+            }
+            Ok(_) => (AuditVerdict::Allowed, "allowed"),
+            Err(_) => (AuditVerdict::Blocked, "rolled_back"),
+        };
+        if let Err(err) = audit_dev_reload(
+            &self.journal_slot,
+            &self.dev_tick_ns,
+            params,
+            verdict,
+            outcome,
+            true,
+        ) {
+            return jsonrpc_error_response(
+                id,
+                -32604,
+                &format!("dev/reload_script blocked: audit journal write failed: {err}"),
+            );
+        }
+        match handler_res {
+            Ok(result) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            })
+            .to_string(),
+            Err((code, message)) => jsonrpc_error_response(id, code, &message),
+        }
     }
 
     /// Attach a lock-free [`AsyncSignal`] fired when an authenticated request is queued.
@@ -668,11 +821,28 @@ impl LiveAxBridge {
         self
     }
 
-    /// Attach an append-only hash-chained [`AuditJournal`] to persist all tool-call audit records.
+    /// Attach an append-only hash-chained [`AuditJournal`] to persist all tool-call and
+    /// `dev/reload_script` audit records.
     #[must_use]
     pub fn with_journal(mut self, journal: AuditJournal) -> Self {
-        self.session.set_journal(Arc::new(Mutex::new(journal)));
+        let shared = Arc::new(Mutex::new(journal));
+        self.session.set_journal(Arc::clone(&shared));
+        let mut slot = match self.journal_slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(shared);
+        drop(slot);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_journal_fail_writes(&self, fail: bool) {
+        if let Ok(Some(journal)) = clone_journal(&self.journal_slot)
+            && let Ok(mut guard) = journal.lock()
+        {
+            guard.set_fail_writes(fail);
+        }
     }
 
     /// 返回实际监听的回环地址(支持端口 `0` 自动分配)。
@@ -1120,34 +1290,152 @@ fn jsonrpc_error_response(id: serde_json::Value, code: i64, message: &str) -> St
     .to_string()
 }
 
+fn dev_reload_denial_reason(
+    profile: SessionProfile,
+    policy: DevReloadPolicy,
+) -> Option<&'static str> {
+    if profile == SessionProfile::ReadOnly {
+        Some("dev/reload_script blocked by session profile (readonly)")
+    } else if policy == DevReloadPolicy::Disabled {
+        Some("dev/reload_script blocked: explicit dev-reload policy required")
+    } else {
+        None
+    }
+}
+
+fn classify_dev_reload_payload(params: &serde_json::Value) -> &'static str {
+    let Some(obj) = params.as_object() else {
+        return "unknown";
+    };
+    let has_non_null = |key: &str| obj.get(key).is_some_and(|v| !v.is_null());
+    match (
+        has_non_null("fuic_base64"),
+        has_non_null("bundle"),
+        has_non_null("dtcg_json"),
+    ) {
+        (true, false, false) => "fuic_ir",
+        (false, true, false) => "js_bundle",
+        (false, false, true) => "dtcg_json",
+        (false, true, true) => "js_bundle+dtcg_json",
+        (false, false, false) => "empty",
+        _ => "mixed",
+    }
+}
+
+fn build_dev_reload_meta(
+    params: &serde_json::Value,
+    outcome: &str,
+) -> Result<(u64, DevReloadAuditMeta), String> {
+    let params_bytes =
+        serde_json::to_vec(params).map_err(|err| format!("serialize dev_reload params: {err}"))?;
+    let payload_sha256 = crate::journal::sha256_hex(&params_bytes);
+    let byte_len = u64::try_from(params_bytes.len())
+        .map_err(|_| "dev_reload payload length overflows u64".to_owned())?;
+    let digest = crate::governance::params_digest(params);
+    Ok((
+        digest,
+        DevReloadAuditMeta {
+            payload_sha256,
+            byte_len,
+            payload_kind: classify_dev_reload_payload(params).to_owned(),
+            outcome: outcome.to_owned(),
+        },
+    ))
+}
+
+fn clone_journal(
+    slot: &SharedJournalSlot,
+) -> Result<Option<Arc<Mutex<AuditJournal>>>, &'static str> {
+    let guard = slot
+        .lock()
+        .map_err(|_| "audit journal slot lock poisoned")?;
+    Ok(guard.as_ref().map(Arc::clone))
+}
+
+fn next_dev_tick_ns(tick_ns: &AtomicU64) -> u64 {
+    tick_ns
+        .fetch_add(1_000_000, Ordering::Relaxed)
+        .saturating_add(1_000_000)
+}
+
+fn audit_dev_reload(
+    slot: &SharedJournalSlot,
+    tick_ns: &AtomicU64,
+    params: &serde_json::Value,
+    verdict: AuditVerdict,
+    outcome: &str,
+    require_present: bool,
+) -> Result<(), String> {
+    let maybe_journal = clone_journal(slot).map_err(str::to_owned)?;
+    let Some(journal) = maybe_journal else {
+        return if require_present {
+            Err("dev/reload_script requires an attached AuditJournal".to_owned())
+        } else {
+            Ok(())
+        };
+    };
+    let (digest, meta) = build_dev_reload_meta(params, outcome)?;
+    let mut guard = journal
+        .lock()
+        .map_err(|_| "audit journal lock poisoned".to_owned())?;
+    // Advance tick_ns under the journal lock so tick order matches sealed seq order.
+    let tick = next_dev_tick_ns(tick_ns);
+    guard
+        .append_dev_reload(LIVE_ACTOR, LIVE_SESSION, tick, verdict, digest, meta)
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn handle_dev_reload_request(
     stream: &mut ClientStream,
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &ReaderCtx,
 ) {
-    if ctx.profile == SessionProfile::ReadOnly {
-        let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
-        let body = jsonrpc_error_response(
-            id,
-            -32604,
-            "dev/reload_script blocked by session profile (readonly)",
-        );
-        send_reply(stream, "200 OK", body.as_bytes());
-        return;
-    }
-    let Some(id) = obj.get("id").filter(|v| !v.is_null()).cloned() else {
-        let body = jsonrpc_error_response(
-            serde_json::Value::Null,
-            -32600,
-            "invalid request: dev/reload_script requires non-null id",
-        );
-        send_reply(stream, "200 OK", body.as_bytes());
-        return;
-    };
     let params = obj
         .get("params")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let policy = DevReloadPolicy::from_u8(ctx.dev_reload_policy.load(Ordering::Acquire));
+    if let Some(reason) = dev_reload_denial_reason(ctx.profile, policy) {
+        let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let msg = match audit_dev_reload(
+            &ctx.journal_slot,
+            &ctx.dev_tick_ns,
+            &params,
+            AuditVerdict::Blocked,
+            "denied",
+            false,
+        ) {
+            Ok(()) => reason.to_owned(),
+            Err(err) => format!("{reason}; audit journal write failed: {err}"),
+        };
+        let body = jsonrpc_error_response(id, -32604, &msg);
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    }
+    let Some(id) = obj.get("id").filter(|v| !v.is_null()).cloned() else {
+        let body = match audit_dev_reload(
+            &ctx.journal_slot,
+            &ctx.dev_tick_ns,
+            &params,
+            AuditVerdict::Blocked,
+            "denied",
+            true,
+        ) {
+            Ok(()) => jsonrpc_error_response(
+                serde_json::Value::Null,
+                -32600,
+                "invalid request: dev/reload_script requires non-null id",
+            ),
+            Err(err) => jsonrpc_error_response(
+                serde_json::Value::Null,
+                -32604,
+                &format!("dev/reload_script blocked: audit journal write failed: {err}"),
+            ),
+        };
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    };
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
     if ctx
         .dev_tx
@@ -2508,13 +2796,16 @@ mod tests {
         drop(ro_bridge);
 
         // 3. Opt-in Sandbox bridge enforces auth, init, non-null id, batch block, and poll_wakeup peek.
+        let dir = TempDirGuard::new("sandbox-opt-in");
+        let journal = AuditJournal::open(dir.path()).unwrap();
         let mut bridge = LiveAxBridge::bind(
             "127.0.0.1:0".parse().unwrap(),
             "tok",
             SessionProfile::Sandbox,
         )
         .unwrap()
-        .with_dev_reload();
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal);
         let addr = bridge.local_addr();
         let host = format!("127.0.0.1:{}", addr.port());
         let c3 = thread::spawn(move || {
@@ -2590,6 +2881,10 @@ mod tests {
         assert!(woke_on_dev);
         assert_eq!(served, 2);
         assert_eq!(handler_calls, 1);
+        drop(bridge);
+        let report = crate::journal::verify_dir(dir.path());
+        assert_eq!(report.first_break, None, "{report:?}");
+        assert_eq!(report.records, 4, "{report:?}");
     }
 
     #[test]
@@ -2667,5 +2962,497 @@ mod tests {
         assert_eq!(bad_wire["ok"], false);
         assert_eq!(bad_wire["error"]["stage"], "fuic_decode");
         assert_eq!(exec.root_command_id(), Some(CommandNodeId(1)));
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::AtomicU64;
+            static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "forma-ax-dev-reload-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read_journal_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("audit-") && n.ends_with(".jsonl"))
+            })
+            .collect();
+        segments.sort();
+        let mut lines = Vec::new();
+        for seg in segments {
+            let text = std::fs::read_to_string(seg).unwrap();
+            for line in text.lines() {
+                lines.push(serde_json::from_str(line).unwrap());
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn dev_reload_rejects_generic_bearer_profile_and_audits_denial() {
+        let dir = TempDirGuard::new("reject-generic");
+        let journal = AuditJournal::open(dir.path()).unwrap();
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload()
+        .with_journal(journal);
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let params = serde_json::json!({ "bundle": "console.log(1)" });
+        let params_bytes = serde_json::to_vec(&params).unwrap();
+        let expected_sha = crate::journal::sha256_hex(&params_bytes);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "dev/reload_script",
+            "params": params,
+        })
+        .to_string();
+
+        let client = thread::spawn(move || {
+            let init = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(addr, &host, Some("tok"), &body);
+            (init, reload)
+        });
+
+        let mut handler_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            let _ = bridge.poll_dev_reload(|_| {
+                handler_calls += 1;
+                Ok(serde_json::json!({ "ok": true }))
+            });
+            thread::yield_now();
+        }
+        let (init, reload) = client.join().unwrap();
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(reload.contains("-32604"), "{reload}");
+        assert_eq!(handler_calls, 0);
+
+        drop(bridge);
+        let report = crate::journal::verify_dir(dir.path());
+        assert_eq!(report.first_break, None, "{report:?}");
+        assert_eq!(report.records, 1, "{report:?}");
+        let lines = read_journal_lines(dir.path());
+        let rec = &lines[0]["record"];
+        assert_eq!(rec["tool"], "dev/reload_script");
+        assert_eq!(rec["risk"], "destructive");
+        assert_eq!(rec["verdict"], "blocked");
+        assert_eq!(rec["dev_reload"]["outcome"], "denied");
+        assert_eq!(rec["dev_reload"]["payload_kind"], "js_bundle");
+        assert_eq!(rec["dev_reload"]["byte_len"], params_bytes.len() as u64);
+        assert_eq!(rec["dev_reload"]["payload_sha256"], expected_sha);
+    }
+
+    #[test]
+    fn dev_reload_records_sha256_chain_for_allow_and_rollback() {
+        let dir = TempDirGuard::new("allow-rollback");
+        let journal = AuditJournal::open(dir.path()).unwrap();
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal);
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let params_ok = serde_json::json!({ "bundle": "ok()", "dtcg_json": null });
+        let params_err = serde_json::json!({ "bundle": "bad()", "dtcg_json": "{}" });
+        let ok_bytes = serde_json::to_vec(&params_ok).unwrap();
+        let err_bytes = serde_json::to_vec(&params_err).unwrap();
+        let ok_sha = crate::journal::sha256_hex(&ok_bytes);
+        let err_sha = crate::journal::sha256_hex(&err_bytes);
+        let body_ok = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "dev/reload_script",
+            "params": params_ok,
+        })
+        .to_string();
+        let body_err = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "dev/reload_script",
+            "params": params_err,
+        })
+        .to_string();
+
+        let client = thread::spawn(move || {
+            let init = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let r_ok = send_http(addr, &host, Some("tok"), &body_ok);
+            let r_err = send_http(addr, &host, Some("tok"), &body_err);
+            (init, r_ok, r_err)
+        });
+
+        let mut call_idx = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            let _ = bridge.poll_dev_reload(|_| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    Ok(serde_json::json!({ "ok": true }))
+                } else {
+                    Err((-32000, "rollback".to_owned()))
+                }
+            });
+            thread::yield_now();
+        }
+        let (init, r_ok, r_err) = client.join().unwrap();
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(r_ok.contains("\"ok\":true"), "{r_ok}");
+        assert!(r_err.contains("-32000"), "{r_err}");
+        assert_eq!(call_idx, 2);
+
+        drop(bridge);
+        let report = crate::journal::verify_dir(dir.path());
+        assert_eq!(report.first_break, None, "{report:?}");
+        assert_eq!(report.records, 2, "{report:?}");
+        let lines = read_journal_lines(dir.path());
+        let l0 = &lines[0]["record"];
+        let l1 = &lines[1]["record"];
+        assert_eq!(l0["verdict"], "allowed");
+        assert_eq!(l0["dev_reload"]["outcome"], "allowed");
+        assert_eq!(l0["dev_reload"]["payload_kind"], "js_bundle");
+        assert_eq!(l0["dev_reload"]["byte_len"], ok_bytes.len() as u64);
+        assert_eq!(l0["dev_reload"]["payload_sha256"], ok_sha);
+        assert_eq!(lines[1]["prev_hash"], lines[0]["hash"]);
+        assert_eq!(l1["verdict"], "blocked");
+        assert_eq!(l1["dev_reload"]["outcome"], "rolled_back");
+        assert_eq!(l1["dev_reload"]["payload_kind"], "js_bundle+dtcg_json");
+        assert_eq!(l1["dev_reload"]["byte_len"], err_bytes.len() as u64);
+        assert_eq!(l1["dev_reload"]["payload_sha256"], err_sha);
+        assert!(
+            l1["tick_ns"].as_u64().unwrap() > l0["tick_ns"].as_u64().unwrap(),
+            "tick_ns must advance monotonically"
+        );
+    }
+
+    #[test]
+    fn dev_reload_fails_closed_when_audit_journal_write_fails() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        // Subcase A: pre-handler failure blocks execution (handler_calls == 0, -32604).
+        let dir_pre = TempDirGuard::new("fail-pre");
+        let journal_pre = AuditJournal::open(dir_pre.path()).unwrap();
+        let mut bridge_pre = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal_pre);
+        bridge_pre.set_journal_fail_writes(true);
+        let addr = bridge_pre.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let client_pre = thread::spawn(move || {
+            let init = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"x"}}"#,
+            );
+            (init, reload)
+        });
+        let mut pre_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client_pre.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge_pre.poll_once(&mut ctx).unwrap();
+            let _ = bridge_pre.poll_dev_reload(|_| {
+                pre_calls += 1;
+                Ok(serde_json::json!({ "ok": true }))
+            });
+            thread::yield_now();
+        }
+        let (init, reload) = client_pre.join().unwrap();
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(reload.contains("-32604"), "{reload}");
+        assert_eq!(pre_calls, 0);
+        drop(bridge_pre);
+
+        // Subcase B: post-handler mid-stream write failure never leaks Ok(result).
+        let dir_post = TempDirGuard::new("fail-post");
+        let journal_post = AuditJournal::open(dir_post.path()).unwrap();
+        let mut bridge_post = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal_post);
+        let addr_post = bridge_post.local_addr();
+        let host_post = format!("127.0.0.1:{}", addr_post.port());
+        let client_post = thread::spawn(move || {
+            let init = send_http(
+                addr_post,
+                &host_post,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                addr_post,
+                &host_post,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"x"}}"#,
+            );
+            (init, reload)
+        });
+        let slot = Arc::clone(&bridge_post.journal_slot);
+        let mut post_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client_post.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge_post.poll_once(&mut ctx).unwrap();
+            let _ = bridge_post.poll_dev_reload(|_| {
+                post_calls += 1;
+                if let Ok(Some(journal)) = clone_journal(&slot) {
+                    journal.lock().unwrap().set_fail_writes(true);
+                }
+                Ok(serde_json::json!({ "ok": true, "secret_leaked": true }))
+            });
+            thread::yield_now();
+        }
+        let (init_post, reload_post) = client_post.join().unwrap();
+        assert!(init_post.starts_with("HTTP/1.1 200"), "{init_post}");
+        assert!(reload_post.contains("-32604"), "{reload_post}");
+        assert!(!reload_post.contains("secret_leaked"), "{reload_post}");
+        assert_eq!(post_calls, 1);
+    }
+
+    #[test]
+    fn dev_reload_audits_ok_false_payload_as_rolled_back_and_denies_without_journal() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        // Subcase A: Ok({"ok": false, ...}) is audited as rolled_back.
+        let dir_a = TempDirGuard::new("ok-false");
+        let journal_a = AuditJournal::open(dir_a.path()).unwrap();
+        let mut bridge_a = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal_a);
+        let addr_a = bridge_a.local_addr();
+        let host_a = format!("127.0.0.1:{}", addr_a.port());
+        let client_a = thread::spawn(move || {
+            let init = send_http(
+                addr_a,
+                &host_a,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                addr_a,
+                &host_a,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"fuic_base64":"AAAA","bundle":null}}"#,
+            );
+            (init, reload)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client_a.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge_a.poll_once(&mut ctx).unwrap();
+            let _ = bridge_a.poll_dev_reload(|_| {
+                Ok(serde_json::json!({ "ok": false, "error": { "stage": "fuic_decode" } }))
+            });
+            thread::yield_now();
+        }
+        let (_, reload_a) = client_a.join().unwrap();
+        assert!(reload_a.contains("\"ok\":false"), "{reload_a}");
+        drop(bridge_a);
+        let report_a = crate::journal::verify_dir(dir_a.path());
+        assert_eq!(report_a.first_break, None, "{report_a:?}");
+        assert_eq!(report_a.records, 1, "{report_a:?}");
+        let lines_a = read_journal_lines(dir_a.path());
+        assert_eq!(lines_a[0]["record"]["verdict"], "blocked");
+        assert_eq!(lines_a[0]["record"]["dev_reload"]["outcome"], "rolled_back");
+        assert_eq!(
+            lines_a[0]["record"]["dev_reload"]["payload_kind"],
+            "fuic_ir"
+        );
+
+        // Subcase B: AllowExplicitDev without journal fails closed with -32604.
+        let mut bridge_b = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev);
+        let addr_b = bridge_b.local_addr();
+        let host_b = format!("127.0.0.1:{}", addr_b.port());
+        let client_b = thread::spawn(move || {
+            let init = send_http(
+                addr_b,
+                &host_b,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                addr_b,
+                &host_b,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"x"}}"#,
+            );
+            (init, reload)
+        });
+        let mut calls_b = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client_b.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge_b.poll_once(&mut ctx).unwrap();
+            let _ = bridge_b.poll_dev_reload(|_| {
+                calls_b += 1;
+                Ok(serde_json::json!({ "ok": true }))
+            });
+            thread::yield_now();
+        }
+        let (_, reload_b) = client_b.join().unwrap();
+        assert!(reload_b.contains("-32604"), "{reload_b}");
+        assert_eq!(calls_b, 0);
+        drop(bridge_b);
+
+        // Subcase C: ReadOnly + AllowExplicitDev + journal denies with -32604 and audits denial.
+        let dir_c = TempDirGuard::new("readonly-allow");
+        let journal_c = AuditJournal::open(dir_c.path()).unwrap();
+        let bridge_c = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap()
+        .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev)
+        .with_journal(journal_c);
+        let addr_c = bridge_c.local_addr();
+        let host_c = format!("127.0.0.1:{}", addr_c.port());
+        let reload_c = send_http(
+            addr_c,
+            &host_c,
+            Some("tok"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":null}}"#,
+        );
+        assert!(reload_c.contains("-32604"), "{reload_c}");
+        drop(bridge_c);
+        let report_c = crate::journal::verify_dir(dir_c.path());
+        assert_eq!(report_c.first_break, None, "{report_c:?}");
+        assert_eq!(report_c.records, 1, "{report_c:?}");
+        let lines_c = read_journal_lines(dir_c.path());
+        assert_eq!(lines_c[0]["record"]["verdict"], "blocked");
+        assert_eq!(lines_c[0]["record"]["dev_reload"]["outcome"], "denied");
+        assert_eq!(lines_c[0]["record"]["dev_reload"]["payload_kind"], "empty");
     }
 }

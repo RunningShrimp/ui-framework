@@ -56,6 +56,8 @@ pub struct IosSurface {
     host: IosHostState,
     drag_tracker: crate::common::drag_drop::DragDropTracker,
     clipboard_bridge: crate::common::stub::BridgeSlot<dyn crate::ios::IosClipboardBridge>,
+    permission_bridge: crate::common::stub::BridgeSlot<dyn crate::shell::OsPermissionBridge>,
+    pending_shell_events: std::collections::VecDeque<crate::shell::ShellEvent>,
 }
 
 impl std::fmt::Debug for IosSurface {
@@ -104,7 +106,17 @@ impl IosSurface {
             host: IosHostState::new(),
             drag_tracker: crate::common::drag_drop::DragDropTracker::new(),
             clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+            permission_bridge: crate::common::stub::BridgeSlot::default(),
+            pending_shell_events: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Install or clear an optional Swift host permission callback bridge (`SPEC-V6-04-R6`).
+    pub fn set_permission_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::shell::OsPermissionBridge>>,
+    ) {
+        self.permission_bridge.set(bridge);
     }
 
     /// Install or clear an optional Swift host `UIPasteboard` / `UIDragInteraction` bridge.
@@ -520,7 +532,30 @@ impl Default for IosSurface {
     }
 }
 
-impl crate::shell::OsShell for IosSurface {}
+impl crate::shell::OsShell for IosSurface {
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        crate::shell::query_permission_via_bridge(self.permission_bridge.as_deref(), "iOS", kind)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        crate::shell::request_permission_via_bridge(self.permission_bridge.as_deref(), "iOS", kind)
+    }
+
+    /// Forwarded from `UISceneDelegate::scene(_:openURLContexts:)`.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.pending_shell_events.drain(..).collect()
+    }
+}
 
 impl Surface for IosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {

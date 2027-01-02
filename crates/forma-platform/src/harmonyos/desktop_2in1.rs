@@ -14,8 +14,9 @@ use forma_runtime::{WindowId, capability_denied};
 
 use crate::harmonyos::framebuffer::HarmonyFormFactor;
 use crate::harmonyos::pc_ffi::{
-    OhosWindowProperties, query_window_avoid_area, query_window_properties,
-    set_window_decor_visible, udmf_roundtrip_probe, validate_udmf_drag_allowed,
+    OhosWindowProperties, pc_window_hooks, query_window_avoid_area, query_window_properties,
+    set_window_decor_visible, set_window_decor_visible_for_form_factor, udmf_roundtrip_probe,
+    validate_udmf_drag_allowed,
 };
 use crate::harmonyos::stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, TitlebarAvoidRect,
@@ -627,21 +628,84 @@ impl PcMultiWindowManager {
         Ok(id)
     }
 
-    /// 默认原生委托：因 `window.createWindow` 仅存在于 ArkTS `@ohos.window`，
-    /// `Mobile` 与 `Pc2In1` 均诚实返回 [`FormaError::CapabilityDenied`]。
+    /// 原生委托：在 `Pc2In1` 形态下若已通过 [`crate::harmonyos::pc_ffi::register_pc_window_hooks`]
+    /// 注册回调则走真实 `window.createWindow` 路径并登记返回的窗口 ID；未注册或 `Mobile` 形态诚实返回
+    /// [`FormaError::CapabilityDenied`]。
     ///
     /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]（非 OHOS 或 C-only Rust 路径不伪造 `Ok`）。
+    /// - `Mobile` 形态或未注册回调返回 [`FormaError::CapabilityDenied`]；
+    /// - 配置非法、重名、达到 [`MAX_PC_WINDOWS`]、返回 ID 为 `0`/重复返回 [`FormaError::InvalidOperation`]；
+    /// - 回调失败透传错误且不修改注册表。
     pub fn create_window_native(
         &mut self,
         config: OhosCreateWindowConfig,
     ) -> Result<WindowId, FormaError> {
         validate_multi_window_allowed(self.form_factor)?;
         config.validate()?;
-        Err(capability_denied(
-            OHOS_PC_MULTI_WINDOW_EXT,
-            "window.createWindow 仅存在于 ArkTS @ohos.window，请由 EntryAbility.ets 调用",
-        ))
+        if self.windows.len() >= MAX_PC_WINDOWS {
+            return Err(invalid_desktop(format!(
+                "PC 子窗数量已达上限 {MAX_PC_WINDOWS}"
+            )));
+        }
+        if self.windows.values().any(|w| w.name == config.name) {
+            return Err(invalid_desktop(format!("PC 子窗名称重复: {}", config.name)));
+        }
+        let Some(hooks) = pc_window_hooks() else {
+            return Err(capability_denied(
+                OHOS_PC_MULTI_WINDOW_EXT,
+                "window.createWindow 原生回调未注册，请经 EntryAbility.ets 注册或调用",
+            ));
+        };
+        let raw_id = hooks.create_window(&config)?;
+        if raw_id == 0 {
+            return Err(invalid_desktop("PC 原生 create_window 返回无效窗口 ID 0"));
+        }
+        let id = WindowId(raw_id);
+        if self.windows.contains_key(&id) {
+            return Err(invalid_desktop(format!("PC 原生窗口 ID 重复: {raw_id}")));
+        }
+        if let Some(next) = raw_id.checked_add(1) {
+            self.next_id = self.next_id.max(next);
+        }
+        self.windows.insert(id, config);
+        Ok(id)
+    }
+
+    /// 原生委托：在 `Pc2In1` 形态下通过已注册回调销毁子窗（失败保留记录避免泄漏句柄）。
+    ///
+    /// # Errors
+    /// - `Mobile` 形态或未注册回调返回 [`FormaError::CapabilityDenied`]；
+    /// - 句柄不存在返回 [`FormaError::InvalidOperation`]；
+    /// - 回调失败透传错误。
+    pub fn close_window_native(&mut self, id: WindowId) -> Result<(), FormaError> {
+        validate_multi_window_allowed(self.form_factor)?;
+        let name = self
+            .windows
+            .get(&id)
+            .map(|cfg| cfg.name.clone())
+            .ok_or_else(|| invalid_desktop(format!("PC 子窗不存在或已关闭: {id:?}")))?;
+        let Some(hooks) = pc_window_hooks() else {
+            return Err(capability_denied(
+                OHOS_PC_MULTI_WINDOW_EXT,
+                "destroyWindow 原生回调未注册，请经 EntryAbility.ets 注册或调用",
+            ));
+        };
+        hooks.destroy_window(id.0, &name)?;
+        self.windows.remove(&id);
+        Ok(())
+    }
+
+    /// 原生委托：按当前设备形态设置窗口装饰显隐（`Mobile` 形态即使已注册回调也显式拒绝）。
+    ///
+    /// # Errors
+    /// - `Mobile` 形态或未注册回调返回 [`FormaError::CapabilityDenied`]；
+    /// - 回调失败透传错误。
+    pub fn set_window_decor_visible(
+        &self,
+        window_id: i32,
+        visible: bool,
+    ) -> Result<(), FormaError> {
+        set_window_decor_visible_for_form_factor(self.form_factor, window_id, visible)
     }
 
     /// 在 `Pc2In1` 形态下经宿主闭包调用 `destroyWindow()` 后注销句柄。
@@ -790,6 +854,7 @@ mod tests {
     #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
     #[test]
     fn desktop_native_ffi_returns_capability_denied_off_ohos() {
+        let _hook_lock = crate::harmonyos::pc_ffi::lock_pc_window_hooks_for_test();
         let mut chain = ImmersiveTitlebarChain::new(1920.0, 1080.0).unwrap();
         assert!(matches!(
             chain.hide_window_decor_native(1),
@@ -820,6 +885,7 @@ mod tests {
 
     #[test]
     fn pc_multi_window_creates_lists_and_closes_windows_atomically() {
+        let _hook_lock = crate::harmonyos::pc_ffi::lock_pc_window_hooks_for_test();
         let mut manager = PcMultiWindowManager::new(HarmonyFormFactor::Pc2In1);
         assert_eq!(manager.form_factor(), HarmonyFormFactor::Pc2In1);
         assert_eq!(manager.window_count(), 0);
@@ -1055,5 +1121,212 @@ mod tests {
             payload.into_unified_drop_for(HarmonyFormFactor::Pc2In1),
             Ok(forma_kernel::DragDropEvent::Drop(_, 12.0, 24.0))
         ));
+    }
+
+    #[test]
+    fn pc_create_window_and_decor_visible_route_through_registered_hooks() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::harmonyos::pc_ffi::{
+            OHOS_WINDOW_DECOR_EXT, OhosPcWindowHooks, clear_pc_window_hooks,
+            lock_pc_window_hooks_for_test, register_pc_window_hooks, set_window_decor_visible,
+            set_window_decor_visible_for_form_factor,
+        };
+
+        struct RecordingPcHooks {
+            next_id: AtomicU64,
+            created: Mutex<Vec<(u64, String)>>,
+            destroyed: Mutex<Vec<(u64, String)>>,
+            decor_calls: Mutex<Vec<(i32, bool)>>,
+            fail_create: Mutex<bool>,
+            fail_destroy: Mutex<bool>,
+        }
+
+        impl OhosPcWindowHooks for RecordingPcHooks {
+            fn create_window(&self, config: &OhosCreateWindowConfig) -> Result<u64, FormaError> {
+                if *self.fail_create.lock().unwrap() {
+                    return Err(invalid_desktop("hook create failure"));
+                }
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                self.created.lock().unwrap().push((id, config.name.clone()));
+                Ok(id)
+            }
+
+            fn destroy_window(&self, window_id: u64, name: &str) -> Result<(), FormaError> {
+                if *self.fail_destroy.lock().unwrap() {
+                    return Err(invalid_desktop("hook destroy failure"));
+                }
+                self.destroyed
+                    .lock()
+                    .unwrap()
+                    .push((window_id, name.to_owned()));
+                Ok(())
+            }
+
+            fn set_window_decor_visible(
+                &self,
+                window_id: i32,
+                visible: bool,
+            ) -> Result<(), FormaError> {
+                self.decor_calls.lock().unwrap().push((window_id, visible));
+                Ok(())
+            }
+        }
+
+        struct ClearHooksGuard;
+        impl Drop for ClearHooksGuard {
+            fn drop(&mut self) {
+                clear_pc_window_hooks();
+            }
+        }
+
+        let _lock = lock_pc_window_hooks_for_test();
+        let _guard = ClearHooksGuard;
+        clear_pc_window_hooks();
+
+        let mut manager = PcMultiWindowManager::new(HarmonyFormFactor::Pc2In1);
+        assert!(matches!(
+            manager.create_window_native(OhosCreateWindowConfig::dialog("unhooked", 320, 240)),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(matches!(
+            set_window_decor_visible(1, false),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_WINDOW_DECOR_EXT
+        ));
+
+        let hooks = Arc::new(RecordingPcHooks {
+            next_id: AtomicU64::new(100),
+            created: Mutex::new(Vec::new()),
+            destroyed: Mutex::new(Vec::new()),
+            decor_calls: Mutex::new(Vec::new()),
+            fail_create: Mutex::new(false),
+            fail_destroy: Mutex::new(false),
+        });
+        register_pc_window_hooks(hooks.clone());
+
+        let id1 = manager
+            .create_window_native(OhosCreateWindowConfig::dialog("win_a", 640, 480))
+            .unwrap();
+        let id2 = manager
+            .create_window_native(OhosCreateWindowConfig::dialog("win_b", 500, 400))
+            .unwrap();
+        assert_eq!(id1, WindowId(100));
+        assert_eq!(id2, WindowId(101));
+        assert_eq!(manager.window_count(), 2);
+
+        // Hook error leaves window registry unchanged.
+        *hooks.fail_create.lock().unwrap() = true;
+        assert!(matches!(
+            manager.create_window_native(OhosCreateWindowConfig::dialog("win_fail", 400, 300)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(manager.window_count(), 2);
+        *hooks.fail_create.lock().unwrap() = false;
+
+        // Destroy one window independently; sibling stays alive.
+        *hooks.fail_destroy.lock().unwrap() = true;
+        assert!(matches!(
+            manager.close_window_native(id1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(manager.get_window(id1).is_some());
+        *hooks.fail_destroy.lock().unwrap() = false;
+
+        manager.close_window_native(id1).unwrap();
+        assert!(manager.get_window(id1).is_none());
+        assert!(manager.get_window(id2).is_some());
+
+        // Decor visibility routes through registered hook on PC.
+        set_window_decor_visible(100, false).unwrap();
+        set_window_decor_visible_for_form_factor(HarmonyFormFactor::Pc2In1, 101, true).unwrap();
+        manager.set_window_decor_visible(101, false).unwrap();
+        let mut chain = ImmersiveTitlebarChain::new(1280.0, 800.0).unwrap();
+        chain.hide_window_decor_native(101).unwrap();
+        assert_eq!(chain.completed_steps(), vec![TitlebarStep::DecorHidden]);
+
+        assert_eq!(
+            *hooks.created.lock().unwrap(),
+            vec![(100, "win_a".to_owned()), (101, "win_b".to_owned())]
+        );
+        assert_eq!(
+            *hooks.destroyed.lock().unwrap(),
+            vec![(100, "win_a".to_owned())]
+        );
+        assert_eq!(
+            *hooks.decor_calls.lock().unwrap(),
+            vec![(100, false), (101, true), (101, false), (101, false)]
+        );
+    }
+
+    #[test]
+    fn mobile_rejects_pc_multi_window_hooks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::harmonyos::pc_ffi::{
+            OHOS_WINDOW_DECOR_EXT, OhosPcWindowHooks, clear_pc_window_hooks,
+            lock_pc_window_hooks_for_test, register_pc_window_hooks,
+            set_window_decor_visible_for_form_factor,
+        };
+
+        struct CountingHooks(AtomicUsize);
+        impl OhosPcWindowHooks for CountingHooks {
+            fn create_window(&self, _config: &OhosCreateWindowConfig) -> Result<u64, FormaError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(77)
+            }
+
+            fn destroy_window(&self, _window_id: u64, _name: &str) -> Result<(), FormaError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn set_window_decor_visible(
+                &self,
+                _window_id: i32,
+                _visible: bool,
+            ) -> Result<(), FormaError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct ClearHooksGuard;
+        impl Drop for ClearHooksGuard {
+            fn drop(&mut self) {
+                clear_pc_window_hooks();
+            }
+        }
+
+        let _lock = lock_pc_window_hooks_for_test();
+        let _guard = ClearHooksGuard;
+        let hooks = Arc::new(CountingHooks(AtomicUsize::new(0)));
+        register_pc_window_hooks(hooks.clone());
+
+        let mut mobile = PcMultiWindowManager::new(HarmonyFormFactor::Mobile);
+        assert!(matches!(
+            mobile.create_window_native(OhosCreateWindowConfig::dialog("sub", 320, 240)),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(matches!(
+            mobile.close_window_native(WindowId(77)),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(matches!(
+            mobile.set_window_decor_visible(1, false),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_WINDOW_DECOR_EXT
+        ));
+        assert!(matches!(
+            set_window_decor_visible_for_form_factor(HarmonyFormFactor::Mobile, 1, false),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_WINDOW_DECOR_EXT
+        ));
+        assert_eq!(hooks.0.load(Ordering::SeqCst), 0);
     }
 }

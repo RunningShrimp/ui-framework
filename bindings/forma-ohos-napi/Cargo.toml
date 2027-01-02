@@ -24,9 +24,31 @@ default = []
 # ArkTS proc-macro NAPI exports are intentionally absent until `napi-ohos` and
 # `napi-derive-ohos` are registered in `docs/design/DEPENDENCY-REGISTRY.md`.
 # HarmonyOS hosts load the C-ABI surface in `src/capi.rs` via `dlopen`/`dlsym`.
+# Optional font/CJK feature matrix (`SPEC-V6-03-R2`).
+# Stripped `aarch64-unknown-linux-ohos` `libforma_ohos_napi.so` byte budgets
+# (`panic = "abort"`, `opt-level = "z"`, `lto = "fat"`, `discard-eh.lds`; hard gate: <= 2,500,000 B;
+# empirical Wave 50 measurements recorded in `ADR-029`):
+#   - `default = []`: baseline CPU-only runtime with zero bundled fonts or ICU4X dict
+#     (2,345,232 B, PASS; enforced by `scripts/build-ohos-host.sh`).
+#   - `system-fonts`: forwards `forma-runtime/system-fonts` (fontique discovery);
+#     2,348,520 B (PASS, opt-in; disabled in `default` because HarmonyOS hosts register font packs via `register_font_data`).
+#   - `embedded-latin-font` / `latin-only`: adds `NotoSans-Regular.ttf` (~607 KiB asset payload);
+#     2,976,936 B (OVER 2,500,000 B ceiling — external font-pack mode only).
+#   - `cjk-segmentation` / `cjk-lite`: adds ICU4X complex-script segmentation plus Latin fallback;
+#     6,028,616 B (OVER 2,500,000 B ceiling — opt-in / external font-pack mode only).
+#   - `embedded-cjk-font` / `full-cjk`: adds `NotoSansSC-Regular.otf` (~1.74 MiB asset payload) on
+#     top of `latin-only` + `cjk-segmentation`; 7,853,400 B (OVER — NEVER enable in `default`).
+#   - `gpu`: opt-in `wgpu` / `VK_OHOS_surface` `SceneDirect` bridge (`SPEC-V6-03-R4`);
+#     2,345,088 B (compiles, but fat LTO strips `wgpu` while `lib.rs`/`capi.rs` still instantiate
+#     `CpuBackend` — re-measure once live `SceneDirect` is wired; NEVER enable in `default`).
+gpu = ["forma-render/gpu", "forma-platform/gpu"]
+system-fonts = ["forma-runtime/system-fonts"]
 embedded-latin-font = ["forma-runtime/embedded-latin-font"]
 embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
+latin-only = ["embedded-latin-font"]
+cjk-lite = ["embedded-latin-font", "cjk-segmentation"]
+full-cjk = ["embedded-latin-font", "embedded-cjk-font", "cjk-segmentation"]
 
 [lints.rust]
 unsafe_code = "deny"

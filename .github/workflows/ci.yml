@@ -121,7 +121,11 @@ jobs:
           export XDG_RUNTIME_DIR
           chmod 0700 "$XDG_RUNTIME_DIR"
           WESTON_PID=""
+          WAYLAND_OUT=""
           cleanup() {
+            if [ -n "$WAYLAND_OUT" ]; then
+              rm -f "$WAYLAND_OUT"
+            fi
             if [ -n "$WESTON_PID" ]; then
               kill "$WESTON_PID" 2>/dev/null || true
               wait "$WESTON_PID" 2>/dev/null || true
@@ -137,6 +141,10 @@ jobs:
           done
           test -S "$XDG_RUNTIME_DIR/forma-test"
           WAYLAND_DISPLAY=forma-test cargo test -p forma-platform --features "linux-wayland,gpu" -- --ignored wayland_scene_direct_accepts_surface_with_zero_shm_writes --nocapture
+          WAYLAND_OUT="$(mktemp)"
+          WAYLAND_DISPLAY=forma-test cargo test -p forma-platform --features linux-wayland --lib -- \
+            --ignored --exact linux::wayland::hybrid::tests::live_tests::wayland_weston_subsurface_mount_position_z_order_destroy --nocapture | tee "$WAYLAND_OUT"
+          grep -qE '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$WAYLAND_OUT"
 
       # Wave 38: PR-blocking headless Xvfb X11 backend unit + live smoke tests.
       - name: linux x11 xvfb tests & live smoke
@@ -145,6 +153,11 @@ jobs:
           set -euo pipefail
           xvfb-run -a cargo test -p forma-platform --features linux-x11
           xvfb-run -a cargo test -p forma-platform --features linux-x11 -- --ignored x11_live_xvfb_smoke --nocapture
+          X11_SHAPE_OUT="$(mktemp)"
+          trap 'rm -f "$X11_SHAPE_OUT"' EXIT
+          xvfb-run -a cargo test -p forma-platform --features linux-x11 --lib -- \
+            --ignored --exact linux::x11::tests::x11_hybrid_shape_live_xvfb --nocapture | tee "$X11_SHAPE_OUT"
+          grep -qE '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$X11_SHAPE_OUT"
 
       # Wave 45: pure-Rust XDG Desktop Portal D-Bus backend & Wayland/X11 appearance listeners.
       - name: linux portal clippy/test
@@ -272,8 +285,8 @@ jobs:
           targets: x86_64-pc-windows-gnu aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
-      # Linux gtk-ffi 已在 gates job (ci.yml:150-155) 原生测试;此处允许在无 podman runner 上显式跳过。
-      - run: bash scripts/cross-check.sh --allow-skip-podman
+      # Linux gtk-ffi 已在 gates job (ci.yml:159-165) 原生测试;此处显式声明跳过重复的 Podman gtk-ffi 检查(scripts/cross-check.sh 默认对缺失 podman fail-closed)。
+      - run: bash scripts/cross-check.sh --skip-gtk-podman-ci-native
 
   standalone-workspaces:
     name: standalone workspaces (apps + ohos-napi + uniffi + embedded)
@@ -354,6 +367,73 @@ jobs:
           assert "exit 1" in gate_block, "scripts/build-ohos-host.sh size gate missing exit 1"
           print("PASS: binding size profiles, forma-uniffi unwind safety, and OHOS gate script intact")
           PY
+          if ! rustup target list --installed | grep -qx aarch64-unknown-linux-ohos; then
+            rustup target add aarch64-unknown-linux-ohos
+          fi
+          cargo check -p forma-platform --target aarch64-unknown-linux-ohos
+          cargo check -p forma-render --features gpu --target aarch64-unknown-linux-ohos
+          if [ -n "${OHOS_NDK_HOME:-}" ] && [ -d "${OHOS_NDK_HOME}" ]; then
+            ndk_root="${OHOS_NDK_HOME}"
+            if [ -d "${ndk_root}/native/llvm/bin" ] && [ -d "${ndk_root}/native/sysroot" ]; then
+              ndk_root="${ndk_root}/native"
+            fi
+            llvm_bin="${ndk_root}/llvm/bin"
+            sysroot="${ndk_root}/sysroot"
+            for tool in "${llvm_bin}/clang" "${llvm_bin}/clang++" "${llvm_bin}/llvm-ar" "${llvm_bin}/llvm-strip"; do
+              if [ ! -x "$tool" ]; then
+                echo "ERROR: OHOS_NDK_HOME missing executable: $tool" >&2
+                exit 1
+              fi
+            done
+            if [ ! -d "$sysroot" ]; then
+              echo "ERROR: OHOS_NDK_HOME missing sysroot directory: $sysroot" >&2
+              exit 1
+            fi
+            ohos_work_dir="$(mktemp -d)"
+            cleanup_ohos_build() {
+              rm -rf "$ohos_work_dir"
+              rm -f bindings/forma-ohos-napi/Cargo.lock
+            }
+            trap cleanup_ohos_build EXIT
+            cat > "${ohos_work_dir}/ohos-clang.sh" <<EOF
+          #!/usr/bin/env bash
+          exec "${llvm_bin}/clang" --target=aarch64-linux-ohos --sysroot="${sysroot}" "\$@"
+          EOF
+            chmod +x "${ohos_work_dir}/ohos-clang.sh"
+            cat > "${ohos_work_dir}/discard-eh.lds" <<'EOF'
+          SECTIONS {
+            /DISCARD/ : {
+              *(.eh_frame)
+              *(.eh_frame.*)
+              *(.eh_frame_hdr)
+              *(.gcc_except_table)
+              *(.gcc_except_table.*)
+            }
+          } INSERT AFTER .text;
+          EOF
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="${ohos_work_dir}/ohos-clang.sh"
+            export CC_aarch64_unknown_linux_ohos="${ohos_work_dir}/ohos-clang.sh"
+            export CXX_aarch64_unknown_linux_ohos="${llvm_bin}/clang++"
+            export AR_aarch64_unknown_linux_ohos="${llvm_bin}/llvm-ar"
+            RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
+            cargo rustc --manifest-path bindings/forma-ohos-napi/Cargo.toml \
+              --profile release-small --lib --crate-type cdylib \
+              --target aarch64-unknown-linux-ohos -- \
+              -C link-arg=-Wl,--no-eh-frame-hdr \
+              -C link-arg=-Wl,-T,"${ohos_work_dir}/discard-eh.lds"
+            so_src="bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release-small/libforma_ohos_napi.so"
+            so_stripped="${ohos_work_dir}/libforma_ohos_napi.so"
+            cp "$so_src" "$so_stripped"
+            "${llvm_bin}/llvm-strip" "$so_stripped"
+            so_bytes="$(wc -c < "$so_stripped" | tr -d '[:space:]')"
+            echo "libforma_ohos_napi.so stripped: ${so_bytes} / 2500000 B"
+            if [ "$so_bytes" -gt 2500000 ]; then
+              echo "ERROR: libforma_ohos_napi.so stripped (${so_bytes} B) > 2500000 B" >&2
+              exit 1
+            fi
+          else
+            echo "PENDING-CI-OHOS-SDK: OHOS_NDK_HOME not set or missing; skipping libforma_ohos_napi.so cdylib build & <= 2,500,000 B size gate (never proxy with host .so)"
+          fi
 
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
@@ -469,13 +549,21 @@ jobs:
           wasm-opt --version | grep -q '134'
           bash scripts/check-web-e2e.sh
 
+      - name: upload wasm size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-size-report-ci-smoke
+          path: target/wasm-size-report.json
+          if-no-files-found: error
+
   miri:
     name: miri (forma-kernel)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-10-15
           components: miri, rust-src
@@ -491,7 +579,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-10-15
       - uses: Swatinem/rust-cache@v2
@@ -512,12 +600,12 @@ jobs:
             echo "ERROR: scripts/lsan-gpu.supp has no leak rules" >&2
             exit 1
           fi
-          if printf '%s\n' "$non_empty" | grep -qvE '^leak:'; then
-            echo "ERROR: scripts/lsan-gpu.supp contains a rule not starting with '^leak:'" >&2
+          if printf '%s\n' "$non_empty" | grep -qiE '^leak:.*(forma|vello|wgpu)'; then
+            echo "ERROR: scripts/lsan-gpu.supp contains forbidden crate suppression" >&2
             exit 1
           fi
-          if printf '%s\n' "$non_empty" | grep -qiE 'forma|vello|wgpu|\.\*|:\*$'; then
-            echo "ERROR: scripts/lsan-gpu.supp contains forbidden crate or wildcard suppression" >&2
+          if printf '%s\n' "$non_empty" | grep -qvE '^leak:lib[A-Za-z0-9_-]{3,}(\.so(\.[0-9]+)*)?$'; then
+            echo "ERROR: scripts/lsan-gpu.supp contains a rule that is not a strict driver library name" >&2
             exit 1
           fi
       - name: asan/lsan (forma-render & forma-platform CPU, unsuppressed)

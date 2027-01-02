@@ -23,6 +23,8 @@ use forma_kernel::FormaError;
 pub(crate) const MAX_EXTERNAL_TEXTURES: usize = 256;
 /// Hard cap on total tracked slot entries including retired generation tombstones.
 pub(crate) const MAX_EXTERNAL_TEXTURE_SLOTS: usize = 1024;
+/// Number of oldest evictable (`generation < u32::MAX`) tombstones evicted per reclaim pass.
+const TOMBSTONE_RECLAIM_BATCH: usize = 128;
 /// Matches `forma_kernel::MAX_OCCLUDING_RECTS` (`128 * 16 B + 64 B header = 2,112 B`).
 const MAX_SHADER_OCCLUDERS: usize = forma_kernel::MAX_OCCLUDING_RECTS;
 /// Per-frame hard cap for external-texture composite UBO slots (`2,112 B` each).
@@ -31,6 +33,27 @@ const MAX_EXT_DRAW_UNIFORMS: usize = 64;
 const MAX_WIDE_COLOR_UNIFORMS: usize = 256;
 const EXT_TEX_UBO_BYTES: u64 = 64 + (MAX_SHADER_OCCLUDERS as u64) * 16;
 const WIDE_COLOR_UBO_BYTES: u64 = 80;
+
+/// Required offscreen texture usages for promoting to `Rgba16Float` (deliberately excludes
+/// `STORAGE_BINDING` because `vello 0.9.0` renders into `Rgba8Unorm` `overlay_pool`).
+pub(crate) const REQUIRED_OFFSCREEN_HDR_USAGES: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT
+        .union(wgpu::TextureUsages::TEXTURE_BINDING)
+        .union(wgpu::TextureUsages::COPY_SRC)
+        .union(wgpu::TextureUsages::COPY_DST);
+
+/// Probes whether `Rgba16Float` is filterable and supports [`REQUIRED_OFFSCREEN_HDR_USAGES`].
+pub(crate) fn rgba16f_format_usable(adapter: &wgpu::Adapter) -> (bool, bool) {
+    let features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    let filterable = features
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+    let usable = filterable
+        && features
+            .allowed_usages
+            .contains(REQUIRED_OFFSCREEN_HDR_USAGES);
+    (filterable, usable)
+}
 
 /// Configuration passed to [`GpuBackend::new_with_config`] (`SPEC-V5-06-R2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,38 +84,74 @@ fn external_source_kind(format: wgpu::TextureFormat) -> Option<u32> {
     }
 }
 
-struct ExternalTextureEntry {
-    generation: u32,
-    _texture: wgpu::Texture,
-    _view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
-    src_kind: u32,
+pub(crate) struct ExternalTextureEntry {
+    pub(crate) generation: u32,
+    pub(crate) _texture: wgpu::Texture,
+    pub(crate) _view: wgpu::TextureView,
+    pub(crate) bind_group: wgpu::BindGroup,
+    pub(crate) src_kind: u32,
 }
 
 struct ExternalTextureSlot {
     /// Highest generation ever registered or unregistered for this `index`.
     generation: u32,
+    /// `0` while live; monotonically assigned (`>= 1`) when transitioned to a tombstone.
+    retired_seq: u64,
     /// `None` = tombstone for a dropped generation (prevents stale resurrection).
     entry: Option<ExternalTextureEntry>,
 }
 
-/// Generation-guarded external texture registry (`SPEC-V5-06-R2`).
+/// Generation-guarded external texture registry (`SPEC-V5-06-R2`, `SPEC-V6-02-R2`).
 ///
-/// Index-recycling & tombstone policy:
-/// - Slots are keyed by `NativeViewId.index` inside a bounded `HashMap` (`<= MAX_EXTERNAL_TEXTURE_SLOTS = 1024`).
-/// - Unregistering sets `entry = None` while keeping `generation` as a tombstone so stale/dropped IDs
-///   at `<= generation` deterministically fail with [`FormaError::StaleNode`].
-/// - Tombstones are never auto-evicted within a backend lifetime (eviction would allow resurrecting
-///   stale IDs); callers recycle an index by registering a strictly greater `generation`, which
-///   replaces the tombstone slot in place without consuming additional slot capacity.
+/// Index-recycling & bounded tombstone policy:
+/// - Slots are keyed by `NativeViewId.index` inside a bounded `HashMap`
+///   (`<= MAX_EXTERNAL_TEXTURE_SLOTS = 1024`, live entries `<= MAX_EXTERNAL_TEXTURES = 256`).
+/// - Unregistering sets `entry = None` and assigns a monotonically increasing `retired_seq`
+///   so stale/dropped IDs at `<= generation` deterministically fail with [`FormaError::StaleNode`].
+/// - When inserting an absent `index` at full slot capacity (`live_count < MAX_EXTERNAL_TEXTURES`),
+///   up to `TOMBSTONE_RECLAIM_BATCH` oldest tombstones with `generation < u32::MAX` are evicted;
+///   `u32::MAX` tombstones stay pinned per-index (matching `NativeViewArena::release`) so they
+///   never poison `retired_floor_generation` to `u32::MAX`.
+/// - Evicted generations are bounded by `(retired_floor_generation, evicted_index_range)`.
+///   Lookups check live/tombstoned `slots` first (preserving long-lived low-gen live slots);
+///   absent indices return [`FormaError::StaleNode`] iff `index` lies inside
+///   `[min_evicted_idx, max_evicted_idx]` and `generation <= retired_floor_generation`.
+/// - Interleaved OS-owned overlay slots whose `index` lies inside
+///   `[min_evicted_idx, max_evicted_idx]` with `generation <= retired_floor_generation`
+///   fail closed with [`FormaError::StaleNode`]; fresh `NativeViewArena::allocate()` indices
+///   above `max_evicted_idx` continue to work at `generation = 1`.
 #[derive(Default)]
 pub(crate) struct ExternalTextureTable {
     slots: std::collections::HashMap<u32, ExternalTextureSlot>,
     live_count: usize,
+    /// Pre-incremented on every `unregister` (first retired slot gets `1`, live stays `0`).
+    next_retired_seq: u64,
+    /// Monotonic high-water mark of evicted generations (always `< u32::MAX` due to pinning).
+    retired_floor_generation: u32,
+    /// Inclusive `(min_index, max_index)` interval containing all evicted slot indices.
+    evicted_index_range: Option<(u32, u32)>,
 }
 
 impl ExternalTextureTable {
-    fn precheck_register(&self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+    fn is_evicted_by_floor(&self, view_id: forma_kernel::NativeViewId) -> bool {
+        self.evicted_index_range.is_some_and(|(min, max)| {
+            view_id.index >= min
+                && view_id.index <= max
+                && view_id.generation <= self.retired_floor_generation
+        })
+    }
+
+    fn has_evictable_tombstone(&self) -> bool {
+        // Tombstones at `u32::MAX` stay pinned permanently to prevent global floor poisoning.
+        self.slots
+            .values()
+            .any(|slot| slot.entry.is_none() && slot.generation < u32::MAX)
+    }
+
+    pub(crate) fn precheck_register(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Result<(), FormaError> {
         if view_id.generation == 0 {
             return Err(FormaError::StaleNode);
         }
@@ -110,22 +169,60 @@ impl ExternalTextureTable {
             }
             return Ok(());
         }
-        if self.slots.len() >= MAX_EXTERNAL_TEXTURE_SLOTS {
-            return Err(FormaError::InvalidOperation {
-                reason: format!(
-                    "external texture slot limit exceeded ({MAX_EXTERNAL_TEXTURE_SLOTS})"
-                ),
-            });
+        if self.is_evicted_by_floor(view_id) {
+            return Err(FormaError::StaleNode);
         }
         if self.live_count >= MAX_EXTERNAL_TEXTURES {
             return Err(FormaError::InvalidOperation {
                 reason: format!("external texture limit exceeded ({MAX_EXTERNAL_TEXTURES})"),
             });
         }
+        if self.slots.len() >= MAX_EXTERNAL_TEXTURE_SLOTS && !self.has_evictable_tombstone() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "external texture slot limit exceeded ({MAX_EXTERNAL_TEXTURE_SLOTS})"
+                ),
+            });
+        }
         Ok(())
     }
 
-    fn commit_register(
+    fn reclaim_oldest_tombstones_if_needed(&mut self) -> Result<(), FormaError> {
+        if self.slots.len() < MAX_EXTERNAL_TEXTURE_SLOTS || self.live_count >= MAX_EXTERNAL_TEXTURES
+        {
+            return Ok(());
+        }
+        let mut tombstones: Vec<(u64, u32)> = self
+            .slots
+            .iter()
+            .filter_map(|(&index, slot)| {
+                (slot.entry.is_none() && slot.generation < u32::MAX)
+                    .then_some((slot.retired_seq, index))
+            })
+            .collect();
+        if tombstones.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "external texture slot limit exceeded ({MAX_EXTERNAL_TEXTURE_SLOTS}): all tombstones pinned at u32::MAX"
+                ),
+            });
+        }
+        tombstones.sort_unstable();
+        let evict_count = TOMBSTONE_RECLAIM_BATCH.min(tombstones.len());
+        for (_, index) in tombstones.into_iter().take(evict_count) {
+            if let Some(evicted) = self.slots.remove(&index) {
+                self.retired_floor_generation =
+                    self.retired_floor_generation.max(evicted.generation);
+                self.evicted_index_range = Some(match self.evicted_index_range {
+                    Some((min, max)) => (min.min(index), max.max(index)),
+                    None => (index, index),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_register(
         &mut self,
         view_id: forma_kernel::NativeViewId,
         entry: ExternalTextureEntry,
@@ -134,15 +231,18 @@ impl ExternalTextureTable {
         if let Some(slot) = self.slots.get_mut(&view_id.index) {
             let was_live = slot.entry.is_some();
             slot.generation = view_id.generation;
+            slot.retired_seq = 0;
             slot.entry = Some(entry);
             if !was_live {
                 self.live_count = self.live_count.saturating_add(1);
             }
         } else {
+            self.reclaim_oldest_tombstones_if_needed()?;
             self.slots.insert(
                 view_id.index,
                 ExternalTextureSlot {
                     generation: view_id.generation,
+                    retired_seq: 0,
                     entry: Some(entry),
                 },
             );
@@ -151,7 +251,10 @@ impl ExternalTextureTable {
         Ok(())
     }
 
-    fn unregister(&mut self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+    pub(crate) fn unregister(
+        &mut self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Result<(), FormaError> {
         if view_id.generation == 0 {
             return Err(FormaError::StaleNode);
         }
@@ -161,7 +264,9 @@ impl ExternalTextureTable {
         if slot.generation != view_id.generation || slot.entry.is_none() {
             return Err(FormaError::StaleNode);
         }
+        self.next_retired_seq = self.next_retired_seq.saturating_add(1);
         slot.entry = None;
+        slot.retired_seq = self.next_retired_seq;
         self.live_count = self.live_count.saturating_sub(1);
         Ok(())
     }
@@ -169,31 +274,76 @@ impl ExternalTextureTable {
     /// Validate a `NativeViewId` against the registry.
     ///
     /// Returns `Ok(true)` if live and registered, `Ok(false)` if never registered (OS-owned
-    /// `HybridSurfaceHost` overlay slot), or `Err(StaleNode)` if `gen == 0`, stale, or dropped.
-    fn lookup_status(&self, view_id: forma_kernel::NativeViewId) -> Result<bool, FormaError> {
+    /// `HybridSurfaceHost` overlay slot outside the evicted floor range), or `Err(StaleNode)`
+    /// if `gen == 0`, stale, dropped, or evicted under the floor range.
+    pub(crate) fn lookup_status(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Result<bool, FormaError> {
         if view_id.generation == 0 {
             return Err(FormaError::StaleNode);
         }
-        let Some(slot) = self.slots.get(&view_id.index) else {
+        if let Some(slot) = self.slots.get(&view_id.index) {
+            if view_id.generation < slot.generation {
+                return Err(FormaError::StaleNode);
+            }
+            if view_id.generation == slot.generation {
+                return match slot.entry.as_ref() {
+                    Some(entry) if entry.generation == view_id.generation => Ok(true),
+                    _ => Err(FormaError::StaleNode),
+                };
+            }
             return Ok(false);
-        };
-        if view_id.generation < slot.generation {
-            return Err(FormaError::StaleNode);
         }
-        if view_id.generation == slot.generation {
-            return match slot.entry.as_ref() {
-                Some(entry) if entry.generation == view_id.generation => Ok(true),
-                _ => Err(FormaError::StaleNode),
-            };
+        if self.is_evicted_by_floor(view_id) {
+            return Err(FormaError::StaleNode);
         }
         Ok(false)
     }
 
-    fn get_live(&self, view_id: forma_kernel::NativeViewId) -> Option<&ExternalTextureEntry> {
+    pub(crate) fn get_live(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Option<&ExternalTextureEntry> {
         let slot = self.slots.get(&view_id.index)?;
         let entry = slot.entry.as_ref()?;
         (slot.generation == view_id.generation && entry.generation == view_id.generation)
             .then_some(entry)
+    }
+
+    /// Drops all live GPU textures/bind groups after device loss while preserving tombstones
+    /// and `(retired_floor_generation, evicted_index_range)` so pre-loss `NativeViewId`s
+    /// deterministically return `Err(FormaError::StaleNode)`. Returns the dropped entry count.
+    pub(crate) fn clear_for_device_lost(&mut self) -> usize {
+        let mut dropped = 0usize;
+        let mut batch_seq: Option<u64> = None;
+        for slot in self.slots.values_mut() {
+            if slot.entry.take().is_some() {
+                let seq = *batch_seq.get_or_insert_with(|| {
+                    self.next_retired_seq = self.next_retired_seq.saturating_add(1);
+                    self.next_retired_seq
+                });
+                slot.retired_seq = seq;
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        self.live_count = 0;
+        dropped
+    }
+
+    /// Sum of resident bytes for all currently live imported external textures.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.entry.as_ref())
+            .map(|entry| {
+                crate::common::texture_bytes(
+                    entry._texture.width(),
+                    entry._texture.height(),
+                    entry._texture.format(),
+                ) as u64
+            })
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -292,7 +442,7 @@ pub(crate) struct ExternalTexturePipeline {
 }
 
 impl ExternalTexturePipeline {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let ext_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("forma-ext-tex-bgl"),
             entries: &[
@@ -417,7 +567,7 @@ impl ExternalTexturePipeline {
         );
     }
 
-    fn allocated_bytes(&self) -> u64 {
+    pub(crate) fn allocated_bytes(&self) -> u64 {
         self.uniforms
             .iter()
             .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
@@ -435,30 +585,30 @@ impl ExternalTexturePipeline {
         op: &ExternalTextureOp,
         dirty_rect: Option<forma_kernel::Rect>,
         slot_cursor: &mut usize,
-    ) {
+    ) -> bool {
         if *slot_cursor >= MAX_EXT_DRAW_UNIFORMS {
-            return;
+            return false;
         }
         let Some(entry) = table.get_live(op.view_id) else {
-            return;
+            return false;
         };
         let eff_clip = match dirty_rect {
             Some(d) => match op.clip_rect.intersect(d) {
                 Some(c) => c,
-                None => return,
+                None => return false,
             },
             None => op.clip_rect,
         };
         let (w, h) = (target.width(), target.height());
         if w == 0 || h == 0 {
-            return;
+            return false;
         }
         let x0 = (eff_clip.x.floor().max(0.0) as u32).min(w);
         let y0 = (eff_clip.y.floor().max(0.0) as u32).min(h);
         let x1 = ((eff_clip.x + eff_clip.width).ceil().max(0.0) as u32).min(w);
         let y1 = ((eff_clip.y + eff_clip.height).ceil().max(0.0) as u32).min(h);
         if x1 <= x0 || y1 <= y0 {
-            return;
+            return false;
         }
         let slot = *slot_cursor;
         *slot_cursor += 1;
@@ -521,7 +671,7 @@ impl ExternalTexturePipeline {
         } else {
             self.pipeline_sdr.as_ref()
         }) else {
-            return;
+            return false;
         };
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -545,6 +695,7 @@ impl ExternalTexturePipeline {
         rpass.set_bind_group(1, &params_bg, &[]);
         rpass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
         rpass.draw(0..3, 0..1);
+        true
     }
 }
 
@@ -680,7 +831,7 @@ impl WideColorPipeline {
         self.pipeline = Some(pipe);
     }
 
-    fn allocated_bytes(&self) -> u64 {
+    pub(crate) fn allocated_bytes(&self) -> u64 {
         self.uniforms
             .iter()
             .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
@@ -697,14 +848,14 @@ impl WideColorPipeline {
         ops: &[WideRectOp],
         dirty_rect: Option<forma_kernel::Rect>,
         slot_cursor: &mut usize,
-    ) {
+    ) -> u32 {
         let (w, h) = (target.width(), target.height());
         if ops.is_empty() || w == 0 || h == 0 {
-            return;
+            return 0;
         }
         self.ensure_pipeline(device, target_format);
         let (Some(bgl), Some(pipe)) = (self.bgl.as_ref(), self.pipeline.as_ref()) else {
-            return;
+            return 0;
         };
         let mut prepared: Vec<(wgpu::BindGroup, (u32, u32, u32, u32))> =
             Vec::with_capacity(ops.len());
@@ -783,7 +934,7 @@ impl WideColorPipeline {
             prepared.push((bg, (x0, y0, x1 - x0, y1 - y0)));
         }
         if prepared.is_empty() {
-            return;
+            return 0;
         }
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -808,6 +959,7 @@ impl WideColorPipeline {
             rpass.set_scissor_rect(*sx, *sy, *sw, *sh);
             rpass.draw(0..3, 0..1);
         }
+        prepared.len() as u32
     }
 }
 
@@ -827,6 +979,10 @@ pub struct GpuFrameCounters {
     pub vello_internal_submits_per_frame: u32,
     /// Dual-Kawase blur ops encoded after dirty-rect / validity / capacity culling.
     pub encoded_blurs_per_frame: u32,
+    /// External GPU texture composite draws actually encoded in the last frame.
+    pub encoded_ext_textures: u32,
+    /// `SceneItem::WideRect` draws actually encoded through `WideColorPipeline` in the last frame.
+    pub encoded_wide_rects: u32,
 }
 
 /// 根据 `gles` 可用性与目标平台(`wasm32`)选择启用的 `wgpu::Backends`（`SPEC-V4-03-R3`）。
@@ -2395,7 +2551,7 @@ pub(crate) fn render_items_with_blur_batched(
     let mut comp_slot = 0usize;
     let ext_arg = ext_pipeline.zip(ext_table);
     let wide_arg = wide_pipeline.map(|p| (p, plan.wide_ops.as_slice()));
-    counters.encoded_blurs_per_frame = blur.encode_all(
+    let encoded = blur.encode_all(
         device,
         queue,
         &mut encoder,
@@ -2407,8 +2563,133 @@ pub(crate) fn render_items_with_blur_batched(
         ext_arg,
         wide_arg,
     );
+    counters.encoded_blurs_per_frame = encoded.blurs;
+    counters.encoded_ext_textures = encoded.ext_textures;
+    counters.encoded_wide_rects = encoded.wide_rects;
     submit_counted_encoder(queue, encoder, &mut counters);
     Ok((plan.draw_calls, counters))
+}
+
+/// Validates and registers a zero-copy external GPU texture inside a `wgpu` validation scope
+/// while keeping `ext_table` unlocked across `pollster::block_on(scope.pop())`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_external_texture_checked(
+    device: &wgpu::Device,
+    ext_table: &std::sync::Mutex<ExternalTextureTable>,
+    ext_pipeline: &ExternalTexturePipeline,
+    rgba16f_filterable: bool,
+    texture_counters: &forma_kernel::ExternalTextureCounters,
+    view_id: forma_kernel::NativeViewId,
+    texture: &wgpu::Texture,
+) -> Result<(), FormaError> {
+    if view_id.generation == 0 {
+        return Err(FormaError::StaleNode);
+    }
+    if texture.width() == 0 || texture.height() == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture dimensions must be non-zero"),
+        });
+    }
+    if texture.dimension() != wgpu::TextureDimension::D2 {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture must be 2D"),
+        });
+    }
+    if !texture
+        .usage()
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("external texture must include TEXTURE_BINDING usage"),
+        });
+    }
+    let format = texture.format();
+    let Some(src_kind) = external_source_kind(format) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported external texture format: {format:?}"),
+        });
+    };
+    if format == wgpu::TextureFormat::Rgba16Float && !rgba16f_filterable {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("Rgba16Float external texture is not filterable on adapter"),
+        });
+    }
+    {
+        let guard = ext_table.lock().map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("external texture registry mutex poisoned"),
+        })?;
+        guard.precheck_register(view_id)?;
+    }
+    // Create view + bind group outside the mutex so `pollster::block_on(scope.pop())` never holds a lock.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("forma-ext-tex-view"),
+        format: Some(format),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        aspect: wgpu::TextureAspect::All,
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        usage: None,
+    });
+    let bind_group = ext_pipeline.create_entry_bind_group(device, &view);
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("external texture validation failed: {err}"),
+        });
+    }
+    {
+        let mut guard = ext_table.lock().map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("external texture registry mutex poisoned"),
+        })?;
+        guard.commit_register(
+            view_id,
+            ExternalTextureEntry {
+                generation: view_id.generation,
+                _texture: texture.clone(),
+                _view: view,
+                bind_group,
+                src_kind,
+            },
+        )?;
+    }
+    texture_counters.record_gpu_import();
+    Ok(())
+}
+
+/// Scans all `NativeViewSlot` items against `ext_table` and returns whether any live external
+/// texture intersects `initial_bbox`. Always finishes the scan so later tombstoned slots still
+/// fail closed with [`FormaError::StaleNode`].
+pub(crate) fn damage_touches_live_ext_texture(
+    items: &[forma_kernel::SceneItem],
+    ext_table: &ExternalTextureTable,
+    initial_bbox: forma_kernel::Rect,
+) -> Result<bool, FormaError> {
+    let mut layer_stack = Vec::new();
+    let mut hit = false;
+    for item in items {
+        match item {
+            forma_kernel::SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            } => push_layer_to_stack(&mut layer_stack, *clip, *opacity, *transform),
+            forma_kernel::SceneItem::PopLayer => {
+                let _ = layer_stack.pop();
+            }
+            forma_kernel::SceneItem::NativeViewSlot(slot) => {
+                if ext_table.lookup_status(slot.view_id)?
+                    && let Some(ext_op) = classify_external_texture_op(&layer_stack, slot)?
+                    && ext_op.clip_rect.intersect(initial_bbox).is_some()
+                {
+                    hit = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(hit)
 }
 
 impl GpuBackend {
@@ -2445,23 +2726,13 @@ impl GpuBackend {
                 reason: format!("adapter request failed: {e}"),
             }
         })?;
-        let f16_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
-        let rgba16f_filterable = f16_features
-            .flags
-            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
-        let required_hdr_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST;
+        let (rgba16f_filterable, rgba16f_usable) = rgba16f_format_usable(&adapter);
         let wants_hdr = matches!(
             config.color_space,
             crate::gpu_window::ColorSpacePreference::HdrExtendedLinear
                 | crate::gpu_window::ColorSpacePreference::DisplayP3
         );
-        let offscreen_format = if wants_hdr
-            && rgba16f_filterable
-            && f16_features.allowed_usages.contains(required_hdr_usages)
-        {
+        let offscreen_format = if wants_hdr && rgba16f_usable {
             wgpu::TextureFormat::Rgba16Float
         } else {
             wgpu::TextureFormat::Rgba8Unorm
@@ -2593,8 +2864,8 @@ impl GpuBackend {
             {
                 self.deterministic_frame_sig == Some(sig)
                     && frame_map
-                        .keys()
-                        .all(|k| self.active_atlas_map.peek(k).is_some())
+                        .iter()
+                        .all(|(k, _)| self.active_atlas_map.peek(k).is_some())
             } else {
                 self.deterministic_frame_sig == Some(sig)
             };
@@ -2623,7 +2894,8 @@ impl GpuBackend {
     /// or `memcpy`.
     ///
     /// # Errors
-    /// - [`FormaError::StaleNode`] if `view_id.generation == 0`, `< slot.generation`, or tombstoned.
+    /// - [`FormaError::StaleNode`] if `view_id.generation == 0`, `< slot.generation`, tombstoned,
+    ///   or absent inside `[min_evicted_idx, max_evicted_idx]` at `generation <= retired_floor_generation`.
     /// - [`FormaError::InvalidOperation`] if dimensions are zero, dimension != D2, `TEXTURE_BINDING`
     ///   is missing, format is unsupported/non-filterable, table cap is exceeded, or `wgpu` reports
     ///   a validation error (e.g., cross-device or already-destroyed texture).
@@ -2632,88 +2904,15 @@ impl GpuBackend {
         view_id: forma_kernel::NativeViewId,
         texture: &wgpu::Texture,
     ) -> Result<(), FormaError> {
-        if view_id.generation == 0 {
-            return Err(FormaError::StaleNode);
-        }
-        if texture.width() == 0 || texture.height() == 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture dimensions must be non-zero"),
-            });
-        }
-        if texture.dimension() != wgpu::TextureDimension::D2 {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture must be 2D"),
-            });
-        }
-        if !texture
-            .usage()
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-        {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("external texture must include TEXTURE_BINDING usage"),
-            });
-        }
-        let format = texture.format();
-        let Some(src_kind) = external_source_kind(format) else {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("unsupported external texture format: {format:?}"),
-            });
-        };
-        if format == wgpu::TextureFormat::Rgba16Float && !self.rgba16f_filterable {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("Rgba16Float external texture is not filterable on adapter"),
-            });
-        }
-        {
-            let guard =
-                self.external_textures
-                    .lock()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: String::from("external texture registry mutex poisoned"),
-                    })?;
-            guard.precheck_register(view_id)?;
-        }
-        // Create view + bind group outside the mutex so `pollster::block_on(scope.pop())` never holds a lock.
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("forma-ext-tex-view"),
-            format: Some(format),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            usage: None,
-        });
-        let bind_group = self
-            .external_pipeline
-            .create_entry_bind_group(&self.device, &view);
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("external texture validation failed: {err}"),
-            });
-        }
-        {
-            let mut guard =
-                self.external_textures
-                    .lock()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: String::from("external texture registry mutex poisoned"),
-                    })?;
-            guard.commit_register(
-                view_id,
-                ExternalTextureEntry {
-                    generation: view_id.generation,
-                    _texture: texture.clone(),
-                    _view: view,
-                    bind_group,
-                    src_kind,
-                },
-            )?;
-        }
-        self.texture_counters.record_gpu_import();
-        Ok(())
+        register_external_texture_checked(
+            &self.device,
+            &self.external_textures,
+            &self.external_pipeline,
+            self.rgba16f_filterable,
+            &self.texture_counters,
+            view_id,
+            texture,
+        )
     }
 
     /// Detach and drop the retained texture for `view_id`, leaving a generation tombstone (`SPEC-V5-06-R2`).
@@ -2967,35 +3166,13 @@ impl GpuBackend {
             height: bh as f32,
         };
         let is_hdr = self.offscreen_format == wgpu::TextureFormat::Rgba16Float;
-        let mut touches_special = is_hdr;
-        {
+        let touches_special = {
             let ext_table = self
                 .external_textures
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut layer_stack = Vec::new();
-            for item in &frame.items {
-                match item {
-                    forma_kernel::SceneItem::PushLayer {
-                        clip,
-                        opacity,
-                        transform,
-                    } => push_layer_to_stack(&mut layer_stack, *clip, *opacity, *transform),
-                    forma_kernel::SceneItem::PopLayer => {
-                        let _ = layer_stack.pop();
-                    }
-                    forma_kernel::SceneItem::NativeViewSlot(slot) => {
-                        if ext_table.lookup_status(slot.view_id)?
-                            && let Some(ext_op) = classify_external_texture_op(&layer_stack, slot)?
-                            && ext_op.clip_rect.intersect(initial_bbox).is_some()
-                        {
-                            touches_special = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+            is_hdr || damage_touches_live_ext_texture(&frame.items, ext_table, initial_bbox)?
+        };
         let blurs = collect_blur_ops(&frame.items);
         let (expanded_bbox, any_hit) = expand_dirty_for_blurs(initial_bbox, &blurs);
         let offscreen =
@@ -4149,7 +4326,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(encoded, 1);
+        assert_eq!(encoded.blurs, 1);
         gpu.queue.submit([encoder.finish()]);
         let out = crate::common::readback_texture(
             &gpu.device,
@@ -5193,6 +5370,529 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             ),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    fn make_test_ext_entry(
+        gpu: &super::GpuBackend,
+        tex: &wgpu::Texture,
+        generation: u32,
+    ) -> super::ExternalTextureEntry {
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("forma-test-ext-tex-view"),
+            format: Some(tex.format()),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            usage: None,
+        });
+        let bind_group = gpu
+            .external_pipeline
+            .create_entry_bind_group(&gpu.device, &view);
+        super::ExternalTextureEntry {
+            generation,
+            _texture: tex.clone(),
+            _view: view,
+            bind_group,
+            src_kind: super::external_source_kind(tex.format()).expect("supported"),
+        }
+    }
+
+    #[test]
+    fn external_texture_table_reclaims_tombstones_without_resurrection() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_reclaims_tombstones_without_resurrection",
+        );
+        let gpu = super::GpuBackend::new(32, 32).expect("device");
+        let ext_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let live_id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        gpu.register_external_texture_import(live_id, &ext_tex)
+            .expect("register long-lived texture");
+
+        for i in 1..=2048u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: i + 1,
+            };
+            gpu.register_external_texture_import(id, &ext_tex)
+                .unwrap_or_else(|e| panic!("register failed at i={i}: {e:?}"));
+            gpu.unregister_external_texture(id)
+                .unwrap_or_else(|e| panic!("unregister failed at i={i}: {e:?}"));
+            let table = gpu.external_textures.lock().expect("lock");
+            assert!(
+                table.slots.len() <= super::MAX_EXTERNAL_TEXTURE_SLOTS,
+                "slot cap exceeded at i={i}: {}",
+                table.slots.len()
+            );
+        }
+
+        let floor = {
+            let table = gpu.external_textures.lock().expect("lock");
+            assert_eq!(table.lookup_status(live_id), Ok(true));
+            assert!(table.get_live(live_id).is_some());
+            assert!(table.retired_floor_generation >= 2);
+            assert_eq!(table.evicted_index_range, Some((1, 1152)));
+            for evicted in [
+                NativeViewId {
+                    index: 1,
+                    generation: 2,
+                },
+                NativeViewId {
+                    index: 1,
+                    generation: 3,
+                },
+            ] {
+                assert!(matches!(
+                    table.lookup_status(evicted),
+                    Err(FormaError::StaleNode)
+                ));
+            }
+            table.retired_floor_generation
+        };
+        for evicted in [
+            NativeViewId {
+                index: 1,
+                generation: 2,
+            },
+            NativeViewId {
+                index: 1,
+                generation: 3,
+            },
+        ] {
+            assert!(matches!(
+                gpu.register_external_texture_import(evicted, &ext_tex),
+                Err(FormaError::StaleNode)
+            ));
+            assert!(matches!(
+                gpu.unregister_external_texture(evicted),
+                Err(FormaError::StaleNode)
+            ));
+        }
+        gpu.register_external_texture_import(
+            NativeViewId {
+                index: 1,
+                generation: floor + 1,
+            },
+            &ext_tex,
+        )
+        .expect("gen above retired floor succeeds");
+    }
+
+    #[test]
+    fn external_texture_table_failed_validation_leaves_state_unchanged() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_failed_validation_leaves_state_unchanged",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("primary device");
+        let own_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        // Multisampled D2 passes CPU prechecks (`sample_count` unchecked) and fails `create_bind_group`
+        // inside `wgpu::ErrorFilter::Validation` (single-device, no wgpu-core cross-device storage panic).
+        let msaa_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ext-msaa-invalid"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        {
+            let mut table = gpu.external_textures.lock().expect("lock");
+            for i in 0..super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+                let id = NativeViewId {
+                    index: i,
+                    generation: i + 1,
+                };
+                table
+                    .commit_register(id, make_test_ext_entry(&gpu, &own_tex, id.generation))
+                    .expect("fill");
+                table.unregister(id).expect("retire");
+            }
+            assert_eq!(table.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+            assert_eq!(table.retired_floor_generation, 0);
+            assert_eq!(table.evicted_index_range, None);
+        }
+
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 5000,
+                    generation: 5001,
+                },
+                &msaa_tex
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let table = gpu.external_textures.lock().expect("lock");
+        assert_eq!(table.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+        assert_eq!(table.retired_floor_generation, 0);
+        assert_eq!(table.evicted_index_range, None);
+    }
+
+    #[test]
+    fn external_texture_table_live_cap_rejection_does_not_evict() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_live_cap_rejection_does_not_evict",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let mut table = super::ExternalTextureTable::default();
+        for i in super::MAX_EXTERNAL_TEXTURES as u32..super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("tombstone fill");
+            table.unregister(id).expect("retire");
+        }
+        for i in 0..super::MAX_EXTERNAL_TEXTURES as u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("live fill");
+        }
+        assert_eq!(table.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+        assert_eq!(table.live_count, super::MAX_EXTERNAL_TEXTURES);
+
+        let fresh = NativeViewId {
+            index: 5000,
+            generation: 5001,
+        };
+        assert!(matches!(
+            table.precheck_register(fresh),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            table.commit_register(fresh, make_test_ext_entry(&gpu, &tex, fresh.generation)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(table.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+        assert_eq!(table.retired_floor_generation, 0);
+        assert_eq!(table.evicted_index_range, None);
+
+        let tombstoned = NativeViewId {
+            index: super::MAX_EXTERNAL_TEXTURES as u32,
+            generation: 1,
+        };
+        assert!(matches!(
+            table.precheck_register(tombstoned),
+            Err(FormaError::StaleNode)
+        ));
+    }
+
+    #[test]
+    fn external_texture_table_out_of_order_retirement_raises_floor() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_out_of_order_retirement_raises_floor",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let mut table = super::ExternalTextureTable::default();
+
+        let high_early = NativeViewId {
+            index: 1,
+            generation: 500,
+        };
+        let low_later = NativeViewId {
+            index: 2,
+            generation: 2,
+        };
+        table
+            .commit_register(high_early, make_test_ext_entry(&gpu, &tex, 500))
+            .expect("register high_early");
+        table.unregister(high_early).expect("retire high_early");
+        table
+            .commit_register(low_later, make_test_ext_entry(&gpu, &tex, 2))
+            .expect("register low_later");
+        table.unregister(low_later).expect("retire low_later");
+
+        for i in 3..=super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: i,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("fill");
+            table.unregister(id).expect("retire");
+        }
+        assert_eq!(table.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+
+        let trigger = NativeViewId {
+            index: 2000,
+            generation: 2001,
+        };
+        table
+            .commit_register(trigger, make_test_ext_entry(&gpu, &tex, trigger.generation))
+            .expect("trigger reclaim");
+
+        assert_eq!(table.retired_floor_generation, 500);
+        let (min_idx, max_idx) = table.evicted_index_range.expect("evicted range");
+        assert!(min_idx <= 1 && max_idx >= 2);
+        for retired in [high_early, low_later] {
+            assert!(matches!(
+                table.lookup_status(retired),
+                Err(FormaError::StaleNode)
+            ));
+            assert!(matches!(
+                table.precheck_register(retired),
+                Err(FormaError::StaleNode)
+            ));
+        }
+    }
+
+    #[test]
+    fn external_texture_table_native_view_arena_monotonic_indices_and_overlay() {
+        use forma_kernel::{NativeViewArena, NativeViewId};
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_native_view_arena_monotonic_indices_and_overlay",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let mut arena = NativeViewArena::new();
+        let mut table = super::ExternalTextureTable::default();
+
+        let live_id = arena.allocate().expect("live id");
+        table
+            .commit_register(live_id, make_test_ext_entry(&gpu, &tex, live_id.generation))
+            .expect("commit live");
+
+        for _ in 0..2048 {
+            let id = arena.allocate().expect("arena id");
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("commit");
+            table.unregister(id).expect("unregister");
+            assert!(table.slots.len() <= super::MAX_EXTERNAL_TEXTURE_SLOTS);
+        }
+
+        assert_eq!(table.lookup_status(live_id), Ok(true));
+        let (min_idx, max_idx) = table.evicted_index_range.expect("evicted range");
+        assert_eq!(table.retired_floor_generation, 1);
+        assert_eq!(
+            table.lookup_status(NativeViewId {
+                index: 9999,
+                generation: 1,
+            }),
+            Ok(false)
+        );
+        assert!(matches!(
+            table.lookup_status(NativeViewId {
+                index: min_idx,
+                generation: 1,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            table.precheck_register(NativeViewId {
+                index: max_idx,
+                generation: 1,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+    }
+
+    #[test]
+    fn external_texture_table_pins_u32_max_tombstones_without_floor_poisoning() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_pins_u32_max_tombstones_without_floor_poisoning",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+
+        // Sub-case A: single u32::MAX tombstone retired first stays pinned without poisoning floor.
+        let mut table = super::ExternalTextureTable::default();
+        let max_id = NativeViewId {
+            index: 0,
+            generation: u32::MAX,
+        };
+        table
+            .commit_register(max_id, make_test_ext_entry(&gpu, &tex, u32::MAX))
+            .expect("register max");
+        table.unregister(max_id).expect("retire max");
+        for i in 1..super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: i + 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("fill");
+            table.unregister(id).expect("retire");
+        }
+        table
+            .commit_register(
+                NativeViewId {
+                    index: 2000,
+                    generation: 2001,
+                },
+                make_test_ext_entry(&gpu, &tex, 2001),
+            )
+            .expect("reclaim skips pinned u32::MAX");
+        assert!(table.slots.contains_key(&0));
+        assert!(table.retired_floor_generation < u32::MAX);
+        assert!(matches!(
+            table.lookup_status(max_id),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            table.precheck_register(max_id),
+            Err(FormaError::StaleNode)
+        ));
+
+        // Sub-case B: all 1024 tombstones pinned at u32::MAX rejects absent index without mutating state.
+        let mut pinned = super::ExternalTextureTable::default();
+        for i in 0..super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: u32::MAX,
+            };
+            pinned
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, u32::MAX))
+                .expect("fill pinned");
+            pinned.unregister(id).expect("retire pinned");
+        }
+        let fresh = NativeViewId {
+            index: 5000,
+            generation: 1,
+        };
+        assert!(matches!(
+            pinned.precheck_register(fresh),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            pinned.commit_register(fresh, make_test_ext_entry(&gpu, &tex, 1)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(pinned.slots.len(), super::MAX_EXTERNAL_TEXTURE_SLOTS);
+        assert_eq!(pinned.retired_floor_generation, 0);
+        assert_eq!(pinned.evicted_index_range, None);
+    }
+
+    #[test]
+    fn external_texture_table_sliding_window_enforces_live_cap_and_reclaims() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_sliding_window_enforces_live_cap_and_reclaims",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let mut table = super::ExternalTextureTable::default();
+
+        for i in 0..2048u32 {
+            if i >= super::MAX_EXTERNAL_TEXTURES as u32 {
+                let oldest = i - super::MAX_EXTERNAL_TEXTURES as u32;
+                table
+                    .unregister(NativeViewId {
+                        index: oldest,
+                        generation: oldest + 1,
+                    })
+                    .expect("evict oldest live");
+            }
+            let id = NativeViewId {
+                index: i,
+                generation: i + 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("register window slot");
+            assert!(table.slots.len() <= super::MAX_EXTERNAL_TEXTURE_SLOTS);
+            assert!(table.live_count <= super::MAX_EXTERNAL_TEXTURES);
+        }
+        assert_eq!(table.live_count, super::MAX_EXTERNAL_TEXTURES);
+        assert!(matches!(
+            table.lookup_status(NativeViewId {
+                index: 0,
+                generation: 1,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+    }
+
+    #[test]
+    fn external_texture_table_still_tombstoned_slot_allows_higher_gen_below_floor() {
+        use forma_kernel::NativeViewId;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_table_still_tombstoned_slot_allows_higher_gen_below_floor",
+        );
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let tex = make_quadrant_texture(&gpu.device, &gpu.queue, 4, 4, false);
+        let mut table = super::ExternalTextureTable::default();
+
+        for i in 1..=1022u32 {
+            let id = NativeViewId {
+                index: i,
+                generation: i + 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("fill");
+            table.unregister(id).expect("retire");
+        }
+        let high_idx_low_gen = NativeViewId {
+            index: 9000,
+            generation: 10,
+        };
+        table
+            .commit_register(high_idx_low_gen, make_test_ext_entry(&gpu, &tex, 10))
+            .expect("register 9000");
+        table.unregister(high_idx_low_gen).expect("retire 9000");
+        for i in [1023u32, 1024u32] {
+            let id = NativeViewId {
+                index: i,
+                generation: i + 1,
+            };
+            table
+                .commit_register(id, make_test_ext_entry(&gpu, &tex, id.generation))
+                .expect("fill/reclaim");
+            table.unregister(id).expect("retire");
+        }
+
+        assert_eq!(table.retired_floor_generation, 129);
+        assert_eq!(table.evicted_index_range, Some((1, 128)));
+        assert!(table.slots.contains_key(&9000));
+        assert!(matches!(
+            table.lookup_status(high_idx_low_gen),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            table.precheck_register(high_idx_low_gen),
+            Err(FormaError::StaleNode)
+        ));
+        let recycled = NativeViewId {
+            index: 9000,
+            generation: 11,
+        };
+        assert_eq!(table.lookup_status(recycled), Ok(false));
+        assert!(table.precheck_register(recycled).is_ok());
     }
 
     #[test]

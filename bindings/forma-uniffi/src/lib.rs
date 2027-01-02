@@ -17,8 +17,9 @@ pub use ios_bridge::FormaIosSurfaceBridge;
 pub use layout::{ForeignTextMeasurer, FormaLayoutEngine};
 pub use session::{FfiActionHandler, FormaSession};
 pub use types::{
-    FfiActionIntent, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiColor, FfiColorRole, FfiDisplay,
-    FfiDragPhase, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiFoldPosture, FfiFoldState,
+    FfiActionIntent, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiColor, FfiColorRole,
+    FfiColorScheme, FfiContrastMode, FfiDisplay, FfiDragPhase, FfiEdgeInsets, FfiFlexDirection,
+    FfiFlexWrap, FfiFoldPosture, FfiFoldState,
     FfiFrameReport, FfiIosAxElement, FfiJustify, FfiKey, FfiLayoutBox, FfiLayoutStyle,
     FfiModifiers, FfiNodeLayout, FfiOverflow, FfiOverlayKind, FfiPixelBuffer, FfiPlatform,
     FfiPoint, FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiRiskTier, FfiSize, FfiSurfaceRole,

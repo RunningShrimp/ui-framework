@@ -1,6 +1,5 @@
 //! Deterministic glyph atlas key ordering, preheating, and snapshots (`SPEC-V4-06-R3`).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_kernel::{FormaError, RecordedSceneFrame, SceneItem};
@@ -117,12 +116,27 @@ fn is_positive_uniform_scale_without_vertical_skew(coeffs: [f64; 6]) -> bool {
         && (a - d).abs() <= SCALAR_NEARLY_ZERO_F64
 }
 
+#[inline(never)]
+pub(crate) fn insert_glyph_key_if_absent(
+    entries: &mut Vec<(GlyphAtlasKey, [u8; 4])>,
+    key: GlyphAtlasKey,
+    rgba: [u8; 4],
+) -> bool {
+    match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(_) => false,
+        Err(idx) => {
+            entries.insert(idx, (key, rgba));
+            true
+        }
+    }
+}
+
 /// Collect canonical sorted glyph cache keys using a font-validity closure shared by CPU/GPU.
 pub(crate) fn collect_sorted_glyph_keys_with(
     frame: &RecordedSceneFrame,
     mut is_valid_font: impl FnMut(u64, u32) -> bool,
-) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
-    let mut keys: BTreeMap<GlyphAtlasKey, [u8; 4]> = BTreeMap::new();
+) -> Vec<(GlyphAtlasKey, [u8; 4])> {
+    let mut keys: Vec<(GlyphAtlasKey, [u8; 4])> = Vec::new();
     let mut transform_stack: Vec<Affine> = Vec::new();
     let mut current_transform = Affine::IDENTITY;
     let outline_packed = pack_premul_rgba8(OUTLINE_CONTEXT_RGBA);
@@ -188,7 +202,7 @@ pub(crate) fn collect_sorted_glyph_keys_with(
                         context_color_packed,
                         variations: variations.clone(),
                     };
-                    keys.entry(key).or_insert(straight_rgba);
+                    let _ = insert_glyph_key_if_absent(&mut keys, key, straight_rgba);
                 }
             }
             _ => {}
@@ -202,7 +216,7 @@ pub(crate) fn collect_sorted_glyph_keys_with(
 pub(crate) fn collect_sorted_glyph_keys(
     frame: &RecordedSceneFrame,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
-) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
+) -> Vec<(GlyphAtlasKey, [u8; 4])> {
     collect_sorted_glyph_keys_with(frame, |font_id, font_index| {
         fonts
             .get(&font_id)
@@ -219,9 +233,7 @@ fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
 }
 
 /// Deterministic FNV-1a 64-bit signature over canonically sorted `(GlyphAtlasKey, rgba)` entries.
-pub(crate) fn deterministic_atlas_signature(
-    keys: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
-) -> (usize, u64) {
+pub(crate) fn deterministic_atlas_signature(keys: &[(GlyphAtlasKey, [u8; 4])]) -> (usize, u64) {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     fnv_feed(&mut hash, &(keys.len() as u64).to_le_bytes());
     for (k, rgba) in keys {
@@ -243,10 +255,10 @@ pub(crate) fn deterministic_atlas_signature(
 /// Materialize a bounded `ByteBudgetLru<GlyphAtlasKey, [u8; 4]>` in canonical sorted order.
 pub(crate) fn active_atlas_map_to_btree(
     map: &ByteBudgetLru<GlyphAtlasKey, [u8; 4]>,
-) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
-    let mut out = BTreeMap::new();
+) -> Vec<(GlyphAtlasKey, [u8; 4])> {
+    let mut out = Vec::new();
     map.for_each_entry(|k, v| {
-        out.insert(k.clone(), *v);
+        let _ = insert_glyph_key_if_absent(&mut out, k.clone(), *v);
     });
     out
 }
@@ -255,7 +267,7 @@ pub(crate) fn active_atlas_map_to_btree(
 pub(crate) fn preheat_resources(
     resources: &mut Resources,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
-    keys: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
+    keys: &[(GlyphAtlasKey, [u8; 4])],
 ) {
     if keys.is_empty() {
         return;
@@ -264,7 +276,7 @@ pub(crate) fn preheat_resources(
     let mut scratch = Pixmap::new(PREHEAT_SURFACE_SIZE, PREHEAT_SURFACE_SIZE);
     let mut submitted = false;
 
-    for (key, &straight_rgba) in keys {
+    for (key, straight_rgba) in keys {
         let Some(cached_font) = fonts.get(&key.font_id) else {
             continue;
         };
@@ -278,7 +290,7 @@ pub(crate) fn preheat_resources(
             0.0
         };
         // Pass straight RGBA to `set_paint` so `glifo` does not double-premultiply COLR tint.
-        ctx.set_paint(common::to_color(straight_rgba));
+        ctx.set_paint(common::to_color(*straight_rgba));
         let _ = ctx
             .glyph_run(resources, &font)
             .font_size(f32::from_bits(key.size_bits))
@@ -311,7 +323,7 @@ pub(crate) fn preheat_resources(
 /// Pack and rasterize `active_map` into a deterministic straight-RGBA8 atlas snapshot using a
 /// font-lookup closure shared by CPU and GPU backends.
 pub(crate) fn build_snapshot_with(
-    active_map: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
+    active_map: &[(GlyphAtlasKey, [u8; 4])],
     mut font_data: impl FnMut(u64, u32) -> Option<FontData>,
     width: u16,
     height: u16,
@@ -338,7 +350,7 @@ pub(crate) fn build_snapshot_with(
     let mut cursor_y = GLYPH_PADDING;
     let mut shelf_h = 0u16;
 
-    for (key, &straight_rgba) in active_map {
+    for (key, straight_rgba) in active_map {
         let Some(font) = font_data(key.font_id, key.font_index) else {
             continue;
         };
@@ -392,7 +404,7 @@ pub(crate) fn build_snapshot_with(
         } else {
             0.0
         };
-        slot_ctx.set_paint(common::to_color(straight_rgba));
+        slot_ctx.set_paint(common::to_color(*straight_rgba));
         let _ = slot_ctx
             .glyph_run(&mut resources, &font)
             .font_size(font_size)
@@ -458,7 +470,7 @@ pub(crate) fn build_snapshot_with(
 
 /// Pack and rasterize `active_map` into a deterministic straight-RGBA8 atlas snapshot.
 pub(crate) fn build_snapshot(
-    active_map: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
+    active_map: &[(GlyphAtlasKey, [u8; 4])],
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
     width: u16,
     height: u16,

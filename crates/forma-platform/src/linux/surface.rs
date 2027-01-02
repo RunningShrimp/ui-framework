@@ -28,6 +28,7 @@ pub struct LinuxSurface {
     active_touches: TouchBatch,
     ime: crate::ImeBridgeState,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
+    pending_shell_events: std::collections::VecDeque<crate::shell::ShellEvent>,
     pending_window: Option<OpaqueWindowHandle>,
     initialized: bool,
 }
@@ -54,6 +55,7 @@ impl LinuxSurface {
             active_touches: TouchBatch::new(),
             ime: crate::ImeBridgeState::new(),
             pending_ax_actions: Vec::new(),
+            pending_shell_events: std::collections::VecDeque::new(),
             pending_window: None,
             initialized: false,
         }
@@ -242,7 +244,30 @@ impl Default for LinuxSurface {
     }
 }
 
-impl crate::shell::OsShell for LinuxSurface {}
+impl crate::shell::OsShell for LinuxSurface {
+    fn query_permission(
+        &self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        crate::linux::query_linux_permission("Linux", kind)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        self.query_permission(kind)
+    }
+
+    /// Forwarded from Linux desktop URI launch / `GApplication::open`.
+    fn dispatch_deep_link(&mut self, uri: &str) -> Result<(), FormaError> {
+        crate::shell::enqueue_deep_link(&mut self.pending_shell_events, uri)
+    }
+
+    fn drain_shell_events(&mut self) -> Vec<crate::shell::ShellEvent> {
+        self.pending_shell_events.drain(..).collect()
+    }
+}
 
 impl Surface for LinuxSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {

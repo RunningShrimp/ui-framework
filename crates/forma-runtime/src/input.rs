@@ -220,7 +220,31 @@ struct PointerTrack {
     long_press_fired: bool,
     emitted_non_tap: bool,
     /// 每个绑定树路径的运行期进度(如拖拽是否已 Began、Sequence 当前阶段、Exclusive 胜出分支)。
-    node_states: BTreeMap<Vec<usize>, PathState>,
+    node_states: Vec<(Vec<usize>, PathState)>,
+}
+
+fn path_state_get<'a>(
+    states: &'a [(Vec<usize>, PathState)],
+    path: &[usize],
+) -> Option<&'a PathState> {
+    states
+        .iter()
+        .find(|(k, _)| k.as_slice() == path)
+        .map(|(_, v)| v)
+}
+
+fn path_state_entry_mut<'a>(
+    states: &'a mut Vec<(Vec<usize>, PathState)>,
+    path: &[usize],
+) -> &'a mut PathState {
+    let pos = match states.iter().position(|(k, _)| k.as_slice() == path) {
+        Some(i) => i,
+        None => {
+            states.push((path.to_vec(), PathState::default()));
+            states.len() - 1
+        }
+    };
+    &mut states[pos].1
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -289,7 +313,7 @@ fn in_edge_zone(
 #[derive(Default)]
 pub struct GestureArena {
     bindings: NodeTable<Vec<GestureBinding>>,
-    pointers: BTreeMap<u32, PointerTrack>,
+    pointers: Vec<(u32, PointerTrack)>,
     last_tap: NodeTable<(u64, Point<f32>)>,
     pinch_state: Option<PinchState>,
     viewport_w: Option<f32>,
@@ -351,10 +375,27 @@ impl GestureArena {
     pub fn remove_node(&mut self, node: NodeId) {
         self.bindings.remove(node);
         self.last_tap.remove(node);
-        self.pointers.retain(|_, track| track.target != Some(node));
+        self.pointers
+            .retain(|(_, track)| track.target != Some(node));
         if self.pinch_state.is_some_and(|p| p.node == node) {
             self.pinch_state = None;
         }
+    }
+
+    fn pointer_mut(&mut self, pointer_id: u32) -> Option<&mut PointerTrack> {
+        let idx = self
+            .pointers
+            .binary_search_by_key(&pointer_id, |(k, _)| *k)
+            .ok()?;
+        Some(&mut self.pointers[idx].1)
+    }
+
+    fn pointer_ref(&self, pointer_id: u32) -> Option<&PointerTrack> {
+        let idx = self
+            .pointers
+            .binary_search_by_key(&pointer_id, |(k, _)| *k)
+            .ok()?;
+        Some(&self.pointers[idx].1)
     }
 
     /// 喂入一条指针事件,返回产生的手势结果与是否抑制合成 `Click`。
@@ -372,22 +413,23 @@ impl GestureArena {
         let mut outcomes = Vec::new();
         match event_type {
             EventType::PointerDown => {
-                self.pointers.insert(
-                    pointer_id,
-                    PointerTrack {
-                        target,
-                        start: at,
-                        last: at,
-                        down_ns: now_ns,
-                        threshold_dp,
-                        drag_active: false,
-                        long_press_fired: false,
-                        emitted_non_tap: false,
-                        node_states: BTreeMap::new(),
-                    },
-                );
+                let track = PointerTrack {
+                    target,
+                    start: at,
+                    last: at,
+                    down_ns: now_ns,
+                    threshold_dp,
+                    drag_active: false,
+                    long_press_fired: false,
+                    emitted_non_tap: false,
+                    node_states: Vec::new(),
+                };
+                match self.pointers.binary_search_by_key(&pointer_id, |(k, _)| *k) {
+                    Ok(idx) => self.pointers[idx].1 = track,
+                    Err(idx) => self.pointers.insert(idx, (pointer_id, track)),
+                }
                 if self.pointers.len() == 2 {
-                    let mut pts = self.pointers.values();
+                    let mut pts = self.pointers.iter().map(|(_, t)| t);
                     if let (Some(p0), Some(p1)) = (pts.next(), pts.next())
                         && let Some(node) = p0.target.or(p1.target)
                     {
@@ -403,7 +445,7 @@ impl GestureArena {
             }
             EventType::PointerMove => {
                 // 先更新当前指针基础位置;仅当目标没有显式 Drag 绑定时才启用默认拖拽兜底。
-                let Some(track) = self.pointers.get_mut(&pointer_id) else {
+                let Some(track) = self.pointer_mut(pointer_id) else {
                     return (outcomes, false);
                 };
                 track.last = at;
@@ -414,7 +456,7 @@ impl GestureArena {
                     .and_then(|node| self.bindings.get(node))
                     .is_some_and(|list| list.iter().any(|b| gesture_contains_drag(&b.gesture)));
                 if !has_explicit_drag
-                    && let Some(track) = self.pointers.get_mut(&pointer_id)
+                    && let Some(track) = self.pointer_mut(pointer_id)
                     && !track.drag_active
                     && dist >= threshold_dp
                     && track.target.is_some()
@@ -427,7 +469,7 @@ impl GestureArena {
                 if self.pointers.len() >= 2
                     && let Some(mut pinch) = self.pinch_state
                 {
-                    let mut pts = self.pointers.values();
+                    let mut pts = self.pointers.iter().map(|(_, t)| t);
                     if let (Some(p0), Some(p1)) = (pts.next(), pts.next()) {
                         let cur_dist = distance(p0.last, p1.last);
                         let scale = cur_dist / pinch.initial_dist.max(1.0);
@@ -444,7 +486,7 @@ impl GestureArena {
                                 phase,
                                 scale,
                             });
-                            if let Some(t) = self.pointers.get_mut(&pointer_id) {
+                            if let Some(t) = self.pointer_mut(pointer_id) {
                                 t.emitted_non_tap = true;
                             }
                         }
@@ -456,7 +498,7 @@ impl GestureArena {
                 let viewport_h = self.viewport_h;
                 if let Some(node) = target_node
                     && let Some(bindings) = self.bindings.get(node).cloned()
-                    && let Some(track) = self.pointers.get_mut(&pointer_id)
+                    && let Some(track) = self.pointer_mut(pointer_id)
                 {
                     let mut phase = GestureEvalPhase::Move {
                         now_ns,
@@ -478,9 +520,10 @@ impl GestureArena {
                 (outcomes, false)
             }
             EventType::PointerUp => {
-                let Some(mut track) = self.pointers.remove(&pointer_id) else {
+                let Ok(idx) = self.pointers.binary_search_by_key(&pointer_id, |(k, _)| *k) else {
                     return (outcomes, false);
                 };
+                let mut track = self.pointers.remove(idx).1;
                 track.last = at;
                 if let Some(pinch) = self.pinch_state
                     && self.pointers.len() < 2
@@ -546,7 +589,7 @@ impl GestureArena {
     /// 返回当前任意活跃拖拽的目标节点与累计位移。
     #[must_use]
     pub fn active_drag_delta(&self) -> Option<(NodeId, Point<f32>)> {
-        self.pointers.values().find_map(|track| {
+        self.pointers.iter().find_map(|(_, track)| {
             if track.drag_active {
                 track.target.map(|node| {
                     (
@@ -567,25 +610,26 @@ impl GestureArena {
     #[must_use]
     pub fn is_dragging(&self, node: NodeId) -> bool {
         self.pointers
-            .values()
-            .any(|track| track.drag_active && track.target == Some(node))
+            .iter()
+            .any(|(_, track)| track.drag_active && track.target == Some(node))
     }
 
     /// 供输入路由器在 `PointerMove` 时锁定已捕获的指针目标。
     pub(crate) fn captured_pointer_target(&self, pointer_id: u32) -> Option<NodeId> {
-        self.pointers.get(&pointer_id).and_then(|t| t.target)
+        self.pointer_ref(pointer_id).and_then(|t| t.target)
     }
 
     /// 指定指针自身是否正处于活跃拖拽态（避免多指下误受其他指针拖拽影响）。
     pub(crate) fn is_pointer_dragging(&self, pointer_id: u32) -> bool {
-        self.pointers
-            .get(&pointer_id)
+        self.pointer_ref(pointer_id)
             .is_some_and(|track| track.drag_active)
     }
 
     /// 取消指定指针跟踪(如浮层外部点击关闭或系统 `PointerCancel` 时防止遗留拖拽状态)。
     pub fn cancel_pointer(&mut self, pointer_id: u32) {
-        self.pointers.remove(&pointer_id);
+        if let Ok(idx) = self.pointers.binary_search_by_key(&pointer_id, |(k, _)| *k) {
+            self.pointers.remove(idx);
+        }
         if self.pointers.len() < 2 {
             self.pinch_state = None;
         }
@@ -660,7 +704,7 @@ fn eval_continuous_move(
     make_outcome: impl FnOnce(GesturePhase) -> GestureOutcome,
     outcomes: &mut Vec<GestureOutcome>,
 ) -> bool {
-    let state = track.node_states.entry(path.to_vec()).or_default();
+    let state = path_state_entry_mut(&mut track.node_states, path);
     let phase = if state.began {
         GesturePhase::Changed
     } else if proj_dist >= threshold {
@@ -698,7 +742,9 @@ fn eval_gesture(
                 any
             }
             GestureCombinator::Exclusive => {
-                if let Some(idx) = track.node_states.get(path).and_then(|s| s.exclusive_winner) {
+                if let Some(idx) =
+                    path_state_get(&track.node_states, path).and_then(|s| s.exclusive_winner)
+                {
                     let Some(child) = children.get(idx) else {
                         return false;
                     };
@@ -713,11 +759,8 @@ fn eval_gesture(
                     path.pop();
                     if fired {
                         if is_move {
-                            track
-                                .node_states
-                                .entry(path.clone())
-                                .or_default()
-                                .exclusive_winner = Some(i);
+                            path_state_entry_mut(&mut track.node_states, path).exclusive_winner =
+                                Some(i);
                         }
                         return true;
                     }
@@ -725,7 +768,7 @@ fn eval_gesture(
                 false
             }
             GestureCombinator::Sequence => {
-                let stage = track.node_states.get(path).map_or(0, |s| s.seq_stage);
+                let stage = path_state_get(&track.node_states, path).map_or(0, |s| s.seq_stage);
                 let Some(child) = children.get(stage) else {
                     return false;
                 };
@@ -733,7 +776,7 @@ fn eval_gesture(
                 let fired = eval_gesture(child, path, node, track, phase, outcomes);
                 path.pop();
                 if is_move && fired && matches!(child, Gesture::LongPress { .. }) {
-                    track.node_states.entry(path.clone()).or_default().seq_stage = stage + 1;
+                    path_state_entry_mut(&mut track.node_states, path).seq_stage = stage + 1;
                 }
                 fired
             }
@@ -805,7 +848,7 @@ fn eval_gesture(
                 )
             }
             Gesture::LongPress { duration_ns } => {
-                let state = track.node_states.entry(path.clone()).or_default();
+                let state = path_state_entry_mut(&mut track.node_states, path);
                 if !state.completed
                     && dist < track.threshold_dp
                     && now_ns.saturating_sub(track.down_ns) >= *duration_ns
@@ -832,7 +875,7 @@ fn eval_gesture(
             double_tap_fired,
         } => match gesture {
             Gesture::Drag { axis, .. } => {
-                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                if !path_state_get(&track.node_states, path).is_some_and(|s| s.began) {
                     return false;
                 }
                 let (_, delta) = project_axis(dx, dy, *axis);
@@ -844,7 +887,7 @@ fn eval_gesture(
                 true
             }
             Gesture::Pan => {
-                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                if !path_state_get(&track.node_states, path).is_some_and(|s| s.began) {
                     return false;
                 }
                 outcomes.push(GestureOutcome::Pan {
@@ -855,7 +898,7 @@ fn eval_gesture(
                 true
             }
             Gesture::EdgeSwipe { edge, .. } => {
-                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                if !path_state_get(&track.node_states, path).is_some_and(|s| s.began) {
                     return false;
                 }
                 outcomes.push(GestureOutcome::EdgeSwipe {
@@ -867,7 +910,8 @@ fn eval_gesture(
                 true
             }
             Gesture::LongPress { duration_ns } => {
-                let completed = track.node_states.get(path).is_some_and(|s| s.completed);
+                let completed =
+                    path_state_get(&track.node_states, path).is_some_and(|s| s.completed);
                 if !completed
                     && dist < track.threshold_dp
                     && now_ns.saturating_sub(track.down_ns) >= *duration_ns
@@ -942,7 +986,7 @@ pub(crate) fn expand_hit_slop(rect: Rect, min_hit_px: f32) -> Rect {
 #[derive(Default)]
 pub(crate) struct InputRouter {
     /// 按 `pointer_id` 跟踪的 `PointerDown` 捕获目标(用于 `PointerUp` 合成 `Click` 与多指独立取消)。
-    pub(crate) captured_targets: BTreeMap<u32, NodeId>,
+    pub(crate) captured_targets: Vec<(u32, NodeId)>,
     /// 统一手势竞技场(取代独立 `drag_state: Option<DragSession>`)。
     pub(crate) arena: GestureArena,
 }
@@ -953,20 +997,34 @@ impl InputRouter {
     }
 
     pub(crate) fn captured(&self, pointer_id: u32) -> Option<NodeId> {
-        self.captured_targets.get(&pointer_id).copied()
+        let idx = self
+            .captured_targets
+            .binary_search_by_key(&pointer_id, |(k, _)| *k)
+            .ok()?;
+        Some(self.captured_targets[idx].1)
     }
 
     pub(crate) fn set_captured(&mut self, pointer_id: u32, node: NodeId) {
-        self.captured_targets.insert(pointer_id, node);
+        match self
+            .captured_targets
+            .binary_search_by_key(&pointer_id, |(k, _)| *k)
+        {
+            Ok(idx) => self.captured_targets[idx].1 = node,
+            Err(idx) => self.captured_targets.insert(idx, (pointer_id, node)),
+        }
     }
 
     pub(crate) fn take_captured(&mut self, pointer_id: u32) -> Option<NodeId> {
-        self.captured_targets.remove(&pointer_id)
+        let idx = self
+            .captured_targets
+            .binary_search_by_key(&pointer_id, |(k, _)| *k)
+            .ok()?;
+        Some(self.captured_targets.remove(idx).1)
     }
 
     /// 如果捕获目标或手势绑定/活跃拖拽落于已卸载子树中,清除状态。
     pub(crate) fn clear_if_captured(&mut self, node: NodeId) {
-        self.captured_targets.retain(|_, target| *target != node);
+        self.captured_targets.retain(|(_, target)| *target != node);
         self.arena.remove_node(node);
     }
 

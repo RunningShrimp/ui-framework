@@ -23,22 +23,22 @@ use forma_kernel::{
 use forma_platform::android::hybrid::AndroidHybridSurfaceHost;
 use forma_platform::android::{
     AndroidEditorBuffer, AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface,
-    LifecycleAction, WindowLifecycleState, apply_android_environment_events,
-    window_handle_from_raw,
+    LifecycleAction, WindowLifecycleState, window_handle_from_raw,
 };
 use forma_platform::{SessionEvent, SessionSnapshotSlot, SessionStateSnapshot};
-use forma_runtime::native::{NativeEvent, input_event};
+use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    AxAction, EngineInput, ImeEvent, PresentFrame, PresentTarget, Surface, ThemeProvider, WindowId,
-    WindowSpec,
+    AxAction, ImeEvent, PresentFrame, PresentTarget, Surface, ThemeProvider, WindowId, WindowSpec,
 };
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
-    HostClipboardQueueBridge, HostHybridQueueBridge, HostPayload, MAX_PENDING_SESSION_EVENTS,
-    RouteStack, ViewportMetrics, apply_session_event, fold_posture_from_jni, pack_node_id,
-    rebuild_app_for_route, safe_area_from_android, sanitize_dpr, theme_mode_from_appearance,
-    validate_android_clipboard_payload,
+    HostClipboardQueueBridge, HostHybridQueueBridge, HostPayload, MAX_MOTION_POINTERS,
+    MAX_PENDING_NATIVE_EVENTS, MAX_PENDING_SESSION_EVENTS, NativeInputBatch, RouteStack,
+    ViewportMetrics, apply_android_env_to_app, apply_session_event, fold_posture_from_jni,
+    ime_cursor_rect_to_screen, pack_node_id, push_pending_events_bounded, rebuild_app_for_route,
+    safe_area_from_android, sanitize_dpr, split_native_events_chronological,
+    translate_android_motion_samples, translate_android_scroll, validate_android_clipboard_payload,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -111,6 +111,7 @@ impl NativeWindowGuard {
     /// # Safety
     /// If non-null, `raw` must hold a live reference from `ANativeWindow_fromSurface`
     /// that no other owner will release.
+    // SAFETY: caller transfers sole ownership of a live `ANativeWindow*` ref (or null); `Drop` calls `ANativeWindow_release`.
     unsafe fn new(raw: *mut ndk::ANativeWindow) -> Option<Self> {
         (!raw.is_null()).then_some(Self(raw))
     }
@@ -144,6 +145,8 @@ mod jni {
     pub type JClass = *mut c_void;
     pub type JString = *mut c_void;
     pub type JObjectArray = *mut c_void;
+    pub type JIntArray = *mut c_void;
+    pub type JFloatArray = *mut c_void;
     pub type JSize = i32;
     pub type JBoolean = u8;
     pub type JChar = u16;
@@ -159,11 +162,15 @@ mod jni {
     const IDX_NEW_OBJECT_ARRAY: usize = 172;
     const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
     const IDX_SET_OBJECT_ARRAY_ELEMENT: usize = 174;
+    const IDX_GET_INT_ARRAY_REGION: usize = 203;
+    const IDX_GET_FLOAT_ARRAY_REGION: usize = 205;
+    const IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
     const IDX_EXCEPTION_CHECK: usize = 228;
 
     /// # Safety
     /// `env` must be a valid JNI environment pointer for the current thread and `idx` must
     /// match the `JNINativeInterface` slot for the target signature.
+    // SAFETY: caller guarantees `env` is a live `JNIEnv*` for this thread and `idx` is a verified slot `< 233`.
     unsafe fn slot(env: *mut JNIEnv, idx: usize) -> Option<*const c_void> {
         if env.is_null() {
             return None;
@@ -178,8 +185,10 @@ mod jni {
         (!fp.is_null()).then_some(fp)
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for the current thread (null `env` is guarded in `slot`).
     unsafe fn exception_check(env: *mut JNIEnv) -> bool {
         type Fn = unsafe extern "system" fn(*mut JNIEnv) -> JBoolean;
+        // SAFETY: `env` is valid per `exception_check` contract; `IDX_EXCEPTION_CHECK` (228) is a verified slot `< 233`.
         let Some(fp) = (unsafe { slot(env, IDX_EXCEPTION_CHECK) }) else {
             return false;
         };
@@ -188,8 +197,10 @@ mod jni {
         unsafe { func(env) != 0 }
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for the current thread (null `env` is guarded in `slot`).
     unsafe fn exception_clear(env: *mut JNIEnv) {
         type Fn = unsafe extern "system" fn(*mut JNIEnv);
+        // SAFETY: `env` is valid per `exception_clear` contract; `IDX_EXCEPTION_CLEAR` (17) is a verified slot `< 233`.
         if let Some(fp) = unsafe { slot(env, IDX_EXCEPTION_CLEAR) } {
             // SAFETY: `IDX_EXCEPTION_CLEAR` matches `void (*ExceptionClear)(JNIEnv*)`.
             let func: Fn = unsafe { core::mem::transmute(fp) };
@@ -197,11 +208,13 @@ mod jni {
         }
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for this thread and non-null `obj` an unfreed local ref in this frame.
     unsafe fn delete_local_ref(env: *mut JNIEnv, obj: JObject) {
         if obj.is_null() {
             return;
         }
         type Fn = unsafe extern "system" fn(*mut JNIEnv, JObject);
+        // SAFETY: `env` is valid per `delete_local_ref` contract; `IDX_DELETE_LOCAL_REF` (23) is a verified slot `< 233`.
         if let Some(fp) = unsafe { slot(env, IDX_DELETE_LOCAL_REF) } {
             // SAFETY: `IDX_DELETE_LOCAL_REF` matches `void (*DeleteLocalRef)(JNIEnv*, jobject)`.
             let func: Fn = unsafe { core::mem::transmute(fp) };
@@ -215,6 +228,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `js` are valid JNI handles for the active call frame.
     pub unsafe fn read_jstring(env: *mut JNIEnv, js: JString) -> Option<String> {
         // SAFETY: caller guarantees `env` and `js` are valid JNI handles for this call frame.
         unsafe { read_jstring_with_limit(env, js, DEFAULT_MAX_JNI_UTF16_LEN) }
@@ -225,6 +239,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `js` are valid JNI handles for the active call frame.
     pub unsafe fn read_jstring_with_limit(
         env: *mut JNIEnv,
         js: JString,
@@ -238,6 +253,7 @@ mod jni {
             unsafe extern "system" fn(*mut JNIEnv, JString, *mut JBoolean) -> *const JChar;
         type ReleaseCharsFn = unsafe extern "system" fn(*mut JNIEnv, JString, *const JChar);
 
+        // SAFETY: `env` is valid for this thread; slots 164 (len), 165 (get), 166 (release) are verified `< 233`.
         let len_fp = unsafe { slot(env, IDX_GET_STRING_LENGTH)? };
         let get_fp = unsafe { slot(env, IDX_GET_STRING_CHARS)? };
         let rel_fp = unsafe { slot(env, IDX_RELEASE_STRING_CHARS)? };
@@ -247,6 +263,7 @@ mod jni {
         let get_chars: GetCharsFn = unsafe { core::mem::transmute(get_fp) };
         let release_chars: ReleaseCharsFn = unsafe { core::mem::transmute(rel_fp) };
 
+        // SAFETY: `env` and `js` are non-null valid JNI handles; `get_len` matches `GetStringLength` (slot 164).
         let len = unsafe { get_len(env, js) };
         if !(0..=max_utf16_len).contains(&len) {
             return None;
@@ -254,9 +271,12 @@ mod jni {
         if len == 0 {
             return Some(String::new());
         }
+        // SAFETY: `env` and `js` are non-null valid JNI handles, `len` is in `1..=max_utf16_len`, and `isCopy` may be null.
         let ptr = unsafe { get_chars(env, js, ptr::null_mut()) };
         if ptr.is_null() {
+            // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception immediately after `GetStringChars` returned null.
             if unsafe { exception_check(env) } {
+                // SAFETY: `env` is a valid `JNIEnv*` and `exception_check(env)` just returned true.
                 unsafe { exception_clear(env) };
             }
             return None;
@@ -274,6 +294,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `arr` are valid JNI handles for the active call frame.
     pub unsafe fn read_string_array(env: *mut JNIEnv, arr: JObjectArray) -> Option<Vec<String>> {
         if env.is_null() || arr.is_null() {
             return None;
@@ -332,10 +353,173 @@ mod jni {
         Some(out)
     }
 
+    /// Read a Java `int[]` capped strictly at `max_len` via `GetIntArrayRegion`.
+    ///
+    /// # Safety
+    /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `arr` are valid JNI handles for this call frame.
+    pub unsafe fn read_int_array(
+        env: *mut JNIEnv,
+        arr: JIntArray,
+        max_len: usize,
+    ) -> Option<Vec<i32>> {
+        if env.is_null() || arr.is_null() {
+            return None;
+        }
+        type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JIntArray) -> JSize;
+        type GetRegionFn =
+            unsafe extern "system" fn(*mut JNIEnv, JIntArray, JSize, JSize, *mut i32);
+        // SAFETY: `env` is valid and slots 171 / 203 were verified against `jni.h`.
+        let (Some(len_fp), Some(reg_fp)) = (unsafe {
+            (
+                slot(env, IDX_GET_ARRAY_LENGTH),
+                slot(env, IDX_GET_INT_ARRAY_REGION),
+            )
+        }) else {
+            return None;
+        };
+        // SAFETY: slot 171 matches `jsize (*GetArrayLength)(JNIEnv*, jarray)`.
+        let get_len: GetLenFn = unsafe { core::mem::transmute(len_fp) };
+        // SAFETY: slot 203 matches `void (*GetIntArrayRegion)(JNIEnv*, jintArray, jsize, jsize, jint*)`.
+        let get_region: GetRegionFn = unsafe { core::mem::transmute(reg_fp) };
+        // SAFETY: `env` and `arr` are non-null JNI handles for this frame.
+        let len = unsafe { get_len(env, arr) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetArrayLength`.
+            unsafe { exception_clear(env) };
+            return None;
+        }
+        if len < 0 || (len as usize) > max_len {
+            return None;
+        }
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0i32; len as usize];
+        // SAFETY: `out` holds `len` writable `i32` slots and `0..len` is within `arr`.
+        unsafe { get_region(env, arr, 0, len, out.as_mut_ptr()) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetIntArrayRegion`.
+            unsafe { exception_clear(env) };
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Read a Java `float[]` capped strictly at `max_len` via `GetFloatArrayRegion`.
+    ///
+    /// # Safety
+    /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `arr` are valid JNI handles for this call frame.
+    pub unsafe fn read_float_array(
+        env: *mut JNIEnv,
+        arr: JFloatArray,
+        max_len: usize,
+    ) -> Option<Vec<f32>> {
+        if env.is_null() || arr.is_null() {
+            return None;
+        }
+        type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JFloatArray) -> JSize;
+        type GetRegionFn =
+            unsafe extern "system" fn(*mut JNIEnv, JFloatArray, JSize, JSize, *mut f32);
+        // SAFETY: `env` is valid and slots 171 / 205 were verified against `jni.h`.
+        let (Some(len_fp), Some(reg_fp)) = (unsafe {
+            (
+                slot(env, IDX_GET_ARRAY_LENGTH),
+                slot(env, IDX_GET_FLOAT_ARRAY_REGION),
+            )
+        }) else {
+            return None;
+        };
+        // SAFETY: slot 171 matches `jsize (*GetArrayLength)(JNIEnv*, jarray)`.
+        let get_len: GetLenFn = unsafe { core::mem::transmute(len_fp) };
+        // SAFETY: slot 205 matches `void (*GetFloatArrayRegion)(JNIEnv*, jfloatArray, jsize, jsize, jfloat*)`.
+        let get_region: GetRegionFn = unsafe { core::mem::transmute(reg_fp) };
+        // SAFETY: `env` and `arr` are non-null JNI handles for this frame.
+        let len = unsafe { get_len(env, arr) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetArrayLength`.
+            unsafe { exception_clear(env) };
+            return None;
+        }
+        if len < 0 || (len as usize) > max_len {
+            return None;
+        }
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![0.0f32; len as usize];
+        // SAFETY: `out` holds `len` writable `f32` slots and `0..len` is within `arr`.
+        unsafe { get_region(env, arr, 0, len, out.as_mut_ptr()) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetFloatArrayRegion`.
+            unsafe { exception_clear(env) };
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Write `values` into a caller-provided Java `float[]` via `SetFloatArrayRegion` (zero alloc).
+    ///
+    /// # Safety
+    /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `arr` are valid JNI handles for the active call frame.
+    pub unsafe fn write_float_array(env: *mut JNIEnv, arr: JFloatArray, values: &[f32]) -> bool {
+        if env.is_null() || arr.is_null() {
+            return false;
+        }
+        let Ok(count) = JSize::try_from(values.len()) else {
+            return false;
+        };
+        type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JFloatArray) -> JSize;
+        type SetRegionFn =
+            unsafe extern "system" fn(*mut JNIEnv, JFloatArray, JSize, JSize, *const f32);
+        // SAFETY: `env` is valid and slots 171 / 213 were verified against NDK 27.2 `jni.h`.
+        let (Some(len_fp), Some(set_fp)) = (unsafe {
+            (
+                slot(env, IDX_GET_ARRAY_LENGTH),
+                slot(env, IDX_SET_FLOAT_ARRAY_REGION),
+            )
+        }) else {
+            return false;
+        };
+        // SAFETY: slot 171 matches `jsize (*GetArrayLength)(JNIEnv*, jarray)`.
+        let get_len: GetLenFn = unsafe { core::mem::transmute(len_fp) };
+        // SAFETY: slot 213 matches `void (*SetFloatArrayRegion)(JNIEnv*, jfloatArray, jsize, jsize, const jfloat*)`.
+        let set_region: SetRegionFn = unsafe { core::mem::transmute(set_fp) };
+        // SAFETY: `env` and `arr` are non-null JNI handles for this frame.
+        let len = unsafe { get_len(env, arr) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetArrayLength`.
+            unsafe { exception_clear(env) };
+            return false;
+        }
+        if len < count {
+            return false;
+        }
+        if count > 0 {
+            // SAFETY: `values` holds `count` readable `f32` elements and `0..count` fits in `arr`.
+            unsafe { set_region(env, arr, 0, count, values.as_ptr()) };
+            // SAFETY: immediate exception check per JNI contract.
+            if unsafe { exception_check(env) } {
+                // SAFETY: clears pending exception raised by `SetFloatArrayRegion`.
+                unsafe { exception_clear(env) };
+                return false;
+            }
+        }
+        true
+    }
+
     /// Allocate a Java `String[]` via UTF-16 `NewString` (immune to Modified-UTF-8 CheckJNI).
     ///
     /// # Safety
     /// `env` must be a valid JNI environment pointer for the current thread.
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv*` for the current thread.
     pub unsafe fn build_string_array(env: *mut JNIEnv, rows: &[String]) -> JObjectArray {
         type FindClassFn = unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> JClass;
         type NewArrayFn =
@@ -343,6 +527,7 @@ mod jni {
         type NewStringFn = unsafe extern "system" fn(*mut JNIEnv, *const JChar, JSize) -> JString;
         type SetElemFn = unsafe extern "system" fn(*mut JNIEnv, JObjectArray, JSize, JObject);
 
+        // SAFETY: `env` is valid for this thread (null guarded in `slot`); slots 6, 172, 163, 174 are verified `< 233`.
         let (Some(find_fp), Some(new_arr_fp), Some(new_str_fp), Some(set_elem_fp)) = (unsafe {
             (
                 slot(env, IDX_FIND_CLASS),
@@ -358,10 +543,14 @@ mod jni {
         let find_class: FindClassFn = unsafe { core::mem::transmute(find_fp) };
         let new_array: NewArrayFn = unsafe { core::mem::transmute(new_arr_fp) };
         let new_string: NewStringFn = unsafe { core::mem::transmute(new_str_fp) };
+        // SAFETY: slot 174 matches `void (*SetObjectArrayElement)(JNIEnv*, jobjectArray, jsize, jobject)`.
         let set_elem: SetElemFn = unsafe { core::mem::transmute(set_elem_fp) };
 
+        // SAFETY: `env` is valid, `c"java/lang/String"` is a static NUL-terminated descriptor, and `find_class` matches slot 6.
         let string_cls = unsafe { find_class(env, c"java/lang/String".as_ptr()) };
+        // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `FindClass`.
         if string_cls.is_null() || unsafe { exception_check(env) } {
+            // SAFETY: `env` is valid; clears any `FindClass` exception before releasing `string_cls` (null ignored).
             unsafe {
                 exception_clear(env);
                 delete_local_ref(env, string_cls);
@@ -369,12 +558,17 @@ mod jni {
             return ptr::null_mut();
         }
         let Ok(count) = JSize::try_from(rows.len()) else {
+            // SAFETY: `env` is valid and `string_cls` is a live non-null local `jclass` ref from `FindClass` in this frame.
             unsafe { delete_local_ref(env, string_cls) };
             return ptr::null_mut();
         };
+        // SAFETY: `env` is valid, `count >= 0`, `string_cls` is a live `jclass`, and null init zero-fills elements.
         let array = unsafe { new_array(env, count, string_cls, ptr::null_mut()) };
+        // SAFETY: `env` is valid and `string_cls` is a live local `jclass` ref no longer needed after `NewObjectArray`.
         unsafe { delete_local_ref(env, string_cls) };
+        // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `NewObjectArray`.
         if array.is_null() || unsafe { exception_check(env) } {
+            // SAFETY: `env` is valid; clears any `NewObjectArray` exception before releasing `array` (null ignored).
             unsafe {
                 exception_clear(env);
                 delete_local_ref(env, array);
@@ -389,14 +583,18 @@ mod jni {
             let Ok(jidx) = JSize::try_from(idx) else {
                 break;
             };
+            // SAFETY: `env` is valid and `utf16` outlives the call with `char_len >= 0` UTF-16 units (`NewString`, slot 163).
             let elem = unsafe { new_string(env, utf16.as_ptr(), char_len) };
+            // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `NewString`.
             if elem.is_null() || unsafe { exception_check(env) } {
+                // SAFETY: `env` is valid; clears any `NewString` exception before releasing `elem` (null ignored).
                 unsafe {
                     exception_clear(env);
                     delete_local_ref(env, elem);
                 }
                 continue;
             }
+            // SAFETY: `env` is valid, `array` has length `count` with `0 <= jidx < count`, and `elem` is a live local `jstring` deleted unconditionally below.
             unsafe {
                 set_elem(env, array, jidx, elem);
                 if exception_check(env) {
@@ -447,7 +645,6 @@ struct HostState {
     session_id: u64,
     app: WorkbenchApp,
     theme_provider: ThemeProvider,
-    // Captured explicitly until WorkbenchApp exposes a Material You dynamic-accent setter (`PENDING-WORKBENCH-ACCENT`).
     last_dynamic_accent: Option<[u8; 4]>,
     metrics: ViewportMetrics,
     route_stack: RouteStack,
@@ -543,6 +740,7 @@ fn apply_route_hash(
         prev_palette,
         &prev_search,
         host.theme_provider.appearance(),
+        host.last_dynamic_accent,
     )?;
     let (app_w, app_h) = next_app.dimensions();
     host.app = next_app;
@@ -575,6 +773,7 @@ fn catch_jni<R>(label: &'static std::ffi::CStr, fallback: R, f: impl FnOnce() ->
 ///
 /// # Safety
 /// `window` must guard a live `ANativeWindow*` for the duration of this call.
+// SAFETY: `window` must guard a live `ANativeWindow*` reference for the full duration of this call.
 unsafe fn bind_acquired_window(
     rt: &mut HostRuntime,
     window: &NativeWindowGuard,
@@ -582,6 +781,7 @@ unsafe fn bind_acquired_window(
     hint_height: u32,
 ) {
     let raw_window = window.as_ptr();
+    // SAFETY: `window: &NativeWindowGuard` keeps the `ANativeWindow*` alive for this call (and `window_handle_from_raw` rejects null).
     let handle = unsafe { window_handle_from_raw(raw_window.cast()) };
     match rt.lifecycle.on_init_window(handle) {
         LifecycleAction::BindWindow(_) => {
@@ -735,15 +935,13 @@ fn boot(
     );
     let mut last_dynamic_accent = None;
     let boot_env_events = surface.take_environment_events();
-    for ev in &boot_env_events {
-        if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {
-            last_dynamic_accent = Some(rgba);
-        }
-    }
     let mut app = app;
-    if apply_android_environment_events(&mut theme_provider, &boot_env_events) {
-        app.set_theme(theme_mode_from_appearance(theme_provider.appearance()))?;
-    }
+    let _ = apply_android_env_to_app(
+        &mut theme_provider,
+        &mut last_dynamic_accent,
+        &mut app,
+        &boot_env_events,
+    )?;
 
     let now = Instant::now();
     let placeholder_sig = StateSignature::from_app(&app);
@@ -963,6 +1161,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceC
             e2e_log("e2e_fatal ANativeWindow_fromSurface returned null");
             return;
         };
+        // SAFETY: `window` is a live `NativeWindowGuard` acquired from `ANativeWindow_fromSurface` above and borrowed across this call.
         let _ = with_runtime(|rt| unsafe { bind_acquired_window(rt, &window, 0, 0) });
     });
 }
@@ -1116,29 +1315,41 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
                 rt.dirty = true;
             }
             let env_events = host.surface.take_environment_events();
-            let mut env_changed = false;
-            if !env_events.is_empty() {
-                for ev in &env_events {
-                    if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {
-                        host.last_dynamic_accent = Some(rgba);
-                    }
-                }
-                env_changed =
-                    apply_android_environment_events(&mut host.theme_provider, &env_events);
+            let batches = split_native_events_chronological(&drained);
+            let had_inputs = !batches.is_empty();
+            let step: Result<bool, FormaError> = (|| {
+                let env_changed = apply_android_env_to_app(
+                    &mut host.theme_provider,
+                    &mut host.last_dynamic_accent,
+                    &mut host.app,
+                    &env_events,
+                )?;
                 if env_changed {
                     rt.dirty = true;
                 }
-            }
-            let inputs: Vec<EngineInput> = drained.iter().filter_map(input_event).collect();
-            let had_inputs = !inputs.is_empty();
-            let step: Result<bool, FormaError> = (|| {
-                if env_changed {
-                    host.app
-                        .set_theme(theme_mode_from_appearance(host.theme_provider.appearance()))?;
-                }
                 if had_inputs {
-                    e2e_log(&format!("e2e_input n={} {:?}", inputs.len(), inputs));
-                    host.app.dispatch_shell_inputs(&inputs)?;
+                    let mut legacy_count = 0usize;
+                    let mut ext_count = 0usize;
+                    for batch in &batches {
+                        match batch {
+                            NativeInputBatch::Legacy(inputs) => legacy_count += inputs.len(),
+                            NativeInputBatch::Extended(extended) => ext_count += extended.len(),
+                        }
+                    }
+                    e2e_log(&format!(
+                        "e2e_input runs={} n={legacy_count} ext={ext_count} {batches:?}",
+                        batches.len()
+                    ));
+                    for batch in &batches {
+                        match batch {
+                            NativeInputBatch::Legacy(inputs) => {
+                                host.app.dispatch_shell_frame_inputs(inputs, &[])?;
+                            }
+                            NativeInputBatch::Extended(extended) => {
+                                host.app.dispatch_shell_frame_inputs(&[], extended)?;
+                            }
+                        }
+                    }
                 }
                 if search_changed {
                     host.app.set_search_query(&host.search_query)?;
@@ -1222,6 +1433,115 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnTouch(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnMotion(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    action: i32,
+    pointer_ids: jni::JIntArray,
+    tool_types: jni::JIntArray,
+    xs: jni::JFloatArray,
+    ys: jni::JFloatArray,
+    pressures: jni::JFloatArray,
+    tilts: jni::JFloatArray,
+    orientations: jni::JFloatArray,
+    meta_state: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnMotion", (), || {
+        if !(0..=4).contains(&action) {
+            return;
+        }
+        // SAFETY: `env` and all array arguments are live JNI handles for this call frame.
+        let (Some(ids), Some(tools), Some(px), Some(py), Some(pr), Some(tl), Some(or)) = (unsafe {
+            (
+                jni::read_int_array(env, pointer_ids, MAX_MOTION_POINTERS),
+                jni::read_int_array(env, tool_types, MAX_MOTION_POINTERS),
+                jni::read_float_array(env, xs, MAX_MOTION_POINTERS),
+                jni::read_float_array(env, ys, MAX_MOTION_POINTERS),
+                jni::read_float_array(env, pressures, MAX_MOTION_POINTERS),
+                jni::read_float_array(env, tilts, MAX_MOTION_POINTERS),
+                jni::read_float_array(env, orientations, MAX_MOTION_POINTERS),
+            )
+        }) else {
+            return;
+        };
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            let events = translate_android_motion_samples(
+                host.window_id,
+                action,
+                &ids,
+                &tools,
+                &px,
+                &py,
+                &pr,
+                &tl,
+                &or,
+                meta_state,
+                host.metrics,
+            );
+            if events.is_empty() {
+                return;
+            }
+            if matches!(action, 0 | 2 | 3) {
+                let first_pid = ids.first().copied().unwrap_or(-1);
+                e2e_log(&format!(
+                    "e2e_motion action={action} count={} pid={first_pid}",
+                    events.len()
+                ));
+            }
+            // Preserve strict FIFO ordering against any earlier `push_touch_event` calls while bounding queue growth.
+            let prior = host.surface.take_native_events();
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                prior.into_iter().chain(events),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
+            rt.dirty = true;
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnScroll(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    raw_x: f32,
+    raw_y: f32,
+    hscroll: f32,
+    vscroll: f32,
+    meta_state: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnScroll", (), || {
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            let Some(ev) = translate_android_scroll(
+                host.window_id,
+                raw_x,
+                raw_y,
+                hscroll,
+                vscroll,
+                meta_state,
+                host.metrics,
+            ) else {
+                return;
+            };
+            let prior = host.surface.take_native_events();
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                prior.into_iter().chain(std::iter::once(ev)),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
+            rt.dirty = true;
+        });
+    });
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnKey(
     _env: *mut jni::JNIEnv,
@@ -1249,8 +1569,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnKey(
                     rt.dirty = true;
                 }
             }
-            rt.pending_events.extend(before);
-            rt.pending_events.extend(after);
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                before.into_iter().chain(after),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             if pushed {
                 rt.dirty = true;
             }
@@ -1268,6 +1591,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnTextInpu
     text: jni::JString,
 ) {
     catch_jni(c"e2e_panic nativeOnTextInput", (), || {
+        // SAFETY: `env` and `text` are active JNI parameters for `nativeOnTextInput` (`read_jstring_with_limit` null-checks both).
         let Some(value) = (unsafe { jni::read_jstring(env, text) }) else {
             return;
         };
@@ -1288,6 +1612,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnComposit
     text: jni::JString,
 ) {
     catch_jni(c"e2e_panic nativeOnComposition", (), || {
+        // SAFETY: `env` and `text` are active JNI parameters for `nativeOnComposition` (`read_jstring_with_limit` null-checks both).
         let value = unsafe { jni::read_jstring(env, text) }.unwrap_or_default();
         let _ = with_runtime(|rt| {
             let Some(host) = rt.host.as_mut() else {
@@ -1523,17 +1848,23 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativePerformAxA
                         let cx = x + w * 0.5;
                         let cy = y + h * 0.5;
                         // Preserve strict FIFO ordering with any earlier touch events.
-                        rt.pending_events.extend(host.surface.take_native_events());
-                        rt.pending_events.push(NativeEvent::PointerPressed {
-                            id: host.window_id,
-                            x: cx,
-                            y: cy,
-                        });
-                        rt.pending_events.push(NativeEvent::PointerReleased {
-                            id: host.window_id,
-                            x: cx,
-                            y: cy,
-                        });
+                        let prior = host.surface.take_native_events();
+                        push_pending_events_bounded(
+                            &mut rt.pending_events,
+                            prior.into_iter().chain([
+                                NativeEvent::PointerPressed {
+                                    id: host.window_id,
+                                    x: cx,
+                                    y: cy,
+                                },
+                                NativeEvent::PointerReleased {
+                                    id: host.window_id,
+                                    x: cx,
+                                    y: cy,
+                                },
+                            ]),
+                            MAX_PENDING_NATIVE_EVENTS,
+                        );
                         rt.dirty = true;
                         true
                     } else {
@@ -1605,6 +1936,7 @@ fn flush_ime_events(host: &mut HostState) -> bool {
 /// an exact upper bound for valid 4 MiB clipboard strings before UTF-8 byte validation runs.
 const MAX_CLIPBOARD_JNI_UTF16_LEN: i32 = forma_kernel::MAX_CLIPBOARD_BYTES as i32;
 
+// SAFETY: `env` must be a valid `JNIEnv*` for this frame; each non-null `plain_text`, `html`, or `uris` must be a valid frame-local JNI handle.
 unsafe fn read_optional_clipboard_payload(
     env: *mut jni::JNIEnv,
     plain_text: jni::JString,
@@ -1821,11 +2153,39 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnEditorAc
             host.surface
                 .push_key_event(host.window_id, 66, false, false);
             let after = host.surface.take_native_events();
-            rt.pending_events.extend(before);
-            rt.pending_events.extend(after);
+            push_pending_events_bounded(
+                &mut rt.pending_events,
+                before.into_iter().chain(after),
+                MAX_PENDING_NATIVE_EVENTS,
+            );
             rt.dirty = true;
         });
     });
+}
+
+// SAFETY: JNI entrypoint invoked by Android ART with a valid `JNIEnv*` and `jfloatArray` handle.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeReadImeCursorRect(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    out4: jni::JFloatArray,
+) -> jni::JBoolean {
+    catch_jni(c"e2e_panic nativeReadImeCursorRect", 0, || {
+        if env.is_null() || out4.is_null() {
+            return 0;
+        }
+        let rect = with_runtime(|rt| {
+            let host = rt.host.as_ref()?;
+            let cursor = host.app.shell_ime_cursor_rect()?;
+            ime_cursor_rect_to_screen(cursor, host.metrics)
+        })
+        .flatten();
+        let Some(values) = rect else {
+            return 0;
+        };
+        // SAFETY: `env` and non-null `out4` are valid JNI handles for this call; `values` has 4 stack floats.
+        u8::from(unsafe { jni::write_float_array(env, out4, &values) })
+    })
 }
 
 #[unsafe(no_mangle)]

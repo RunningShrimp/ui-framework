@@ -1,1381 +1,1652 @@
 {
-  "schema_version": "2.0",
+  "domain": "T3_platform_hal_ffi",
   "track": "technical",
-  "domain_id": "T3_platform_hal_ffi",
-  "head_sha": "91798d6",
-  "summary": {
-    "executive_summary": "FormaUI's T3 platform HAL and FFI layer demonstrates genuine native OS bindings across all 8 canonical platforms with strict ADR-008/018 isolation (unsafe confined to ffi.rs / capi.rs; web and forma-uniffi zero-unsafe), honest CapabilityDenied fail-closed behavior for unimplemented paths, and real separate HarmonyOS-PC vs HarmonyOS-Mobile and Linux Wayland vs X11 implementations. However, no platform achieves overall L3 in T3 due to: (1) 7 of 9 HybridSurfaceHost adapters returning CapabilityDenied at mount/sync (only Web DOM nested-clip and X11 wire opcodes 4/7/8/10/12 implement live transport, and X11 lacks SHAPE emission); (2) HarmonyOS ABI v2 freeze (FORMA_OHOS_ABI_VERSION == 2) plus EntryAbility.js omitting setFormFactor/applyPcWindowChrome and libpasteboard.so leaking its dlopen handle; (3) Android, HarmonyOS-PC, and HarmonyOS-Mobile remaining runner-pending (exit 2) in CI; (4) linux-portal defaulting off and untested in CI; (5) unguarded cross-target warnings on Windows (3 warnings) and OHOS (1 warning) because cross-check.sh omits -D warnings; and (6) 34 production unsafe blocks across forma-platform/src/*/ffi.rs lacking nearby // SAFETY: comments (16 in win32/ffi.rs, 6 each in harmonyos/ffi.rs and linux/ffi.rs, 3 in ios/ffi.rs, 2 in macos/ffi.rs, 1 in android/ffi.rs).",
-    "canonical_platforms": [
-      "Windows",
-      "Linux",
-      "macOS",
-      "HarmonyOS-PC",
-      "HarmonyOS-Mobile",
-      "Web",
-      "Android",
-      "iOS"
-    ],
-    "item_count": 15,
-    "domain_rating_distribution": {
-      "L0": 0,
-      "L1": 0,
-      "L2": 8,
-      "L3": 0,
-      "L4": 0
-    },
-    "item_platform_rating_distribution": {
-      "L0": 11,
-      "L1": 33,
-      "L2": 74,
-      "L3": 2,
-      "L4": 0
-    },
-    "l3_l4_claim_count": 2,
-    "key_strengths": [
-      "Zero-unsafe forma-uniffi (bindings/forma-uniffi/src/lib.rs:7) and Web backend (crates/forma-platform/src/web/*), plus panic-catching C-ABI wrapper in bindings/forma-ohos-napi/src/capi.rs:33-39 (debug/test unwind builds).",
-      "Genuine dual Linux backends: Wayland (wayland-client 0.31 + wayland-protocols 0.32, Weston+Lavapipe CI) and pure-Rust X11 11.0 binary wire protocol (xvfb-run CI), plus pure-Rust AT-SPI2 D-Bus 1.0 bridge (linux/atspi_dbus.rs, 3256 LOC).",
-      "Explicit HarmonyOS-PC (Pc2In1, multi-window, pc_ffi.rs, desktop_2in1.rs, OhosPcHybridSurfaceHost) vs HarmonyOS-Mobile (single-window, safe-inset clip + Z clamp <= 999, OhosMobileHybridSurfaceHost) separation, mirrored by separate platform-matrix.yml jobs.",
-      "Honest fail-closed CapabilityDenied defaults on OsShell (crates/forma-platform/src/shell.rs:357-495) and HybridSurfaceHost, plus drop-safe RAII handles (TrayHandle, GlobalHotkeyHandle, NativeViewHandle) and idempotent SessionSnapshotSlot (crates/forma-platform/src/lib.rs:593-661).",
-      "Real OS-API integration tests running in CI: macOS NSTextInputClient (macos_ime.rs), NSVisualEffectView (backdrop.rs), Win32 OpenClipboard (win32_clipboard.rs), Wayland SceneDirect on Weston, X11 on Xvfb, and Web headless Chrome CDP."
-    ],
-    "key_deficits": [
-      "Hybrid native view embedding is non-live on 7/9 hosts: mac_hybrid_mount (macos/ffi.rs:3316-3321), win32_hybrid_mount (win32/ffi.rs:3339-3344), ohos_node_content_mount/sync (harmonyos/ffi.rs:1869-1882), wayland/hybrid.rs:195-204, android/hybrid.rs:78-86, and ios/hybrid.rs:100-108 always return CapabilityDenied.",
-      "scripts/build-ohos-host.sh:267-435 inline EntryAbility.js omits deviceInfo, isPcDeviceType, setFormFactor, and applyPcWindowChrome, diverging from EntryAbility.ets:50-163.",
-      "crates/forma-platform/src/harmonyos/ffi.rs:1778-1784 pasteboard_lib_available() calls dlopen(\"libpasteboard.so\") and discards the handle without DlHandleGuard/dlclose, leaking a refcount without retaining symbols.",
-      "FORMA_OHOS_ABI_VERSION remains frozen at 2 (bindings/forma-ohos-napi/src/capi.rs:26), deferring live ArkUI_NodeContentHandle pointers, ArkTS Pc2In1/ContrastMode::High forwarding (bindings/forma-ohos-napi/src/lib.rs:350), and extended a11y fields (harmonyos/ime_a11y.rs:352).",
-      "Cross-target compiler warnings exist because scripts/cross-check.sh:66,73,78 runs `cargo check -q` without `-D warnings`: win32/hybrid.rs:10,14, win32/surface.rs:971, and harmonyos/hybrid.rs:16.",
-      "Production unsafe blocks missing a nearby `// SAFETY:` comment (within 5 preceding lines): win32/ffi.rs (16 before mod tests at L4720), harmonyos/ffi.rs (6 before mod tests at L1145), linux/ffi.rs (6), ios/ffi.rs (3), macos/ffi.rs (2), android/ffi.rs (1).",
-      "linux-portal feature is default-off and not invoked in ci.yml or platform-matrix.yml; Android, HarmonyOS-PC, and HarmonyOS-Mobile matrix jobs emit runner-pending (exit 2)."
-    ],
-    "unsafe_audit": {
-      "crates/forma-platform/src/win32/ffi.rs": {
-        "loc": 5494,
-        "unsafe_items": 376,
-        "prod_unsafe_blocks_missing_nearby_safety": 16,
-        "sample_missing_lines": [2066, 2459, 3718, 3745, 3878, 3900, 3953, 4115, 4124, 4247, 4296, 4330],
-        "notes": "mod tests starts at line 4720; ~105 test unsafe blocks also lack nearby SAFETY comments."
-      },
-      "crates/forma-platform/src/harmonyos/ffi.rs": {
-        "loc": 1882,
-        "unsafe_items": 116,
-        "prod_unsafe_blocks_missing_nearby_safety": 6,
-        "sample_missing_lines": [157, 685, 689, 691, 694, 704],
-        "notes": "mod tests starts at line 1145; PC/UDMF/pasteboard/node_content loaders (L1175-1882) all carry SAFETY comments, though L1781 leaks the dlopen handle."
-      },
-      "crates/forma-platform/src/linux/ffi.rs": {
-        "loc": 2227,
-        "unsafe_items": 88,
-        "prod_unsafe_blocks_missing_nearby_safety": 6,
-        "sample_missing_lines": [198, 290, 292, 348, 356, 370]
-      },
-      "crates/forma-platform/src/macos/ffi.rs": {
-        "loc": 3746,
-        "unsafe_items": 97,
-        "prod_unsafe_blocks_missing_nearby_safety": 2,
-        "sample_missing_lines": [1642, 1897]
-      },
-      "crates/forma-platform/src/ios/ffi.rs": {
-        "loc": 652,
-        "unsafe_items": 42,
-        "prod_unsafe_blocks_missing_nearby_safety": 3,
-        "sample_missing_lines": [88, 94, 258]
-      },
-      "crates/forma-platform/src/android/ffi.rs": {
-        "loc": 851,
-        "unsafe_items": 40,
-        "prod_unsafe_blocks_missing_nearby_safety": 1,
-        "sample_missing_lines": [231]
-      },
-      "crates/forma-platform/src/linux/x11/ffi.rs": {
-        "loc": 597,
-        "unsafe_items": 48,
-        "prod_unsafe_blocks_missing_nearby_safety": 0
-      },
-      "crates/forma-platform/src/linux/wayland/ffi.rs": {
-        "loc": 52,
-        "unsafe_items": 1,
-        "prod_unsafe_blocks_missing_nearby_safety": 0
-      },
-      "bindings/forma-ohos-napi/src/capi.rs": {
-        "loc": 897,
-        "unsafe_items": 22,
-        "prod_unsafe_blocks_missing_nearby_safety": 0
-      },
-      "bindings/forma-uniffi/src/lib.rs": {
-        "unsafe_policy": "#![deny(unsafe_code)]",
-        "unsafe_items": 0
-      },
-      "crates/forma-platform/src/web": {
-        "unsafe_items": 0
-      }
-    },
-    "dlopen_lifetime_audit": {
-      "probe_only_dlhandle_guard": [
-        "crates/forma-platform/src/harmonyos/ffi.rs:358-381 (VULKAN_OHOS_PROBE uses DlHandleGuard and calls dlclose before returning)"
-      ],
-      "intentional_process_lifetime_oncelock": [
-        "crates/forma-platform/src/harmonyos/ffi.rs:1266-1296 (WINDOW_MANAGER_API: dlclose on missing symbols, kept open when all resolve)",
-        "crates/forma-platform/src/harmonyos/ffi.rs:1423-1472 (UDMF_API: dlclose on missing core symbols, kept open when all resolve)",
-        "crates/forma-platform/src/harmonyos/ffi.rs:1829-1865 (NODE_CONTENT_API: dlclose on missing symbols, kept open when all resolve)",
-        "crates/forma-platform/src/macos/ffi.rs:3226-3256 (MAC_HYBRID_FRAMEWORKS: dlclose webkit if iosurface fails, kept open otherwise)",
-        "crates/forma-platform/src/win32/ffi.rs:3276-3324 (WIN32_HYBRID_LIBS: FreeLibrary on missing DLL/symbol, kept open otherwise)",
-        "crates/forma-platform/src/ios/ffi.rs:482-505 (IOS_WEBKIT_LOADED: dlclose if WKWebView missing, kept open otherwise)",
-        "crates/forma-platform/src/android/ffi.rs:692-736 (ANDROID_HYBRID_API: dlclose on missing symbols, kept open otherwise)",
-        "crates/forma-platform/src/linux/x11/ffi.rs:245-268 (FFI_TABLE: kept open when both libxcb/libvulkan load; NOTE: leaks xcb handle if vk is null, or vk handle if load_sym returns None via `?`!)"
-      ],
-      "confirmed_dlopen_leaks": [
-        "crates/forma-platform/src/harmonyos/ffi.rs:1778-1784 (pasteboard_lib_available calls dlopen(\"libpasteboard.so\") and drops the raw pointer without dlclose or DlHandleGuard even though zero symbols are retained)",
-        "crates/forma-platform/src/linux/x11/ffi.rs:250-266 (if xcb succeeds and vk fails, or any load_sym `?` returns None, the opened handle(s) are never dlclosed)"
-      ]
-    },
-    "verified_cross_target_warnings": [
-      {
-        "target": "x86_64-pc-windows-gnu",
-        "command": "CARGO_NET_OFFLINE=true cargo check -p forma-platform --target x86_64-pc-windows-gnu --message-format=short",
-        "warnings": [
-          "crates/forma-platform/src/win32/hybrid.rs:10:5: warning: unused import: `forma_runtime::capability_denied`",
-          "crates/forma-platform/src/win32/surface.rs:971:18: warning: unnecessary parentheses around pattern",
-          "crates/forma-platform/src/win32/hybrid.rs:14:7: warning: constant `EXT` is never used"
-        ]
-      },
-      {
-        "target": "aarch64-unknown-linux-ohos (--no-default-features)",
-        "command": "CARGO_NET_OFFLINE=true cargo check -p forma-platform --target aarch64-unknown-linux-ohos --no-default-features --message-format=short",
-        "warnings": [
-          "crates/forma-platform/src/harmonyos/hybrid.rs:16:5: warning: unused import: `forma_runtime::capability_denied`"
-        ]
-      }
-    ],
-    "ci_coverage_notes": "ci.yml runs real tests on windows-latest (DX12 WARP), ubuntu-latest (Weston headless+Lavapipe, xvfb-run, gtk-ffi/gtk4 link check, Miri, ASan/LSan CPU-only), macos-latest (AppKit/Metal + macos_arm64 debug XCFramework), and web-cdp-smoke (Chrome SwiftShader). platform-matrix.yml runs real ios-simulator tests (`--skip-rquickjs`), linux-wayland/linux-x11 (incl. atspi_dbus unit tests), windows, macos, web-cdp, while android-emulator, harmonyos-mobile, and harmonyos-pc exit 2 (`runner-pending`). `linux-portal` is default-off and untested in CI. `scripts/cross-check.sh` uses `cargo check -q` without `-D warnings`."
-  },
-  "architectural_risks": [
-    {
-      "id": "T3-RISK-01",
-      "severity": "high",
-      "title": "HybridSurfaceHost Mount Paths Return CapabilityDenied Across 7 of 9 Backends",
-      "description": "Only Web DOM nested-clip (web/hybrid.rs:175-225) and X11 wire opcodes 4/7/8/10/12 (linux/x11/hybrid.rs:169-256) implement real mount/sync transport; even X11 emits zero SHAPE packets when shape_ext_available is true. macOS, Windows, HarmonyOS-PC, HarmonyOS-Mobile, Wayland, Android, and iOS all fail closed with CapabilityDenied at mount/sync.",
-      "platforms": ["Windows", "Linux", "macOS", "HarmonyOS-PC", "HarmonyOS-Mobile", "Android", "iOS"],
-      "evidence": [
-        "crates/forma-platform/src/macos/ffi.rs:3316-3321",
-        "crates/forma-platform/src/win32/ffi.rs:3339-3344",
-        "crates/forma-platform/src/harmonyos/ffi.rs:1869-1882",
-        "crates/forma-platform/src/linux/wayland/hybrid.rs:195-204",
-        "crates/forma-platform/src/linux/x11/hybrid.rs:173-177,207-211",
-        "crates/forma-platform/src/android/hybrid.rs:78-86",
-        "crates/forma-platform/src/ios/hybrid.rs:100-108"
-      ],
-      "remediation": "Wire parent NSView/CALayer+WKWebView (macOS), SDK-verified IDCompositionVisual/WebView2 COM vtables (Windows), ABI v3 ArkUI_NodeContentHandle (OHOS), compositor QueueHandle child wl_surface (Wayland), X11 SHAPE extension wire packets, Android JNI SurfaceTexture, and iOS Metal/UIView attachment."
-    },
-    {
-      "id": "T3-RISK-02",
-      "severity": "high",
-      "title": "HarmonyOS ABI v2 Freeze and EntryAbility.js Packaging Drift",
-      "description": "FORMA_OHOS_ABI_VERSION is frozen at 2, blocking live ArkUI_NodeContentHandle pointers, ArkTS Pc2In1/ContrastMode::High forwarding, and extended a11y metadata (live_region, relations, agent_actions, states bits 0..=13). Meanwhile scripts/build-ohos-host.sh generates an inline EntryAbility.js that omits deviceInfo, isPcDeviceType, setFormFactor, and applyPcWindowChrome, diverging from EntryAbility.ets so packaged HarmonyOS-PC HAPs lose PC form-factor selection and frameless window chrome.",
-      "platforms": ["HarmonyOS-PC", "HarmonyOS-Mobile"],
-      "evidence": [
-        "bindings/forma-ohos-napi/src/capi.rs:26",
-        "bindings/forma-ohos-napi/src/lib.rs:350",
-        "crates/forma-platform/src/harmonyos/ime_a11y.rs:350-353",
-        "crates/forma-platform/src/harmonyos/hybrid.rs:8-9",
-        "scripts/build-ohos-host.sh:267-435",
-        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:50-163",
-        ".github/workflows/platform-matrix.yml:714-715"
-      ],
-      "remediation": "Sync scripts/build-ohos-host.sh inline EntryAbility.js (or compile EntryAbility.ets directly via hvigor/es2abc) to match EntryAbility.ets, and bump to ABI v3 once OHOS SDK runners are provisioned."
-    },
-    {
-      "id": "T3-RISK-03",
-      "severity": "high",
-      "title": "Unverified Real-Device/Emulator CI for Android, HarmonyOS-PC, HarmonyOS-Mobile, and linux-portal",
-      "description": "Android emulator, HarmonyOS-Mobile, and HarmonyOS-PC matrix jobs emit runner-pending (exit 2), and UDMF AddPlainText/AddFileUri/AddRecord ownership semantics lack HWASan/device double-free verification. linux-portal (FileChooser, Notification, org.freedesktop.appearance) is default-off and never compiled or tested in ci.yml or platform-matrix.yml.",
-      "platforms": ["Android", "HarmonyOS-PC", "HarmonyOS-Mobile", "Linux"],
-      "evidence": [
-        ".github/workflows/platform-matrix.yml:562-566,705-709,802-806",
-        ".github/workflows/ci.yml:293-296",
-        "crates/forma-platform/src/harmonyos/ffi.rs:1602-1604,1656",
-        "crates/forma-platform/Cargo.toml:34",
-        "crates/forma-platform/src/linux/portal.rs:6,40-44"
-      ],
-      "remediation": "Provision self-hosted android-api35, ohos-mobile, and ohos-pc-2in1 runners (verify UDMF under HWASan), and add `--features linux-portal` compile + unit tests to ci.yml."
-    },
-    {
-      "id": "T3-RISK-04",
-      "severity": "medium",
-      "title": "dlopen Handle Leaks and Partial-Failure Resource Leaks",
-      "description": "harmonyos/ffi.rs:1778-1784 calls dlopen(\"libpasteboard.so\") solely to check availability and discards the handle without DlHandleGuard/dlclose. linux/x11/ffi.rs:250-266 opens libxcb.so.1 and libvulkan.so.1 without closing handles when the second dlopen fails or when load_sym returns None via `?`.",
-      "platforms": ["HarmonyOS-PC", "HarmonyOS-Mobile", "Linux"],
-      "evidence": [
-        "crates/forma-platform/src/harmonyos/ffi.rs:358-381,1778-1784",
-        "crates/forma-platform/src/linux/x11/ffi.rs:250-266"
-      ],
-      "remediation": "Wrap probe-only libpasteboard.so dlopen in DlHandleGuard (matching VULKAN_OHOS_PROBE at L381), and add error-path dlclose guards for libxcb/libvulkan in linux/x11/ffi.rs."
-    },
-    {
-      "id": "T3-RISK-05",
-      "severity": "medium",
-      "title": "Missing `// SAFETY:` Comments on 34 Production `unsafe` Blocks and Unguarded Cross-Target Warnings",
-      "description": "Production unsafe blocks outside `#[cfg(test)] mod tests` lack nearby `// SAFETY:` comments primarily in win32/ffi.rs (16), harmonyos/ffi.rs (6), and linux/ffi.rs (6), plus ios/ffi.rs (3), macos/ffi.rs (2), and android/ffi.rs (1). Additionally, cross-check.sh omits `-D warnings`, allowing 3 Windows warnings and 1 OHOS warning to persist on main.",
-      "platforms": ["Windows", "HarmonyOS-PC", "HarmonyOS-Mobile", "Linux", "iOS", "macOS", "Android"],
-      "evidence": [
-        "crates/forma-platform/src/win32/ffi.rs:2066,2459,3718,3745,3878,3900,3953,4115,4124",
-        "crates/forma-platform/src/harmonyos/ffi.rs:157,685,689,691,694,704",
-        "crates/forma-platform/src/linux/ffi.rs:198,290,292,348,356,370",
-        "crates/forma-platform/src/win32/hybrid.rs:10,14",
-        "crates/forma-platform/src/win32/surface.rs:971",
-        "crates/forma-platform/src/harmonyos/hybrid.rs:16",
-        "scripts/cross-check.sh:66,73,78"
-      ],
-      "remediation": "Gate unused imports/consts under matching cfg flags, remove redundant parens in win32/surface.rs:971, add `-D warnings` to cross-check.sh (RUSTFLAGS='-D warnings'), and document invariants on all remaining production unsafe blocks."
-    },
-    {
-      "id": "T3-RISK-06",
-      "severity": "medium",
-      "title": "iOS Non-iOS Fallback in FormaUniffiBridge and Incomplete Swift UITextInput/Keyboard Insets",
-      "description": "FormaUniffiBridge.syncInto silently switches to decoding session.exportAxTreeJson() when iosSurface.platformSupported() is false (non-iOS host tests) instead of exercising the AccessKit v4 wire path. Live text geometry snapshots leave glyphRects empty so UITextInput.characterRange(at:) returns nil, and setSafeArea excludes the UIKit software keyboard inset.",
-      "platforms": ["iOS"],
-      "evidence": [
-        "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:7-9,33-34,67-102",
-        "crates/forma-platform/src/ios/surface.rs:357"
-      ],
-      "remediation": "Export per-glyph bounds over UniFFI, wire UIResponder keyboard frame notifications into safe-area updates, and keep wire-path assertions distinct from JSON fallback in host tests. Update stale 'AccessKit v3' docstrings in ios/surface.rs:357 and android/surface.rs:309."
-    },
-    {
-      "id": "T3-RISK-07",
-      "severity": "low",
-      "title": "X11 MSBFirst Unverified and Missing X11/Wayland Shell Parity",
-      "description": "X11 wire handshake hardcodes LSBFirst (b'l') while pack_rgba_rect handles image_byte_order != 0 without any MSBFirst unit test. X11 lacks open_popup, create_tray, register_global_hotkey, and XRRGetScreenResources; Wayland lacks create_tray and register_global_hotkey.",
-      "platforms": ["Linux"],
-      "evidence": [
-        "crates/forma-platform/src/linux/x11/wire.rs:428,1575,1606,1693",
-        "crates/forma-platform/src/linux/x11/tests.rs:192",
-        "crates/forma-platform/src/linux/x11/surface.rs:1191-1270",
-        "crates/forma-platform/src/linux/wayland/mod.rs:1324-1455"
-      ],
-      "remediation": "Add MSBFirst pack_rgba_rect unit tests, implement X11 SHAPE wire packets when shape_ext_available is true, and evaluate StatusNotifierItem/dbusmenu for Wayland/X11 tray parity."
-    }
-  ],
-  "domain_platform_ratings": {
+  "baseline_commit": "c6825fcf4e435f291164cc17e4366d6d9b98b169",
+  "summary": "Track B technical audit of T3_platform_hal_ffi across all 8 platforms at HEAD c6825fcf4e435f291164cc17e4366d6d9b98b169. Overall HAL authenticity is genuinely strong with real native API/protocol/wire implementations rather than stubs on desktop (Windows Win32/COM/WinRT, Linux Wayland+X11 dual-protocol+D-Bus, macOS objc2/AppKit/Carbon) and real platform bridges on Web (zero-unsafe web-sys), Android (NDK+JNI), iOS (CoreVideo/Metal+Swift 6 @MainActor+UniFFI), and HarmonyOS-PC/Mobile (split form-factor hosts + C-ABI v3 25/25 Rust<->C++ dlsym parity + panic=abort Branch B + g_draw_mutex + AbortBuffer). Key defects/gaps preventing higher ratings: (1) HarmonyOS-PC and HarmonyOS-Mobile have 0 real-test CI jobs (hardware-gated-exit2), GpuSurfaceSource::OhosNativeWindow is defined in forma-render/src/gpu_window.rs:384 but unhandled in surface_target_unsafe (line 1054), forma_ohos_node_content_register is dlsym-loaded in C++ (line 267) without ever being invoked, EntryAbility.ets hardcodes contrastMode=0/reducedMotion=false and never calls i18n.System.getSystemLocale(), and HarmonyOS-PC multi-window is blocked by single global HostState g_state (cpp:156); (2) examples/android-e2e/src/host.rs has 24 production unsafe blocks missing '// SAFETY:' comments, and FormaFoldTracker uses reflection for androidx.window which is absent from bare android-35/android.jar; (3) iOS Swift host has empty metadata-only UIAccessibilityCustomAction returning false (FormaUIKitHost.swift:702), no UIDragInteraction/UNUserNotificationCenter/UIDocumentPicker/continueUserActivity, and characterRange(at:) returns nil on live snapshots; (4) Web has empty OsShell (web_shell_capabilities()==NONE), single window, plain <div> hybrid host, and no Notification/showOpenFilePicker/FontFace/ResizeObserver; (5) Win32 lacks WM_POINTER/pen stylus and uses legacy GetOpenFileNameW instead of IFileOpenDialog; (6) Linux Wayland lacks zwp_tablet_manager_v2 and X11 inbound CLIPBOARD/Xdnd reject INCR.",
+  "platform_ratings": {
     "Windows": {
-      "level": "L2",
-      "rationale": "Extensive real Win32 implementation (HWND, DWM dark/backdrop, Per-Monitor DPI v2, IME, OpenClipboard, RegisterDragDrop, tray, global hotkey, GetSaveFileNameW, balloon notif, hand-rolled COM IRawElementProviderSimple UIA) tested on windows-latest w/ DX12 WARP; held back from L3 by CapabilityDenied win32_hybrid_mount, no WM_POINTERDOWN/GetPointerPenInfo, no IFileOpenDialog/permissions, 16 prod unsafe blocks missing SAFETY comments, and 3 x86_64-pc-windows-gnu warnings.",
-      "evidence": [
-        "crates/forma-platform/src/win32/ffi.rs:33-130,216-225,480-515,2182-2431,2945,2974-2977,3276-3450,4043-4099",
-        "crates/forma-platform/src/win32/surface.rs:834-985,1071-1098",
-        "crates/forma-platform/tests/win32_clipboard.rs:1-60"
-      ],
-      "native_api_symbols": [
-        "CreateWindowExW",
-        "DwmSetWindowAttribute",
-        "DWMWA_SYSTEMBACKDROP_TYPE",
-        "DWMWA_USE_IMMERSIVE_DARK_MODE",
-        "GetDpiForWindow",
-        "WM_DPICHANGED",
-        "ImmSetCompositionWindow",
-        "WM_IME_COMPOSITION",
-        "OpenClipboard",
-        "RegisterDragDrop",
-        "IRawElementProviderSimple",
-        "UiaReturnRawElementProvider",
-        "Shell_NotifyIconW",
-        "CreatePopupMenu",
-        "RegisterHotKey",
-        "GetSaveFileNameW",
-        "GetUserDefaultLocaleName",
-        "DwmFlush"
-      ],
-      "key_gaps": [
-        "win32_hybrid_mount always returns CapabilityDenied (PENDING-SDK-VERIFY-WIN32)",
-        "No WM_POINTERDOWN / GetPointerPenInfo stylus input",
-        "16 production unsafe blocks missing nearby // SAFETY: comments",
-        "3 warnings on x86_64-pc-windows-gnu (win32/hybrid.rs:10,14; win32/surface.rs:971)"
-      ]
+      "overall_level": "L3",
+      "rationale": "Genuine production-depth Win32/COM/WinRT implementation (12-slot IDataObject, 5-slot IDropSource, IDropTarget, ITfThreadMgr/ITextStoreACP TSF IME, DCompositionCreateDevice2/IDCompositionDesktopDevice hybrid, NOTIFYICON_VERSION_4 tray, IFileSaveDialog COM, WinRT ToastNotificationManager, IRawElementProviderSimple UIA with 5 patterns, WM_DPICHANGED, DWMWA_SYSTEMBACKDROP_TYPE, WM_SETTINGCHANGE, RegisterHotKey, GetUserDefaultLocaleName), 0 production unsafe blocks missing SAFETY: comments (all 100 missing hits are in #[cfg(test)] mod tests), and 2 real-test CI jobs on windows-latest. Gaps: no WM_POINTERDOWN/GetPointerPenInfo stylus/touch, Open dialog uses legacy GetOpenFileNameW instead of IFileOpenDialog, no OsShell::query_permission/request_permission override, and no native ICoreWebView2 wrapper."
     },
     "Linux": {
-      "level": "L2",
-      "rationale": "Strong dual Wayland (wayland-client 0.31 + wayland-protocols 0.32, tested on Weston headless + Lavapipe) and pure-Rust X11 11.0 binary wire backend (tested on xvfb-run), plus pure-Rust AT-SPI2 D-Bus 1.0 bridge and GTK4 link check; held back by linux-portal default-off/untested in CI, Wayland hybrid mount returning CapabilityDenied, X11 lacking SHAPE packets/popup/tray/hotkey/MSBFirst tests, and 2 dlopen error-path leaks in x11/ffi.rs.",
-      "evidence": [
-        "crates/forma-platform/src/linux/wayland/mod.rs:119-188,1324-1455,1629",
-        "crates/forma-platform/src/linux/wayland/wire.rs:20-38",
-        "crates/forma-platform/src/linux/x11/wire.rs:428,1575-1615,1693",
-        "crates/forma-platform/src/linux/x11/surface.rs:1191-1270,1391",
-        "crates/forma-platform/src/linux/atspi_dbus.rs:1-100",
-        "crates/forma-platform/src/linux/portal.rs:1-100",
-        "crates/forma-platform/src/linux/ffi.rs:198,290,292,348,356,370"
-      ],
-      "native_api_symbols": [
-        "wl_compositor",
-        "xdg_wm_base",
-        "xdg_toplevel",
-        "zxdg_toplevel_decoration_v1",
-        "wp_fractional_scale_v1",
-        "wl_seat",
-        "zwp_text_input_v3",
-        "wl_data_device",
-        "wl_subcompositor",
-        "xcb_connect",
-        "vkGetInstanceProcAddr",
-        "XdndEnter",
-        "CLIPBOARD",
-        "org.a11y.atspi.Accessible",
-        "org.freedesktop.portal.FileChooser",
-        "org.freedesktop.portal.Notification",
-        "org.freedesktop.portal.Settings"
-      ],
-      "key_gaps": [
-        "linux-portal default-off and untested in ci.yml / platform-matrix.yml",
-        "WaylandHybridSurfaceHost::mount always returns CapabilityDenied",
-        "X11HybridSurfaceHost never emits SHAPE extension requests and lacks MSBFirst unit test",
-        "linux/x11/ffi.rs:250-266 leaks dlopen handle on partial init failure; linux/ffi.rs has 6 prod unsafe blocks missing SAFETY"
-      ]
+      "overall_level": "L3",
+      "rationale": "Deep dual-protocol Linux stack: Wayland (wayland-client/wayland-protocols, wl_subcompositor/wl_subsurface, wl_data_source/wl_data_device, zwp_text_input_v3, wp_fractional_scale_v1, zxdg_toplevel_decoration_v1, xdg_popup) AND pure-Rust X11 11.0 wire (XInput2 2.1/2.2 XIQueryDevice/XISelectEvents, XIM via dlopen libX11, XdndSourceState chunked INCR, XReparentWindow + SHAPE coalesced bands, RandR refresh/DPI), plus pure-Rust AT-SPI2 D-Bus, XDG Desktop Portal, StatusNotifierItem/dbusmenu, and embedded fbdev. Backed by 6 real-test CI jobs (weston, xvfb, Lavapipe, live AT-SPI2) plus ASan/LSan. Gaps: Wayland lacks zwp_tablet_manager_v2 stylus, X11 inbound CLIPBOARD/Xdnd reject INCR, locale uses POSIX env only, portal/SNI require linux-portal feature and session bus, 1 unsafe block missing SAFETY in x11/ffi.rs:511."
     },
     "macOS": {
-      "level": "L2",
-      "rationale": "Solid AppKit/Metal/CoreFoundation/CoreVideo implementation via objc2 with real CI integration tests on macos-latest (NSTextInputClient, NSVisualEffectView, main-thread checks); held back from L3 by mac_hybrid_mount always returning CapabilityDenied, missing global hotkey/notification/permission implementations in OsShell, 2 prod unsafe blocks missing SAFETY comments, and virtualized-only CI runner.",
-      "evidence": [
-        "crates/forma-platform/src/macos/ffi.rs:100-165,482-659,1684-1830,2040-2041,2606-2609,3226-3325",
-        "crates/forma-platform/src/macos/surface.rs:1416-1679",
-        "crates/forma-platform/tests/macos_ime.rs:1-60",
-        "crates/forma-platform/tests/backdrop.rs:1-60"
-      ],
-      "native_api_symbols": [
-        "NSApplication",
-        "NSWindow",
-        "NSView",
-        "NSVisualEffectView",
-        "CAMetalLayer",
-        "CVDisplayLink",
-        "CFLocaleCopyPreferredLanguages",
-        "NSTextInputClient",
-        "setMarkedText",
-        "NSPasteboard",
-        "NSDraggingDestination",
-        "NSAccessibilityElement",
-        "NSStatusBar",
-        "NSOpenPanel",
-        "NSSavePanel"
-      ],
-      "key_gaps": [
-        "mac_hybrid_mount always returns CapabilityDenied (PENDING-HARDWARE-MACOS-WEBKIT)",
-        "No RegisterEventHotKey, UNUserNotificationCenter, or permission query/request",
-        "2 production unsafe blocks in macos/ffi.rs (L1642, L1897) missing nearby // SAFETY: comments"
-      ]
+      "overall_level": "L3",
+      "rationale": "Genuine objc2 AppKit/QuartzCore/Carbon integration (NSDraggingSource/NSDraggingDestination, NSTextInputClient, NSAccessibilityElement + accessibilityPerformPress, NSVisualEffectView + FullSizeContentView, CVDisplayLink, backingScaleFactor, NSStatusBar, Carbon RegisterEventHotKey, UNUserNotificationCenter with unbundled .app crash guard, NSOpenPanel/NSSavePanel, lazy WKWebView loader, NSEventType::TabletPoint/pressure), 0 production unsafe blocks missing SAFETY: comments, and 2 real-test CI jobs on macos-latest. Gaps: UNUserNotificationCenter rejects outside .app bundle, request_permission handles Notifications only, query_permission unimplemented, WKWebView creation lacks full JS/navigation bridge."
     },
     "HarmonyOS-PC": {
-      "level": "L2",
-      "rationale": "Distinct Pc2In1 implementation with lazy dlopen bindings for libnative_window_manager.so (API 15+) and libudmf.so (API 12+/13+), 5-step ImmersiveTitlebarChain, OhosPcHybridSurfaceHost multi-window geometry, EntryAbility.ets isPcDeviceType/setFormFactor/applyPcWindowChrome, and NAPI mouse/key/axis callbacks; held back by ABI v2 freeze, EntryAbility.js omitting setFormFactor/applyPcWindowChrome, ohos_node_content_mount/sync returning CapabilityDenied, libpasteboard.so dlopen leak, empty OsShell, unverified UDMF ownership, and runner-pending CI.",
-      "evidence": [
-        "crates/forma-platform/src/harmonyos/pc_ffi.rs:18-194",
-        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-120",
-        "crates/forma-platform/src/harmonyos/hybrid.rs:100-170",
-        "crates/forma-platform/src/harmonyos/ffi.rs:1266-1784,1829-1882",
-        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:25-28,50-52,141-159",
-        "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1624-1635",
-        "scripts/build-ohos-host.sh:267-435",
-        ".github/workflows/platform-matrix.yml:711-806"
-      ],
-      "native_api_symbols": [
-        "OH_WindowManager_GetWindowProperties",
-        "OH_WindowManager_GetWindowAvoidArea",
-        "OH_UdmfData_Create",
-        "OH_UdsPlainText_Create",
-        "OH_UdsFileUri_Create",
-        "OH_ArkUI_NodeContent_AddNode",
-        "OH_NativeXComponent_RegisterKeyEventCallback",
-        "OH_NativeXComponent_RegisterMouseEventCallback",
-        "OH_ArkUI_AxisEvent_GetVerticalAxisValue",
-        "setWindowDecorVisible",
-        "setWindowTitleButtonVisible",
-        "setWindowLimits",
-        "deviceInfo.deviceType"
-      ],
-      "key_gaps": [
-        "scripts/build-ohos-host.sh inline EntryAbility.js omits setFormFactor and applyPcWindowChrome",
-        "FORMA_OHOS_ABI_VERSION == 2 freeze defers live NodeContent handle, Pc2In1/HighContrast forwarding, and extended a11y fields",
-        "libpasteboard.so dlopen leak (harmonyos/ffi.rs:1781) and CapabilityDenied pasteboard",
-        "No OHOS SDK/device runner in CI (runner-pending exit 2); harmonyos/hybrid.rs:16 unused import warning"
-      ]
+      "overall_level": "L2",
+      "rationale": "Explicit HarmonyFormFactor::Pc2In1 split (desktop_2in1.rs, pc_ffi.rs, OhosPcHybridSurfaceHost, EntryAbility.ets PC chrome/multi-window APIs), exact 25/25 C-ABI v3 Rust<->C++ dlsym parity (FORMA_OHOS_ABI_VERSION=3), panic=abort Branch B (retired -6, -10 ABI mismatch), g_draw_mutex->g_mutex lock order, AbortBuffer on every OH_NativeWindow failure path, and lazy dlopen for libnative_window_manager.so/libudmf.so/libpasteboard.so. Capped at L2 due to 0 real-test CI jobs (hardware-gated-exit2), single global HostState g_state blocking secondary PC window XComponent routing, GpuSurfaceSource::OhosNativeWindow missing from gpu_window.rs:surface_target_unsafe, forma_ohos_node_content_register never called in C++, TYPE_DIALOG lacking SYSTEM_FLOAT_WINDOW permission, set_window_decor_visible denied in Rust, image_rgba clipboard denied, no native i18n locale query, and hardcoded contrastMode=0/reducedMotion=false."
     },
     "HarmonyOS-Mobile": {
-      "level": "L2",
-      "rationale": "Distinct single-window Mobile implementation with OH_NativeWindow CPU fallback + vkCreateSurfaceOHOS probe (using DlHandleGuard), OH_InputMethodProxy_NotifyCursorUpdate, 6 ArkUI_AccessibilityElementInfo setters, OhosMobileHybridSurfaceHost safe-inset clip & Z <= 999 clamp, and EntryAbility.ets avoid-area/foldable listeners; held back by runner-pending CI, ABI v2 freeze, ohos_node_content_mount/sync CapabilityDenied, UDMF explicitly rejected on Mobile, libpasteboard.so dlopen leak, empty OsShell, and 6 prod unsafe blocks missing SAFETY comments.",
-      "evidence": [
-        "crates/forma-platform/src/harmonyos/stage.rs:1-120",
-        "crates/forma-platform/src/harmonyos/hybrid.rs:16,58-97,173-250",
-        "crates/forma-platform/src/harmonyos/ffi.rs:95-179,358-465,558-704,1778-1784,1869-1882",
-        "crates/forma-platform/src/harmonyos/ime_a11y.rs:348-355",
-        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:94-110,170-213",
-        ".github/workflows/platform-matrix.yml:616-709"
-      ],
-      "native_api_symbols": [
-        "OH_NativeWindow_NativeWindowRequestBuffer",
-        "OH_NativeWindow_NativeWindowFlushBuffer",
-        "OH_ArkUI_XComponent_GetNativeWindow",
-        "vkCreateSurfaceOHOS",
-        "OH_InputMethodProxy_NotifyCursorUpdate",
-        "OH_ArkUI_AccessibilityElementInfoSetElementId",
-        "OH_NativeXComponent_GetTouchEvent",
-        "getWindowAvoidArea",
-        "display.isFoldable",
-        "display.getFoldStatus",
-        "foldStatusChange"
-      ],
-      "key_gaps": [
-        "FORMA_OHOS_ABI_VERSION == 2 freeze limits a11y to 6 setters and defers live NodeContent handles",
-        "libpasteboard.so dlopen leak (harmonyos/ffi.rs:1781) and CapabilityDenied pasteboard",
-        "6 production unsafe blocks in harmonyos/ffi.rs missing nearby // SAFETY: comments",
-        "No OHOS SDK/device runner in CI (runner-pending exit 2); harmonyos/hybrid.rs:16 unused import warning"
-      ]
+      "overall_level": "L2",
+      "rationale": "Explicit HarmonyFormFactor::Mobile split (OhosMobileHybridSurfaceHost, HarmonyAvoidArea/HarmonySafeInsets, EntryAbility.ets TYPE_SYSTEM/CUTOUT/KEYBOARD/NAVIGATION_INDICATOR avoid areas, display.isFoldable/foldStatusChange/getCurrentFoldCreaseRegion, FHMC continuation export/restore), shared C-ABI v3 25/25 parity, panic=abort Branch B, g_draw_mutex, AbortBuffer, OH_NativeVSync, OH_InputMethod CursorInfoGuard, and OH_ArkUI_AccessibilityProvider. Capped at L2 due to 0 real-test CI jobs (hardware-gated-exit2), missing GpuSurfaceSource::OhosNativeWindow swapchain in gpu_window.rs, triple-buffer BufferQueue partial damage caveat (PENDING-HARDWARE-OHOS), forma_ohos_node_content_register never invoked in C++, empty OsShell on HarmonyosSurface, EntryAbility.ets not wiring onComposition/onImeCommitV3/onTextInput/getAxSnapshotV3 to OS IME/A11y APIs, image_rgba clipboard denied, no native i18n locale query, and hardcoded contrastMode=0/reducedMotion=false."
     },
     "Web": {
-      "level": "L2",
-      "rationale": "Zero-unsafe wasm-bindgen/web-sys backend with live WebGPU/WebGL2/Canvas2d, webglcontextlost/webglcontextrestored handling, live DOM ARIA mirror, two-div nested WebHybridSurfaceHost, multimodal Pointer/Wheel/Keyboard/Composition/Drag events, async navigator.clipboard.write, matchMedia listeners, navigator.languages, and History navigation, verified by headless Chrome CDP CI; held back from L3 by empty OsShell, sync clipboard write returning CapabilityDenied, no Notification/showOpenFilePicker, and single-browser SwiftShader CI.",
-      "evidence": [
-        "crates/forma-platform/src/web/mod.rs:56-100",
-        "crates/forma-platform/src/web/canvas.rs:116-128,1211-1226",
-        "crates/forma-platform/src/web/web_surface.rs:142-166,190-650,773-825,977",
-        "crates/forma-platform/src/web/hybrid.rs:175-225",
-        "crates/forma-platform/src/web/aria_mirror.rs:1-100",
-        "crates/forma-platform/src/web/navigation.rs:175,336-356"
-      ],
-      "native_api_symbols": [
-        "WebGl2RenderingContext",
-        "CanvasRenderingContext2d",
-        "navigator.gpu",
-        "webglcontextlost",
-        "webglcontextrestored",
-        "PointerEvent",
-        "WheelEvent",
-        "KeyboardEvent",
-        "CompositionEvent",
-        "DragEvent",
-        "DataTransfer",
-        "navigator.clipboard",
-        "MediaQueryList",
-        "device_pixel_ratio",
-        "History::push_state"
-      ],
-      "key_gaps": [
-        "Empty OsShell (no Notification, showOpenFilePicker, permissions)",
-        "Sync write_clipboard_payload returns CapabilityDenied (async-only API)",
-        "Headless Chrome SwiftShader CI only (no Safari/Firefox or physical GPU)"
-      ]
+      "overall_level": "L2",
+      "rationale": "Zero-unsafe web-sys implementation with WebGPU/WebGL2/Canvas2D fallback, webglcontextlost/webglcontextrestored handling, PointerEvent/WheelEvent/KeyboardEvent/CompositionEvent, async navigator.clipboard.write + DragEvent/DataTransfer, ARIA DOM mirror, WebNavigationHost (history.pushState/popstate), WebHybridSurfaceHost nested div overlay, COOP/COEP WorkerComputePool, prefers-color-scheme, and navigator.languages locale, verified by 3 headless Chrome CDP e2e-browser CI jobs. Capped at L2 because OsShell is an empty default impl (web_shell_capabilities()==NONE), single window only, WebHybridSurfaceHost uses plain <div> rather than iframe/video, and Notification/showOpenFilePicker/showSaveFilePicker/FontFace/ResizeObserver are absent."
     },
     "Android": {
-      "level": "L2",
-      "rationale": "Real libandroid.so NDK bindings (ANativeWindow, AInputQueue, AMotionEvent, AKeyEvent, __system_property_get, lazy AHardwareBuffer/ASurfaceTransaction symbols) plus SessionSnapshotSlot lifecycle safety; held back by zero emulator CI (runner-pending exit 2, NDK build smoke only), AndroidHybridSurfaceHost always returning CapabilityDenied (no JNI bridge), empty OsShell, CapabilityDenied clipboard/DnD, and no live JNI WindowInsetsCompat/FoldingFeature/IMM/AccessibilityNodeProvider bridge.",
-      "evidence": [
-        "crates/forma-platform/src/android/ffi.rs:38-55,125-174,557-736",
-        "crates/forma-platform/src/android/surface.rs:96-127,271-320,374-398,527-560",
-        "crates/forma-platform/src/android/lifecycle.rs:170-260",
-        "crates/forma-platform/src/android/hybrid.rs:43-105",
-        ".github/workflows/platform-matrix.yml:562-566"
-      ],
-      "native_api_symbols": [
-        "ANativeWindow_acquire",
-        "ANativeWindow_release",
-        "ANativeWindow_setBuffersGeometry",
-        "ANativeWindow_lock",
-        "AInputQueue_getEvent",
-        "AInputQueue_finishEvent",
-        "AMotionEvent_getToolType",
-        "AKeyEvent_getKeyCode",
-        "__system_property_get",
-        "AHardwareBuffer_acquire",
-        "ASurfaceTransaction_create"
-      ],
-      "key_gaps": [
-        "Android emulator CI is runner-pending (exit 2); NDK smoke is build-only",
-        "AndroidHybridSurfaceHost always returns CapabilityDenied (jni_bridge_attached always false)",
-        "No live JNI bridge for clipboard, drag-drop, IME InputConnection, WindowInsetsCompat, FoldingFeature, or AccessibilityNodeProvider",
-        "1 prod unsafe block missing SAFETY comment (android/ffi.rs:231); stale 'AccessKit v3' comment in android/surface.rs:309"
-      ]
+      "overall_level": "L2",
+      "rationale": "Genuine NDK ANativeWindow_lock/unlockAndPost/acquire/release and __system_property_get locale plus Java/JNI host (FormaActivity, FormaSurfaceView, FormaInputConnection, FormaFoldTracker, Choreographer, WindowInsets, AccessibilityNodeProvider, ClipboardManager, startDragAndDrop, SurfaceView/TextureView), verified by API 35 emulator E2E. Capped at L2 due to 24 production unsafe blocks missing '// SAFETY:' comments in examples/android-e2e/src/host.rs, reflection-only FormaFoldTracker missing androidx.window in bare android-35/android.jar (and caching safeDensity once at start), empty OsShell on AndroidSurface, single-window design, and absence of NotificationManager/ACTION_OPEN_DOCUMENT/requestPermissions/TOOL_TYPE_STYLUS host wiring."
     },
     "iOS": {
-      "level": "L2",
-      "rationale": "Real CoreVideo/CoreFoundation/objc C runtime bindings (CVPixelBuffer, CVMetalTextureCache, CFLocaleCopyPreferredLanguages, arm64 typed objc_msgSend) paired with zero-unsafe forma-uniffi and Swift FormaMetalView (CAMetalLayer, CADisplayLink, UITextInput, UIAccessibilityElement), tested in platform-matrix.yml ios-simulator (--skip-rquickjs); held back by IosHybridSurfaceHost always returning CapabilityDenied, FormaUniffiBridge non-iOS JSON fallback & missing glyphRects, keyboard-excluded safeAreaInsets, empty OsShell, Rust clipboard/DnD CapabilityDenied, and 3 prod unsafe blocks missing SAFETY comments.",
-      "evidence": [
-        "crates/forma-platform/src/ios/ffi.rs:33-140,318-365,400-530",
-        "crates/forma-platform/src/ios/surface.rs:111-142,313-370,499,641-687",
-        "crates/forma-platform/src/ios/hybrid.rs:65-120",
-        "bindings/forma-uniffi/src/lib.rs:7",
-        "bindings/forma-uniffi/src/ios_bridge.rs:374-523",
-        "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:7-9,33-34,67-102",
-        "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:98-129,260-281,376-434,469-595",
-        ".github/workflows/platform-matrix.yml:581"
-      ],
-      "native_api_symbols": [
-        "CVPixelBufferCreate",
-        "CVMetalTextureCacheCreate",
-        "CFLocaleCopyPreferredLanguages",
-        "objc_getClass",
-        "objc_msgSend",
-        "CAMetalLayer",
-        "CADisplayLink",
-        "UITextInput",
-        "UIAccessibilityElement",
-        "UIAccessibilityCustomAction"
-      ],
-      "key_gaps": [
-        "IosHybridSurfaceHost always returns CapabilityDenied (metal_device_attached always false)",
-        "FormaUniffiBridge.syncInto falls back to exportAxTreeJson() on non-iOS; glyphRects empty so characterRange(at:) returns nil",
-        "safeAreaInsets excludes UIKit software keyboard; empty OsShell; UIPasteboard/UIDragInteraction denied in Rust",
-        "3 prod unsafe blocks missing SAFETY comments (ios/ffi.rs:88,94,258); ios-simulator runs with --skip-rquickjs"
-      ]
+      "overall_level": "L2",
+      "rationale": "Genuine CoreVideo/IOSurface CVPixelBuffer RAII, CAMetalLayer EDR/colorspace, CFLocaleCopyPreferredLanguages, Swift 6 @MainActor UIKit host + UniFFI worker isolation (IosSurfaceCmd), UITextInput/UIKeyInput, CADisplayLink ProMotion preferredFrameRateRange, UITouch.pencil, safeAreaInsets + keyboard merge, UIPasteboard, UIView/WKWebView two-view clipping, and UIAccessibilityElement, verified by simctl simulator CI. Capped at L2 because OsShell is empty on IosSurface, UIAccessibilityCustomAction handler returns false unconditionally (metadata-only), UITextInput.characterRange(at:) returns nil on live snapshots, UIDragInteraction/UNUserNotificationCenter/UIDocumentPicker/continueUserActivity are absent in Swift host, and check-ios-rquickjs.sh is compile/bindgen only."
     }
   },
   "items": [
     {
-      "id": "surface_loss_hal_ffi",
-      "title": "8-Platform HAL Authenticity, Surface/Context Loss Recovery, and Split Isolation",
-      "cross_ref_tags": ["surface_loss_hal_ffi"],
-      "platform_matrix": {
+      "id": "T3-01",
+      "title": "Platform HAL Authenticity, Window Lifecycle & Multi-Window Support",
+      "cross_ref_tags": ["multi_window_lifecycle", "surface_loss_hal_ffi"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/surface.rs:1071-1098", "crates/forma-platform/src/win32/ffi.rs:3897", "crates/forma-platform/src/common/mod.rs:166-205"],
-          "native_api_symbols": ["CreateWindowExW", "DwmFlush", "DefWindowProcW"],
-          "gaps": ["GPU device-loss recovery falls back to CPU on DX12 WARP CI only; no physical GPU loss test.", "3 x86_64-pc-windows-gnu warnings (win32/hybrid.rs:10,14; win32/surface.rs:971)."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/surface.rs:757",
+            "crates/forma-platform/src/win32/ffi.rs:124",
+            "crates/forma-platform/src/win32/surface.rs:875"
+          ],
+          "native_api_symbols": ["CreateWindowExW", "DestroyWindow", "RegisterClassW", "DefWindowProcW", "PeekMessageW", "DispatchMessageW"],
+          "gaps": ["Non-Windows targets compile stub via common/stub.rs:36; popup uses WS_POPUP child HWND."],
+          "verdict_notes": "Real multi-window Win32 HWND table via SurfaceCore with popup parent tracking and windows-latest CI real-test."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:1629", "crates/forma-platform/src/linux/x11/surface.rs:1391", "crates/forma-platform/src/linux/x11/ffi.rs:250-306"],
-          "native_api_symbols": ["xcb_connect", "xcb_disconnect", "vkGetInstanceProcAddr"],
-          "gaps": ["linux/x11/ffi.rs:250-266 leaks libxcb/libvulkan dlopen handles on partial init failure.", "No physical GPU reset test; Weston+Lavapipe and Xvfb only."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:1301",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1663",
+            "crates/forma-platform/src/linux/x11/surface.rs:1621"
+          ],
+          "native_api_symbols": ["xdg_wm_base", "xdg_popup", "wl_compositor", "X11Connection", "xcb_connection_t"],
+          "gaps": ["Embedded fbdev backend (linux/fbdev.rs:151) is single-surface only; GTK path is optional feature."],
+          "verdict_notes": "Dual genuine multi-window backends (Wayland xdg_wm_base/xdg_popup + pure-Rust X11 11.0 wire) both tested live under Weston and Xvfb CI."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:41-43,1098-1128,1619-1679", "crates/forma-platform/src/macos/vsync.rs:1-64"],
-          "native_api_symbols": ["CAMetalLayer", "CVDisplayLink", "NSWindow"],
-          "gaps": ["Recovery generation tracks CAMetalLayer colorspace sync; virtualized macOS runner only, no physical GPU reset test."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/surface.rs:1334",
+            "crates/forma-platform/src/macos/surface.rs:1608",
+            "crates/forma-platform/src/macos/ffi.rs:1895"
+          ],
+          "native_api_symbols": ["NSApplication", "NSWindow", "NSPanel", "NSView", "Retained<NSWindow>"],
+          "gaps": ["AppKit main-thread marker strictly enforced; off-main calls return CapabilityDenied."],
+          "verdict_notes": "Real multi-window NSWindow + borderless floating NSPanel popups with ordered Drop (gpu_backend/effect before window), verified on macos-latest CI."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/stage.rs:1-120", "crates/forma-platform/src/harmonyos/ffi.rs:358-465", "crates/forma-platform/src/harmonyos/mod.rs:102-120"],
-          "native_api_symbols": ["OH_ArkUI_XComponent_GetNativeWindow", "vkCreateSurfaceOHOS", "OH_NativeWindow_NativeWindowRequestBuffer"],
-          "gaps": ["PC/Mobile split cleanly at module level, but EntryAbility.js omits setFormFactor/applyPcWindowChrome; CI is runner-pending (exit 2)."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/surface.rs:744",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:241",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:200",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:271",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:296",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:156"
+          ],
+          "native_api_symbols": ["window.createWindow", "WindowType.TYPE_DIALOG", "OH_WindowManager_GetWindowProperties", "OH_NativeXComponent"],
+          "gaps": [
+            "forma_xcomponent_napi.cpp:156 holds a single global HostState g_state; secondary PC window XComponent surface routing is explicitly deferred (EntryAbility.ets:296).",
+            "EntryAbility.ets:271 notes TYPE_DIALOG without SYSTEM_FLOAT_WINDOW permission is PENDING-HARDWARE-OHOS.",
+            "0 real-test CI jobs (harmonyos-pc is hardware-gated-exit2)."
+          ],
+          "verdict_notes": "ArkTS creates/closes child PC windows (cap 32, epoch-guarded teardown) and Rust exposes pc_ffi query_window_properties, but C++ host cannot route multiple live XComponent surfaces concurrently."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/stage.rs:1-120", "crates/forma-platform/src/harmonyos/ffi.rs:95-179,358-465", "crates/forma-platform/src/harmonyos/hybrid.rs:16"],
-          "native_api_symbols": ["OH_ArkUI_XComponent_GetNativeWindow", "vkCreateSurfaceOHOS", "OH_NativeWindow_NativeWindowFlushBuffer"],
-          "gaps": ["VulkanDirect -> NativeWindowCpu fallback probed via DlHandleGuard, but unverified on device/CI (runner-pending exit 2).", "harmonyos/hybrid.rs:16 unused import warning."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/surface.rs:744",
+            "crates/forma-platform/src/harmonyos/stage.rs:565",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:74",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:201"
+          ],
+          "native_api_symbols": ["UIAbility", "window.WindowStage", "OH_NativeXComponent", "OH_ArkUI_XComponent_GetNativeWindow"],
+          "gaps": ["Single main window lifecycle (createPcWindow honestly rejected when isPcFormFactor=false); 0 real-test CI jobs (hardware-gated-exit2)."],
+          "verdict_notes": "Authentic UIAbility/WindowStage single-window lifecycle with idempotent on_surface_destroyed; unverified on live device in CI."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/canvas.rs:116-128,1277-1369", "crates/forma-platform/src/web/mod.rs:311"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/web_surface.rs:974",
+            "crates/forma-platform/src/web/mod.rs:179"
+          ],
+          "native_api_symbols": ["web_sys::Window", "HtmlCanvasElement"],
+          "gaps": ["WebSurface explicitly restricts to a single open window (CapabilityDenied on second open); no popout/multi-window API."],
+          "verdict_notes": "Real single-canvas DOM lifecycle tested in Chrome CDP CI; multi-window honestly unsupported."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/surface.rs:377",
+            "crates/forma-platform/src/android/ffi.rs:146",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:60",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:27"
+          ],
+          "native_api_symbols": ["ANativeWindow_acquire", "ANativeWindow_release", "SurfaceView", "SurfaceHolder.Callback"],
+          "gaps": ["Single Activity/SurfaceView lifecycle; multi-window / secondary display creation not implemented."],
+          "verdict_notes": "Real ANativeWindow + SurfaceHolder lifecycle exercised in API 35 emulator E2E; single-window only."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/surface.rs:526",
+            "bindings/forma-uniffi/src/ios_bridge.rs:106",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:280"
+          ],
+          "native_api_symbols": ["CAMetalLayer", "CVPixelBufferCreate", "CVPixelBufferRelease"],
+          "gaps": ["Single UIView/CAMetalLayer window lifecycle; no UISceneDelegate multi-window management in Swift host."],
+          "verdict_notes": "Real CAMetalLayer + IOSurface-backed CVPixelBuffer lifecycle verified on simctl simulator CI; single-window only."
+        }
+      }
+    },
+    {
+      "id": "T3-02",
+      "title": "Surface & GPU-Context Loss Recovery",
+      "cross_ref_tags": ["surface_loss_hal_ffi"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-render/src/gpu_window.rs:186",
+            "crates/forma-render/src/gpu_window.rs:233",
+            "crates/forma-render/src/gpu_window.rs:1454",
+            "crates/forma-render/src/gpu_window.rs:1519"
+          ],
+          "native_api_symbols": ["wgpu::Device::set_device_lost_callback", "wgpu::Surface::get_current_texture", "wgpu::Surface::configure", "wgpu::Backends::DX12"],
+          "gaps": ["Recovery caps at MAX_RECOVERY_ATTEMPTS then latches FailedFallbackCpu; no automated real-driver TDR fault-injection test in CI."],
+          "verdict_notes": "Shared DeviceRecoveryController handles re-entrant device loss, Outdated/Lost reconfigure+retry+full rebuild, and generation-isolated atomic RecoverySignals; DX12 WARP tested in CI."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-render/src/gpu_window.rs:186",
+            "crates/forma-render/src/gpu_window.rs:1454",
+            "crates/forma-platform/src/linux/x11/ffi.rs:634"
+          ],
+          "native_api_symbols": ["wgpu::Device::set_device_lost_callback", "wgpu::Surface::get_current_texture", "vkDestroySurfaceKHR", "xcb_disconnect"],
+          "gaps": ["No live Vulkan VK_ERROR_DEVICE_LOST injection on hardware ICD in CI (Lavapipe tested)."],
+          "verdict_notes": "Uses DeviceRecoveryController with strict Drop ordering (X11GpuBridge drops wgpu backend before xcb_disconnect); recovery state machine unit-tested."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-render/src/gpu_window.rs:186",
+            "crates/forma-render/src/gpu_window.rs:1454",
+            "crates/forma-platform/src/macos/surface.rs:1431",
+            "crates/forma-platform/src/macos/surface.rs:41"
+          ],
+          "native_api_symbols": ["wgpu::Device::set_device_lost_callback", "wgpu::Backends::METAL", "CAMetalLayer"],
+          "gaps": ["Tracks recovery_generation() to re-apply CAMetalLayer colorspace; no automated Metal GPU reset injection."],
+          "verdict_notes": "Ordered teardown drops gpu_backend before closing NSWindow/CAMetalLayer and re-applies colorspace on recovery generation bump."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-render/src/gpu_window.rs:384",
+            "crates/forma-render/src/gpu_window.rs:1054",
+            "crates/forma-platform/src/harmonyos/ffi.rs:469",
+            "crates/forma-platform/src/harmonyos/stage.rs:565",
+            "crates/forma-platform/src/harmonyos/stage.rs:601",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:944"
+          ],
+          "native_api_symbols": ["OH_NativeWindow_NativeWindowRequestBuffer", "OH_NativeWindow_NativeWindowAbortBuffer", "VK_OHOS_surface"],
+          "gaps": [
+            "GpuSurfaceSource::OhosNativeWindow is declared in gpu_window.rs:384 but falls through to wildcard Err(denied) in surface_target_unsafe (gpu_window.rs:1054), so Vulkan SceneDirect always falls back to NativeWindowCpu.",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "CPU fallback & idempotent OnSurfaceDestroyedCB (g_draw_mutex guarded, FHMC saved before close, AbortBuffer on every failure) are honest and thorough, but GPU swapchain recovery is not wired."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-render/src/gpu_window.rs:384",
+            "crates/forma-render/src/gpu_window.rs:1054",
+            "crates/forma-platform/src/harmonyos/ffi.rs:70",
+            "crates/forma-platform/src/harmonyos/ffi.rs:469",
+            "crates/forma-platform/src/harmonyos/stage.rs:565",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:944"
+          ],
+          "native_api_symbols": ["OH_NativeWindow_NativeWindowRequestBuffer", "OH_NativeWindow_NativeWindowAbortBuffer", "VK_OHOS_surface"],
+          "gaps": [
+            "GpuSurfaceSource::OhosNativeWindow is unimplemented in surface_target_unsafe (gpu_window.rs:1054).",
+            "harmonyos/ffi.rs:70 documents PENDING-HARDWARE-OHOS: triple-buffer BufferQueue partial CPU damage may retain N-2/N-1 stale pixels without buffer-age tracking.",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Idempotent surfaceDestroyed + FHMC restore across recreate + honest Vulkan fallback to NativeWindowCpu; real triple-buffer residual pixel risk remains pending hardware."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/canvas.rs:143",
+            "crates/forma-platform/src/web/canvas.rs:155",
+            "crates/forma-platform/src/web/mod.rs:436",
+            "crates/forma-platform/src/web/mod.rs:443",
+            "crates/forma-platform/src/web/canvas.rs:2382"
+          ],
           "native_api_symbols": ["webglcontextlost", "webglcontextrestored", "WebGl2RenderingContext", "CanvasRenderingContext2d"],
-          "gaps": ["Explicitly handles webglcontextlost/restored with prevent_default(); CI uses headless Chrome SwiftShader only (no WebGPU hardware loss or Safari/Firefox)."]
+          "gaps": ["WebGPU device.lost promise handler not separately observed; relies on sync canvas/WebGL2 error checks and ContextLossState."],
+          "verdict_notes": "Real webglcontextlost (with prevent_default) and webglcontextrestored listeners plus Canvas2D fallback wired cleanly and surfaced in web demo telemetry."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:352-398,495-560", "crates/forma-platform/src/lib.rs:593-661"],
-          "native_api_symbols": ["ANativeWindow_acquire", "ANativeWindow_release", "ANativeWindow_setBuffersGeometry"],
-          "gaps": ["Properly drops wgpu::Surface before ANativeWindow_release and uses SessionSnapshotSlot, but emulator CI is runner-pending (exit 2)."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/surface.rs:352",
+            "crates/forma-platform/src/android/surface.rs:398",
+            "examples/android-e2e/src/host.rs:464",
+            "examples/android-e2e/src/host.rs:1074",
+            "crates/forma-render/src/gpu_window.rs:993"
+          ],
+          "native_api_symbols": ["ANativeWindow", "ANativeWindow_release", "wgpu::SurfaceTargetUnsafe::RawHandle", "SurfaceHolder.Callback"],
+          "gaps": ["No automated Vulkan VK_ERROR_DEVICE_LOST fault-injection test inside API 35 emulator E2E."],
+          "verdict_notes": "Persistent process-level state survives surfaceDestroyed->surfaceCreated, and gpu_backend drops strictly before ANativeWindow_release."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:39,641-687", "crates/forma-platform/src/ios/ffi.rs:33-140"],
-          "native_api_symbols": ["CVPixelBufferCreate", "CVPixelBufferLockBaseAddress", "CAMetalLayer"],
-          "gaps": ["GPU recovery generation + OwnedPixelBuffer RAII tested on ios-simulator (--skip-rquickjs); no physical Metal GPU reset test."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/ffi.rs:243",
+            "crates/forma-render/src/gpu_window.rs:927",
+            "crates/forma-render/src/gpu_window.rs:1454"
+          ],
+          "native_api_symbols": ["CAMetalLayer", "wgpu::Backends::METAL", "wgpu::Device::set_device_lost_callback"],
+          "gaps": ["No background/foreground Metal drawable purge/loss test in simctl CI."],
+          "verdict_notes": "Uses shared DeviceRecoveryController over CAMetalLayer with ordered release; no automated Metal loss injection on iOS."
         }
       }
     },
     {
-      "id": "ffi_bindings_unsafe_lifecycle",
-      "title": "FFI Bindings (forma-uniffi, forma-ohos-napi), unsafe/SAFETY Discipline, dlopen Lifetimes & Cross-Target Warnings",
-      "cross_ref_tags": ["surface_loss_hal_ffi"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:2066,2459,3276-3324,3718,3745,3878,3900,3953,4115,4124", "crates/forma-platform/src/win32/hybrid.rs:10,14", "crates/forma-platform/src/win32/surface.rs:971"],
-          "native_api_symbols": ["LoadLibraryW", "GetProcAddress", "FreeLibrary"],
-          "gaps": ["WIN32_HYBRID_LIBS frees handles properly on partial failure, but 16 prod unsafe blocks lack nearby // SAFETY: comments and 3 warnings fire on x86_64-pc-windows-gnu."]
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/ffi.rs:198,290,292,348,356,370", "crates/forma-platform/src/linux/x11/ffi.rs:250-266", "crates/forma-platform/src/linux/wayland/ffi.rs:1"],
-          "native_api_symbols": ["dlopen", "dlsym", "xcb_connect"],
-          "gaps": ["6 prod unsafe blocks in linux/ffi.rs lack nearby // SAFETY: comments; linux/x11/ffi.rs:250-266 omits dlclose on failed init."]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:1642,1897,3226-3256"],
-          "native_api_symbols": ["dlopen", "dlclose", "objc2::rc::Retained"],
-          "gaps": ["MAC_HYBRID_FRAMEWORKS properly calls dlclose on partial load; 2 prod unsafe blocks (L1642, L1897) lack nearby // SAFETY: comments."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L2",
-          "evidence": ["bindings/forma-ohos-napi/src/capi.rs:26,33-89,92-492", "bindings/forma-ohos-napi/src/lib.rs:350", "crates/forma-platform/src/harmonyos/ffi.rs:685-704,1266-1472,1778-1784", "scripts/build-ohos-host.sh:267-435"],
-          "native_api_symbols": ["dlopen", "dlsym", "dlclose", "napi_define_properties"],
-          "gaps": ["FORMA_OHOS_ABI_VERSION == 2 freeze; EntryAbility.js omits setFormFactor/applyPcWindowChrome; pasteboard_lib_available leaks dlopen handle (L1781); 6 prod unsafe blocks missing SAFETY; release-small uses panic=abort."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L2",
-          "evidence": ["bindings/forma-ohos-napi/src/capi.rs:26,33-89,92-492", "crates/forma-platform/src/harmonyos/ffi.rs:157,358-381,685-704,1778-1784", "crates/forma-platform/src/harmonyos/hybrid.rs:16"],
-          "native_api_symbols": ["dlopen", "dlsym", "dlclose", "OH_NativeXComponent_RegisterCallback"],
-          "gaps": ["VULKAN_OHOS_PROBE uses DlHandleGuard correctly, but pasteboard_lib_available (L1781) leaks dlopen handle; 6 prod unsafe blocks missing SAFETY; harmonyos/hybrid.rs:16 warning; forma-ohos-napi only host-tested in CI."]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/mod.rs:1-120", "crates/forma-platform/src/web/web_surface.rs:1-100"],
-          "native_api_symbols": ["wasm_bindgen", "js_sys::Reflect"],
-          "gaps": ["Zero unsafe across web backend; wasm32 build and CDP smoke pass in CI. Rated L2 because OsShell/native FFI surface is minimal and SwiftShader-only."]
-        },
-        "Android": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/android/ffi.rs:231,692-736", "crates/forma-platform/src/android/mod.rs:29"],
-          "native_api_symbols": ["dlopen", "dlsym", "dlclose", "ANativeWindow"],
-          "gaps": ["ANDROID_HYBRID_API properly calls dlclose on missing symbols; 1 prod unsafe block missing SAFETY (L231); no JNI bridge crate yet."]
-        },
-        "iOS": {
-          "level": "L2",
-          "evidence": ["bindings/forma-uniffi/src/lib.rs:7", "bindings/forma-uniffi/src/ios_bridge.rs:374-523", "crates/forma-platform/src/ios/ffi.rs:88,94,258,482-529", "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:67-102"],
-          "native_api_symbols": ["objc_getClass", "sel_registerName", "objc_msgSend", "dlopen", "dlclose"],
-          "gaps": ["forma-uniffi is strictly #![deny(unsafe_code)] and ios/ffi.rs avoids variadic objc_msgSend UB; however FormaUniffiBridge falls back to exportAxTreeJson() on non-iOS hosts, 3 prod unsafe blocks lack SAFETY (L88,94,258), and ios-simulator skips rquickjs."]
-        }
-      }
-    },
-    {
-      "id": "hybrid_native_view_embed",
-      "title": "Hybrid Native View Embedding (HybridSurfaceHost across 9 Concrete Adapters)",
-      "cross_ref_tags": ["hybrid_native_view_embed"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/win32/hybrid.rs:93-147", "crates/forma-platform/src/win32/ffi.rs:3261-3355"],
-          "native_api_symbols": ["LoadLibraryW", "GetProcAddress", "DCompositionCreateDevice", "CreateCoreWebView2EnvironmentWithOptions"],
-          "gaps": ["win32_hybrid_mount always returns CapabilityDenied (PENDING-SDK-VERIFY-WIN32); win32_hybrid_sync only caches last_geom."]
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/linux/wayland/hybrid.rs:181-260", "crates/forma-platform/src/linux/x11/hybrid.rs:169-256"],
-          "native_api_symbols": ["wl_subcompositor", "wl_subsurface", "XReparentWindow (wire opcode 7)", "ConfigureWindow (wire opcode 12)"],
-          "gaps": ["WaylandHybridSurfaceHost::mount always returns CapabilityDenied (PENDING-HARDWARE-WAYLAND-COMPOSITOR). X11HybridSurfaceHost sends real wire opcodes 4/7/8/10/12 over UnixStream, but rejects rounded clips without SHAPE and emits zero SHAPE packets even when shape_ext_available is true."]
-        },
-        "macOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/macos/hybrid.rs:132-186", "crates/forma-platform/src/macos/ffi.rs:3287-3350"],
-          "native_api_symbols": ["CALayer", "WKWebView", "IOSurface.framework"],
-          "gaps": ["mac_hybrid_mount checks frameworks/classes on main thread then unconditionally returns CapabilityDenied (PENDING-HARDWARE-MACOS-WEBKIT)."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/hybrid.rs:100-170", "crates/forma-platform/src/harmonyos/ffi.rs:1829-1882"],
-          "native_api_symbols": ["OH_ArkUI_NodeContent_AddNode", "OH_ArkUI_NodeContent_RemoveNode"],
-          "gaps": ["Resolves multi-window policy and lazily loads symbols from libace_ndk.z.so, but ohos_node_content_mount/sync unconditionally return CapabilityDenied (NEEDS-ABI-V3)."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/hybrid.rs:58-97,173-250", "crates/forma-platform/src/harmonyos/ffi.rs:1829-1882"],
-          "native_api_symbols": ["OH_ArkUI_NodeContent_AddNode", "OH_ArkUI_NodeContent_RemoveNode"],
-          "gaps": ["Safe-inset clipping and Z <= 999 clamp implemented purely, but ohos_node_content_mount/sync unconditionally return CapabilityDenied (NEEDS-ABI-V3)."]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/hybrid.rs:1-225"],
-          "native_api_symbols": ["web_sys::Document::create_element", "web_sys::Element::set_attribute", "web_sys::Element::append_child"],
-          "gaps": ["Only fully live HybridSurfaceHost (nested outer/inner div clipping + pointer-events: auto occlusion shields); lacks live CDP integration test mounting a real iframe/video element."]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/hybrid.rs:43-112", "crates/forma-platform/src/android/ffi.rs:692-742"],
-          "native_api_symbols": ["AHardwareBuffer_acquire", "AHardwareBuffer_release", "ASurfaceTransaction_create"],
-          "gaps": ["jni_bridge_attached is always false; mount unconditionally returns CapabilityDenied (PENDING-HARDWARE-ANDROID-JNI)."]
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/ios/hybrid.rs:65-134", "crates/forma-platform/src/ios/ffi.rs:449-505"],
-          "native_api_symbols": ["CVMetalTextureCacheCreate", "WKWebView", "objc_msgSend"],
-          "gaps": ["metal_device_attached is always false; mount unconditionally returns CapabilityDenied (PENDING-HARDWARE-IOS-SIM)."]
-        }
-      }
-    },
-    {
-      "id": "os_shell_tray_menu_hotkey",
-      "title": "System Tray, Native Popup/Menu, and Global Hotkeys (OsShell)",
-      "cross_ref_tags": ["os_shell_tray_menu_hotkey"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/surface.rs:834-945", "crates/forma-platform/src/win32/ffi.rs:1543,2225,2348-2431"],
-          "native_api_symbols": ["Shell_NotifyIconW", "CreatePopupMenu", "RegisterHotKey", "UnregisterHotKey"],
-          "gaps": ["Tray, popup, and global hotkey wired with RAII handles, but no automated CI test invokes Shell_NotifyIconW or RegisterHotKey on windows-latest."]
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:1324-1392", "crates/forma-platform/src/linux/x11/surface.rs:1191-1220"],
-          "native_api_symbols": ["xdg_popup"],
-          "gaps": ["Wayland supports open_popup only; neither Wayland nor X11 implements create_tray (StatusNotifierItem) or register_global_hotkey (both return CapabilityDenied)."]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:1472-1542", "crates/forma-platform/src/macos/ffi.rs:1813-1829"],
-          "native_api_symbols": ["NSStatusBar", "NSStatusItem", "NSPanel"],
-          "gaps": ["Popup panel and NSStatusBar tray implemented with drop-safe TrayHandle; register_global_hotkey (RegisterEventHotKey) not implemented (CapabilityDenied)."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": ["crates/forma-platform/src/harmonyos/surface.rs:616"],
-          "native_api_symbols": [],
-          "gaps": ["Empty `impl OsShell for HarmonyosSurface {}`; tray, menu, popup, and global hotkey all return CapabilityDenied."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": ["crates/forma-platform/src/harmonyos/surface.rs:616"],
-          "native_api_symbols": [],
-          "gaps": ["Empty `impl OsShell for HarmonyosSurface {}`; desktop tray/hotkey APIs N/A on Mobile."]
-        },
-        "Web": {
-          "level": "L0",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:977", "crates/forma-platform/src/web/mod.rs:56"],
-          "native_api_symbols": [],
-          "gaps": ["Empty `impl OsShell for WebSurface {}`; web_shell_capabilities() returns PlatformCapabilities::NONE."]
-        },
-        "Android": {
-          "level": "L0",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:374"],
-          "native_api_symbols": [],
-          "gaps": ["Empty `impl OsShell for AndroidSurface {}`."]
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:499"],
-          "native_api_symbols": [],
-          "gaps": ["Empty `impl OsShell for IosSurface {}`."]
-        }
-      }
-    },
-    {
-      "id": "frameless_titlebar_backdrop",
-      "title": "Frameless Window Chrome, Custom Titlebar Fusion, and Backdrop Compositing",
+      "id": "T3-03",
+      "title": "Frameless Titlebar, Window Chrome & Backdrop Compositing",
       "cross_ref_tags": ["frameless_titlebar_backdrop"],
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/surface.rs:835-856", "crates/forma-platform/src/win32/ffi.rs:2182-2218,2464-2492,4043-4049"],
-          "native_api_symbols": ["DwmSetWindowAttribute", "DWMWA_SYSTEMBACKDROP_TYPE", "WM_NCCALCSIZE", "WM_NCHITTEST"],
-          "gaps": ["Live DWM backdrop + frameless hit-testing implemented; no automated pixel/DWM verification in CI on windows-latest."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:4359",
+            "crates/forma-platform/src/win32/ffi.rs:4738",
+            "crates/forma-platform/src/win32/ffi.rs:4766",
+            "crates/forma-platform/src/win32/ffi.rs:7965",
+            "crates/forma-platform/src/win32/ffi.rs:8015"
+          ],
+          "native_api_symbols": ["DwmSetWindowAttribute", "DWMWA_SYSTEMBACKDROP_TYPE", "DWMWA_USE_IMMERSIVE_DARK_MODE", "WM_NCCALCSIZE", "WM_NCHITTEST"],
+          "gaps": ["Does not call DwmExtendFrameIntoClientArea; relies on DWMWA_SYSTEMBACKDROP_TYPE (Win11 Mica/Acrylic)."],
+          "verdict_notes": "Full WM_NCCALCSIZE/WM_NCHITTEST drag & resize border logic with isolated chrome cache (avoids RefCell re-entrancy panic) and Win11 DWM Mica/Acrylic + dark titlebar."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:1325-1370", "crates/forma-platform/src/linux/wayland/state.rs:1143", "crates/forma-platform/src/linux/x11/surface.rs:351,1192-1220"],
-          "native_api_symbols": ["zxdg_toplevel_decoration_v1", "_MOTIF_WM_HINTS"],
-          "gaps": ["SSD/CSD negotiation implemented on both Wayland and X11; compositor blur/backdrop effect unsupported."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:757",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1541",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1777",
+            "crates/forma-platform/src/linux/x11/surface.rs:826",
+            "crates/forma-platform/src/linux/x11/surface.rs:1910"
+          ],
+          "native_api_symbols": ["zxdg_toplevel_decoration_v1", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE"],
+          "gaps": ["No compositor-native blur/acrylic backdrop protocol (ext_background_effect_v1 absent)."],
+          "verdict_notes": "Both Wayland (zxdg_toplevel_decoration_v1 CSD/SSD + interactive move/resize respecting chrome_specs) and X11 (_MOTIF_WM_HINTS + _NET_WM_MOVERESIZE) implemented cleanly."
         },
         "macOS": {
           "level": "L3",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:472-543,1417-1469", "crates/forma-platform/src/macos/ffi.rs:1733,2040-2041", "crates/forma-platform/tests/backdrop.rs:1-60"],
-          "native_api_symbols": ["NSVisualEffectView", "NSVisualEffectMaterial", "NSWindowStyleMask", "NSWindowTitleVisibility"],
-          "gaps": ["Verified by real AppKit main-thread test (`backdrop.rs`) in ci.yml gates (macos-latest); caveat: virtualized macOS runner only, no visual screenshot diff of vibrancy blur."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:1865",
+            "crates/forma-platform/src/macos/ffi.rs:2718",
+            "crates/forma-platform/src/macos/surface.rs:532",
+            "crates/forma-platform/src/macos/surface.rs:1553"
+          ],
+          "native_api_symbols": ["NSWindowStyleMask::FullSizeContentView", "setTitlebarAppearsTransparent", "NSVisualEffectView", "NSVisualEffectMaterial::Sidebar", "performWindowDragWithEvent"],
+          "gaps": ["Mica maps to NSVisualEffectMaterial::Sidebar and Acrylic to UnderWindowBackground; native macOS 26 liquid-glass API not present."],
+          "verdict_notes": "Bidirectional chrome flags, disables isMovableByWindowBackground for precise drag-region control, and attaches NSVisualEffectView underneath content view."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-120", "crates/forma-platform/src/harmonyos/pc_ffi.rs:163-170", "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:141-159", "scripts/build-ohos-host.sh:267-435"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:9",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:356"
+          ],
           "native_api_symbols": ["setWindowDecorVisible", "setWindowTitleButtonVisible", "setWindowLimits"],
-          "gaps": ["set_window_decor_visible in Rust always returns CapabilityDenied (ArkTS-only); EntryAbility.js in build-ohos-host.sh omits applyPcWindowChrome; runner-pending CI."]
+          "gaps": [
+            "pc_ffi.rs:9 honestly returns CapabilityDenied for set_window_decor_visible on ALL targets (ArkTS-only API).",
+            "No native blur/mica backdrop bridge wired; 0 real-test CI jobs."
+          ],
+          "verdict_notes": "ArkTS EntryAbility applies frameless chrome (decor hidden, title buttons visible, 640x480 px min limits) for 2in1 PC; Rust facade honestly denies."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/pc_ffi.rs:163-170"],
+          "level": "L0",
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:351",
+            "crates/forma-platform/src/harmonyos/surface.rs:741"
+          ],
           "native_api_symbols": [],
-          "gaps": ["Mobile uses immersive avoid-area model rather than PC frameless titlebar chrome."]
+          "gaps": ["Not applicable / not implemented on mobile form factor (applyPcWindowChrome early-returns when !isPcFormFactor; OsShell empty)."],
+          "verdict_notes": "Mobile HarmonyOS uses full-screen avoid-area/safe-area model instead of desktop frameless titlebar/backdrop."
         },
         "Web": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:977"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/mod.rs:179",
+            "crates/forma-platform/src/web/web_surface.rs:971"
+          ],
           "native_api_symbols": [],
-          "gaps": ["Browser-owned window chrome; OsShell::apply_window_chrome returns CapabilityDenied."]
+          "gaps": ["No window chrome/titlebar API in browser; OsShell default impl returns CapabilityDenied."],
+          "verdict_notes": "Honestly reports CapabilityDenied."
         },
         "Android": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:374"],
+          "evidence_file_lines": ["crates/forma-platform/src/android/surface.rs:374"],
           "native_api_symbols": [],
-          "gaps": ["Empty OsShell; mobile window chrome N/A."]
+          "gaps": ["Desktop frameless titlebar/backdrop not implemented; empty OsShell impl."],
+          "verdict_notes": "Mobile platform uses edge-to-edge WindowInsets rather than desktop window chrome."
         },
         "iOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:499"],
-          "native_api_symbols": ["CAMetalLayer"],
-          "gaps": ["Empty OsShell; mobile edge-to-edge handled via UIView safeAreaInsets."]
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/ios/surface.rs:523"],
+          "native_api_symbols": [],
+          "gaps": ["Desktop frameless titlebar/backdrop not implemented; empty OsShell impl."],
+          "verdict_notes": "Mobile platform uses safeAreaInsets rather than desktop window chrome."
         }
       }
     },
     {
-      "id": "a11y_semantic_tree_ai",
-      "title": "Accessibility Bridges & AI Semantic Tree Exposure",
-      "cross_ref_tags": ["a11y_semantic_tree_ai"],
-      "platform_matrix": {
+      "id": "T3-04",
+      "title": "Heterogeneous / Per-Monitor DPI Scaling & Dynamic Resize",
+      "cross_ref_tags": ["heterogeneous_dpi_scaling"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:480-515,771,1018,1378-1385,5426-5454", "crates/forma-platform/src/win32/surface.rs:337", "crates/forma-platform/src/win32/decode.rs:306"],
-          "native_api_symbols": ["IRawElementProviderSimple", "UiaReturnRawElementProvider", "UiaHostProviderFromHwnd", "UiaRaiseAutomationEvent", "WM_GETOBJECT"],
-          "gaps": ["Hand-rolled COM UIA provider + Invoke/Value/Toggle/SelectionItem patterns tested in unit tests; lacks live UIA client (Inspect/Narrator) E2E test and several prod unsafe blocks in win32/ffi.rs lack SAFETY comments."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:107",
+            "crates/forma-platform/src/win32/ffi.rs:1905",
+            "crates/forma-platform/src/win32/ffi.rs:4923"
+          ],
+          "native_api_symbols": ["SetProcessDpiAwarenessContext", "DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2", "GetDpiForWindow", "WM_DPICHANGED", "AdjustWindowRectExForDpi"],
+          "gaps": ["Physical multi-monitor hot-drag across mixed 100%/200% displays not hardware-exercised on windows-latest runner."],
+          "verdict_notes": "Genuine Per-Monitor V2 DPI awareness with WM_DPICHANGED handling and per-window GetDpiForWindow queries."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/atspi_dbus.rs:1-100", "crates/forma-platform/src/linux/dbus_wire.rs:1-100", "crates/forma-platform/src/linux/x11/surface.rs:280"],
-          "native_api_symbols": ["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Component", "org.freedesktop.DBus"],
-          "gaps": ["3256 LOC pure-Rust AT-SPI2 D-Bus 1.0 bridge tested in platform-matrix.yml unit tests only (no live dbus-daemon/Orca E2E in CI)."]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:279-318,554", "crates/forma-platform/src/macos/ffi.rs:178-205"],
-          "native_api_symbols": ["NSAccessibilityElement", "accessibilityPerformPress"],
-          "gaps": ["Real NSAccessibilityElement subclass bridged via objc2; lacks automated NSAccessibility/VoiceOver query test on macOS CI."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:568-593,680-704", "crates/forma-platform/src/harmonyos/ime_a11y.rs:348-355,435", "bindings/forma-ohos-napi/src/capi.rs:492"],
-          "native_api_symbols": ["OH_ArkUI_AccessibilityElementInfoSetElementId", "OH_ArkUI_AccessibilityElementInfoSetComponentType", "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText", "OH_ArkUI_AccessibilityElementInfoSetFocused", "OH_ArkUI_AccessibilityElementInfoSetEnabled", "OH_ArkUI_AccessibilityElementInfoSetScreenRect"],
-          "gaps": ["Only 6 API 26 setters written; live_region, relations, agent_actions, and states bits 0..=13 deferred (NEEDS-ABI-V3); 5 setter unsafe calls missing SAFETY comments; runner-pending CI."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:568-593,680-704", "crates/forma-platform/src/harmonyos/ime_a11y.rs:348-355,435", "crates/forma-platform/src/harmonyos/surface.rs:460-478"],
-          "native_api_symbols": ["OH_ArkUI_AccessibilityElementInfoSetElementId", "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText", "OH_ArkUI_AccessibilityElementInfoSetScreenRect"],
-          "gaps": ["Same 6-setter / ABI v2 ceiling as PC (NEEDS-ABI-V3), missing SAFETY comments on L685-704, and runner-pending CI."]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/aria_mirror.rs:1-100", "crates/forma-platform/src/web/web_surface.rs:142-152"],
-          "native_api_symbols": ["data-forma-aria-mirror", "aria-label", "aria-live", "role"],
-          "gaps": ["Clean zero-unsafe ARIA DOM mirror including live_region, relations, and agent_actions; lacks screen-reader/Playwright AX tree assertion beyond CDP smoke."]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:309-325", "crates/forma-platform/src/android/lifecycle.rs:242-270"],
-          "native_api_symbols": [],
-          "gaps": ["Stores AccessKit v4 decoded snapshots in Rust memory (stale docstring says 'AccessKit v3'); zero JNI AccessibilityNodeProvider / AccessibilityNodeInfo bridge."]
-        },
-        "iOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:357-370", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:98,376-434", "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:67-102"],
-          "native_api_symbols": ["UIAccessibilityElement", "UIAccessibilityCustomAction", "UIAccessibility.post"],
-          "gaps": ["Swift FormaMetalView projects real UIAccessibilityElement list + custom actions; FormaUniffiBridge falls back to JSON export on non-iOS hosts; ios/surface.rs:357 docstring still says 'AccessKit v3'."]
-        }
-      }
-    },
-    {
-      "id": "ime_composition_preedit",
-      "title": "OS IME Composition, Preedit, and Candidate Window Anchoring",
-      "cross_ref_tags": ["ime_composition_preedit"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:105,2791,2945,3184", "crates/forma-platform/src/lib.rs:193-286"],
-          "native_api_symbols": ["ImmGetContext", "ImmReleaseContext", "ImmSetCompositionWindow", "ImmGetCompositionStringW", "WM_IME_COMPOSITION"],
-          "gaps": ["IMM32 preedit/commit/cursor positioning implemented; lacks automated live IME / TSF (ITfThreadMgr) verification."]
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:742-754", "crates/forma-platform/src/linux/wayland/state.rs:1494-1512", "crates/forma-platform/src/linux/wayland/wire.rs:34", "crates/forma-platform/src/linux/x11/input.rs:1-45"],
-          "native_api_symbols": ["zwp_text_input_v3", "zwp_text_input_manager_v3"],
-          "gaps": ["Wayland has double-buffered zwp_text_input_v3 protocol state machine; X11 only has lightweight local XimState without XOpenIM/XCreateIC."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1556",
+            "crates/forma-platform/src/linux/wayland/state.rs:2350",
+            "crates/forma-platform/src/linux/wayland/state.rs:2417",
+            "crates/forma-platform/src/linux/x11/surface.rs:385",
+            "crates/forma-platform/src/linux/x11/wire.rs:1453"
+          ],
+          "native_api_symbols": ["wp_fractional_scale_v1", "wp_viewporter", "wl_output", "XRRGetScreenResources", "RRSelectInput"],
+          "gaps": ["X11 RandR reports primary/active scale factor rather than per-monitor mixed DPI when a window spans outputs."],
+          "verdict_notes": "Wayland implements wp_fractional_scale_v1 (scale/120) + wp_viewporter with integer fallback; X11 queries RandR output scale & CRTC refresh with RRSelectInput notifications."
         },
         "macOS": {
           "level": "L3",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:482-620,749-765", "crates/forma-platform/src/macos/surface.rs:375-391", "crates/forma-platform/tests/macos_ime.rs:1-60"],
-          "native_api_symbols": ["NSTextInputClient", "setMarkedText", "insertText", "unmarkText", "firstRectForCharacterRange", "characterIndexForPoint"],
-          "gaps": ["Verified on main thread by `macos_ime.rs` in ci.yml gates (macos-latest); caveat: exercises protocol selectors directly without an active OS CJK input method popup."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:3080",
+            "crates/forma-platform/src/macos/surface.rs:1121"
+          ],
+          "native_api_symbols": ["NSWindow::backingScaleFactor", "CAMetalLayer"],
+          "gaps": ["Retina 1x/2x handled cleanly; mixed external-display drag untested on CI runner."],
+          "verdict_notes": "Reads live NSWindow::backingScaleFactor() per window and scales CAMetalLayer physical dimensions accordingly."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:558-619", "crates/forma-platform/src/harmonyos/ime_a11y.rs:144-180", "bindings/forma-ohos-napi/src/capi.rs:247-295"],
-          "native_api_symbols": ["OH_InputMethodProxy_NotifyCursorUpdate", "OH_CursorInfo_Create"],
-          "gaps": ["Cursor update FFI and 4-phase C-ABI composition wired, but no live OH_TextEditorProxy callback registration or device CI verification."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:147",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:930",
+            "crates/forma-platform/src/harmonyos/surface.rs:744"
+          ],
+          "native_api_symbols": ["windowSizeChange", "OnSurfaceChanged", "display.getAllDisplays"],
+          "gaps": ["EntryAbility.ets does not subscribe to display density/DPI change events per monitor (only windowSizeChange); 0 real-test CI jobs."],
+          "verdict_notes": "Dynamic resize forwarded through windowSizeChange and OnSurfaceChangedCB; heterogeneous multi-monitor DPI scaling lacks live density listener."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:558-619", "crates/forma-platform/src/harmonyos/ime_a11y.rs:144-180", "bindings/forma-ohos-napi/src/capi.rs:247-295"],
-          "native_api_symbols": ["OH_InputMethodProxy_NotifyCursorUpdate", "OH_CursorInfo_Create"],
-          "gaps": ["Same as PC: cursor update + 4-phase C-ABI present; lacks OH_TextEditorProxy live binding and device CI."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:147",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:930"
+          ],
+          "native_api_symbols": ["windowSizeChange", "OnSurfaceChanged"],
+          "gaps": ["No explicit display densityPixels change listener forwarding DPR updates; 0 real-test CI jobs."],
+          "verdict_notes": "Surface resize propagates cleanly across ArkTS->C++->Rust; density scaling relies on initial window/surface dimensions."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:142,506-530"],
-          "native_api_symbols": ["HtmlInputElement", "CompositionEvent"],
-          "gaps": ["Hidden aria-hidden input captures CompositionEvent; lacks real CJK browser IME E2E test in CI."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/canvas.rs:2362",
+            "crates/forma-platform/src/web/web_surface.rs:1"
+          ],
+          "native_api_symbols": ["window.devicePixelRatio", "HtmlCanvasElement"],
+          "gaps": ["No ResizeObserver binding (checked across crates/forma-platform/src/web/); DPR=1 and DPR=2 tested via Chrome CDP CI."],
+          "verdict_notes": "Real DPR handling verified in Chrome CDP pass 1 (DPR=1) and pass 2 (DPR=2), but lacks ResizeObserver."
         },
         "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/lifecycle.rs:180-200"],
-          "native_api_symbols": [],
-          "gaps": ["Buffers host-pushed begin/preedit/commit/cancel events only; no JNI InputMethodManager / InputConnection bridge."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:66",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:365",
+            "examples/android-e2e/java/com/formaui/e2e/FormaFoldTracker.java:32"
+          ],
+          "native_api_symbols": ["onConfigurationChanged", "nativeOnDisplayDensity"],
+          "gaps": ["FormaFoldTracker.java:32 caches safeDensity once at start() instead of refreshing on density change."],
+          "verdict_notes": "Dynamic display density updates forwarded from FormaActivity.onConfigurationChanged into JNI; minor stale-density caching bug in FormaFoldTracker."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:264-305", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:122,469-595", "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:7-9"],
-          "native_api_symbols": ["UITextInput", "UITextInputStringTokenizer"],
-          "gaps": ["Real UITextInput conformance in SwiftUIKit host; live snapshots omit glyphRects so characterRange(at:) returns nil."]
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:280",
+            "crates/forma-platform/src/ios/surface.rs:489"
+          ],
+          "native_api_symbols": ["CAMetalLayer", "CVPixelBuffer"],
+          "gaps": ["Single-screen scale factor; external AirPlay/Stage Manager dynamic screen scale change not separately tested in CI."],
+          "verdict_notes": "Handles backing buffer reallocation cleanly on resize/scale changes."
         }
       }
     },
     {
-      "id": "clipboard_drag_drop",
-      "title": "OS Clipboard Read/Write and Drag-and-Drop Data Transfer",
-      "cross_ref_tags": ["clipboard_drag_drop"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:55-63,2092-2112,3362-3535", "crates/forma-platform/src/win32/surface.rs:410-435", "crates/forma-platform/tests/win32_clipboard.rs:1-60"],
-          "native_api_symbols": ["OpenClipboard", "GetClipboardData", "SetClipboardData", "RegisterDragDrop", "DragQueryFileW"],
-          "gaps": ["OpenClipboard UTF-8 roundtrip verified in CI (`win32_clipboard.rs`); RegisterDragDrop OLE path has no live CI test and win32/ffi.rs:2066 lacks SAFETY comment."]
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:820-898", "crates/forma-platform/src/linux/wayland/state.rs:1935-2044", "crates/forma-platform/src/linux/x11/clipboard.rs:1-45", "crates/forma-platform/src/linux/x11/dnd.rs:1-45"],
-          "native_api_symbols": ["wl_data_device", "wl_data_offer", "wl_data_source", "CLIPBOARD", "XdndEnter"],
-          "gaps": ["Rich clipboard + DnD implemented on both Wayland and X11; Wayland fails closed when disconnected; no cross-process live compositor clipboard/DnD E2E."]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:34-36,634-688", "crates/forma-platform/src/macos/surface.rs:711-721", "crates/forma-platform/src/macos/bridge.rs:343-390"],
-          "native_api_symbols": ["NSPasteboard", "NSPasteboardItem", "NSDraggingDestination"],
-          "gaps": ["Real main-thread NSPasteboard and NSDraggingDestination wiring; bridge test intentionally skips writing NSPasteboard on main thread (bridge.rs:659)."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/pc_ffi.rs:27-81,175-194", "crates/forma-platform/src/harmonyos/ffi.rs:1423-1799"],
-          "native_api_symbols": ["OH_UdmfData_Create", "OH_UdsPlainText_Create", "OH_UdsFileUri_Create", "dlopen(libpasteboard.so)"],
-          "gaps": ["UDMF roundtrip probe exists (unverified for double-free on device, L1602/1656); pasteboard read/write unconditionally return CapabilityDenied and leak the dlopen handle (L1781); drain_drag_drop_events returns empty Vec."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/pc_ffi.rs:30-40,47-81", "crates/forma-platform/src/harmonyos/ffi.rs:1778-1799"],
-          "native_api_symbols": ["dlopen(libpasteboard.so)"],
-          "gaps": ["UDMF drag-drop explicitly rejected on Mobile; pasteboard unconditionally returns CapabilityDenied and leaks the dlopen handle (L1781)."]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:655-720,773-825", "crates/forma-platform/src/web/clipboard_dnd.rs:44-100"],
-          "native_api_symbols": ["DragEvent", "DataTransfer", "ClipboardItem", "navigator.clipboard"],
-          "gaps": ["Full DragEvent/DataTransfer + async navigator.clipboard.write; sync write_clipboard_payload returns CapabilityDenied; no live clipboard permission E2E in CI."]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:96-127"],
-          "native_api_symbols": [],
-          "gaps": ["Unconditionally returns CapabilityDenied ('Android NDK lacks clipboard API / startDragAndDrop')."]
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:111-142"],
-          "native_api_symbols": [],
-          "gaps": ["Unconditionally returns CapabilityDenied ('requires Swift host bridge or objc2-ui-kit')."]
-        }
-      }
-    },
-    {
-      "id": "mobile_safe_area_foldable",
-      "title": "Mobile Safe Areas, Cutouts, IME Keyboard Insets, and Foldable Posture",
-      "cross_ref_tags": ["mobile_safe_area_foldable"],
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/win32/surface.rs:747"],
-          "native_api_symbols": [],
-          "gaps": ["Desktop OS; mobile safe-area/foldable posture not applicable."]
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/linux/mod.rs:1-80"],
-          "native_api_symbols": [],
-          "gaps": ["Desktop OS; mobile safe-area/foldable posture not applicable."]
-        },
-        "macOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:1224"],
-          "native_api_symbols": [],
-          "gaps": ["Desktop OS; mobile safe-area/foldable posture not applicable."]
-        },
-        "HarmonyOS-PC": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/pc_ffi.rs:144-160", "crates/forma-platform/src/harmonyos/ffi.rs:1342-1370", "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:94-110"],
-          "native_api_symbols": ["OH_WindowManager_GetWindowAvoidArea", "getWindowAvoidArea", "avoidAreaChange"],
-          "gaps": ["PC queries avoid area via lazy libnative_window_manager.so API 15+; runner-pending CI."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/stage.rs:1-120", "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:10-42,94-213", "bindings/forma-ohos-napi/src/capi.rs:189-340", "scripts/build-ohos-host.sh:296-415"],
-          "native_api_symbols": ["getWindowAvoidArea", "TYPE_SYSTEM", "TYPE_CUTOUT", "TYPE_KEYBOARD", "TYPE_NAVIGATION_INDICATOR", "display.isFoldable", "display.getFoldStatus", "display.getCurrentFoldCreaseRegion", "foldStatusChange"],
-          "gaps": ["Real ArkTS listeners cover all 4 avoid-area types + foldable posture/crease rect; unverified on device/CI (runner-pending exit 2)."]
-        },
-        "Web": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:1-120"],
-          "native_api_symbols": [],
-          "gaps": ["No CSS env(safe-area-inset-*) or VisualViewport keyboard inset forwarding in web_surface.rs."]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:271-295", "crates/forma-platform/src/android/lifecycle.rs:212-235"],
-          "native_api_symbols": [],
-          "gaps": ["Validates and stores host-pushed AndroidSafeInsets and FoldPosture, but lacks live JNI WindowInsetsCompat/DisplayCutout/FoldingFeature integration."]
-        },
-        "iOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:313-322", "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:31-45"],
-          "native_api_symbols": ["UIView.safeAreaInsets"],
-          "gaps": ["Physical safe-area insets forwarded over UniFFI; FormaUniffiBridge.swift:33-34 explicitly notes UIKit software keyboard inset is excluded (PENDING-HARDWARE-IOS)."]
-        }
-      }
-    },
-    {
-      "id": "theme_dark_mode_tokens",
-      "title": "OS Dark/Light Appearance and High-Contrast Theme Following",
+      "id": "T3-05",
+      "title": "OS Dark/Light Theme, High-Contrast & Reduced-Motion Following",
       "cross_ref_tags": ["theme_dark_mode_tokens"],
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:33,2974-2977,4093-4099", "crates/forma-platform/src/win32/surface.rs:222"],
-          "native_api_symbols": ["AppsUseLightTheme", "DWMWA_USE_IMMERSIVE_DARK_MODE", "WM_SETTINGCHANGE", "SPI_GETHIGHCONTRAST"],
-          "gaps": ["Queries registry and reacts to WM_SETTINGCHANGE; no live theme-switch E2E on windows-latest."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:5012",
+            "crates/forma-platform/src/win32/ffi.rs:5346",
+            "crates/forma-platform/src/win32/ffi.rs:5371",
+            "crates/forma-platform/src/win32/bridge.rs:35"
+          ],
+          "native_api_symbols": ["RegGetValueW", "AppsUseLightTheme", "SPI_GETHIGHCONTRAST", "SPI_GETCLIENTAREAANIMATION", "WM_SETTINGCHANGE"],
+          "gaps": ["Registry read failure falls back safely to false (light mode)."],
+          "verdict_notes": "Real-time WM_SETTINGCHANGE listener covering dark mode, high contrast, and reduced motion with bounded FIFO queue and duplicate suppression."
         },
         "Linux": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/linux/portal.rs:40-44"],
-          "native_api_symbols": ["org.freedesktop.portal.Settings", "org.freedesktop.appearance"],
-          "gaps": ["Portal color-scheme and contrast decoders exist, but linux-portal feature is default-off and untested in CI."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/portal.rs:308",
+            "crates/forma-platform/src/linux/portal.rs:366",
+            "crates/forma-platform/src/linux/wayland/mod.rs:547",
+            "crates/forma-platform/src/linux/x11/surface.rs:513"
+          ],
+          "native_api_symbols": ["org.freedesktop.portal.Settings.Read", "org.freedesktop.portal.Settings.SettingChanged", "org.freedesktop.appearance"],
+          "gaps": ["Requires feature linux-portal and reachable D-Bus session bus; otherwise no theme query."],
+          "verdict_notes": "Pure-Rust D-Bus portal listener tracks color-scheme and contrast live on both Wayland and X11; mock-bus tests run in CI."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:2606-2609"],
-          "native_api_symbols": ["NSApplication::effectiveAppearance"],
-          "gaps": ["Reads live effectiveAppearance; lacks dynamic KVO/appearance-change CI test."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:3328",
+            "crates/forma-platform/src/macos/ffi.rs:3748"
+          ],
+          "native_api_symbols": ["NSApplication::effectiveAppearance", "NSWorkspace::accessibilityDisplayShouldReduceMotion"],
+          "gaps": ["Increase-contrast query not verified separately from effectiveAppearance in this grep."],
+          "verdict_notes": "Live AppKit effectiveAppearance and NSWorkspace reduce-motion queries."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:82-89", "bindings/forma-ohos-napi/src/lib.rs:348-365"],
-          "native_api_symbols": ["onConfigurationUpdate", "ConfigurationConstant.ColorMode.COLOR_MODE_DARK"],
-          "gaps": ["Dark mode wired; ContrastMode::High forwarding blocked by ABI v2 freeze (NEEDS-ABI-V3); runner-pending CI."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:80",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:118",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:124",
+            "bindings/forma-ohos-napi/src/capi.rs:561"
+          ],
+          "native_api_symbols": ["ConfigurationConstant.ColorMode.COLOR_MODE_DARK", "onConfigurationUpdate", "forma_ohos_session_set_appearance"],
+          "gaps": [
+            "EntryAbility.ets:118 explicitly documents DevEco SDK @ohos.app.ability.Configuration exposes colorMode only, so contrastMode=0 and reducedMotion=false are hardcoded.",
+            "0 real-test CI jobs."
+          ],
+          "verdict_notes": "Dark/light colorMode updates flow end-to-end into FormaOhosAppearance over C-ABI v3; contrast/reduced-motion honestly hardcoded pending OS SDK getters."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:82-89", "bindings/forma-ohos-napi/src/lib.rs:348-365", "bindings/forma-ohos-napi/src/capi.rs:171"],
-          "native_api_symbols": ["onConfigurationUpdate", "ConfigurationConstant.ColorMode.COLOR_MODE_DARK"],
-          "gaps": ["Dark mode idempotently wired; ContrastMode::High deferred under ABI v2 freeze; runner-pending CI."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:80",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:118",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:124",
+            "bindings/forma-ohos-napi/src/capi.rs:561"
+          ],
+          "native_api_symbols": ["ConfigurationConstant.ColorMode.COLOR_MODE_DARK", "onConfigurationUpdate", "forma_ohos_session_set_appearance"],
+          "gaps": [
+            "contrastMode=0 and reducedMotion=false hardcoded due to SDK Configuration API gap.",
+            "0 real-test CI jobs."
+          ],
+          "verdict_notes": "Shares EntryAbility dark/light listener cleanly; contrast/motion honestly passed as defaults."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:614-649"],
-          "native_api_symbols": ["window.matchMedia", "MediaQueryListEvent", "prefers-color-scheme"],
-          "gaps": ["Event-driven listeners for dark scheme, reduced motion, high contrast, and forced colors with exact Drop cleanup; no dynamic media-emulation CDP check cited."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/mod.rs:280",
+            "crates/forma-platform/src/web/mod.rs:321",
+            "crates/forma-platform/src/web/web_surface.rs:25"
+          ],
+          "native_api_symbols": ["MediaQueryList", "MediaQueryListEvent", "prefers-color-scheme"],
+          "gaps": ["No forced-colors / prefers-contrast live check confirmed in this pass; verified on Chrome CDP CI."],
+          "verdict_notes": "Live matchMedia prefers-color-scheme listener wired via web-sys MediaQueryListEvent."
         },
         "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:297-306"],
-          "native_api_symbols": [],
-          "gaps": ["Queued DTO storage only; no live JNI UiModeManager / Material You callback."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/android-e2e/src/host.rs:1422",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:365"
+          ],
+          "native_api_symbols": ["onConfigurationChanged", "nativeOnEnvironment"],
+          "gaps": ["Material You dynamic color extraction and live night-mode transition rely on host callbacks without separate API 35 night-mode assertion confirmed."],
+          "verdict_notes": "Environment JNI entrypoint updates dark mode/contrast/motion into live session."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:345-355", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:119,240,320,743"],
-          "native_api_symbols": ["UIAccessibility.isReduceMotionEnabled", "reduceMotionStatusDidChangeNotification"],
-          "gaps": ["Swift UIKit host wires iOS 17 trait changes & reduce-motion notifications; physical device unverified."]
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:409",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:416",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:571",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1018"
+          ],
+          "native_api_symbols": ["UITraitCollection", "UIAccessibility.reduceMotionStatusDidChangeNotification", "UIAccessibility.isReduceMotionEnabled"],
+          "gaps": ["High-contrast / darker-system-colors observer relies on trait collection mapping; verified on macOS/simctl host tests."],
+          "verdict_notes": "Real UIKit trait change registration and reduceMotion NotificationCenter observer with deinit/cleanup."
         }
       }
     },
     {
-      "id": "i18n_l10n_locale",
-      "title": "OS Locale Query and BCP-47 Normalization",
+      "id": "T3-06",
+      "title": "OS Locale / i18n Query & Normalization",
       "cross_ref_tags": ["i18n_l10n_locale"],
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:210-225", "crates/forma-platform/src/win32/mod.rs:41"],
+          "level": "L3",
+          "evidence_file_lines": ["crates/forma-platform/src/win32/ffi.rs:226", "crates/forma-platform/src/win32/ffi.rs:232"],
           "native_api_symbols": ["GetUserDefaultLocaleName"],
-          "gaps": ["Real Win32 API query; no assertion verifying non-fallback locale value in CI."]
+          "gaps": ["Static kernel32 import with fixed 85-unit UTF-16 buffer matching LOCALE_NAME_MAX_LENGTH; no WM_SETTINGCHANGE intl refresh check."],
+          "verdict_notes": "Real Win32 GetUserDefaultLocaleName normalized to BCP 47."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/mod.rs:82-92"],
-          "native_api_symbols": ["LC_ALL", "LC_MESSAGES", "LANG"],
-          "gaps": ["POSIX env cascade only; no live runtime locale-change notification."]
+          "evidence_file_lines": ["crates/forma-platform/src/linux/mod.rs:213"],
+          "native_api_symbols": ["query_posix_env_locale"],
+          "gaps": ["Reads POSIX LC_ALL/LC_MESSAGES/LANG env vars only; does not query org.freedesktop.locale1 or GTK/portal locale."],
+          "verdict_notes": "Standard POSIX locale env fallback normalized to BCP 47 (no OS daemon query)."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:100-165", "crates/forma-platform/src/macos/mod.rs:46"],
-          "native_api_symbols": ["CFLocaleCopyPreferredLanguages", "CFArrayGetValueAtIndex", "CFStringGetCString", "CFRelease"],
-          "gaps": ["Proper CoreFoundation ownership/release; no live test asserting OS preferred-language override."]
+          "level": "L3",
+          "evidence_file_lines": ["crates/forma-platform/src/macos/ffi.rs:119", "crates/forma-platform/src/macos/mod.rs:46"],
+          "native_api_symbols": ["NSLocale", "query_system_locale"],
+          "gaps": ["Queries preferred locale once per call; no dynamic NSCurrentLocaleDidChangeNotification subscription."],
+          "verdict_notes": "Genuine macOS native locale query normalized to BCP 47."
         },
         "HarmonyOS-PC": {
           "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/mod.rs:75-110"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/mod.rs:76",
+            "crates/forma-platform/src/harmonyos/mod.rs:94",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1"
+          ],
           "native_api_symbols": [],
-          "gaps": ["Override slot documented for @kit.LocalizationKit i18n.System.getSystemLocale() + POSIX env fallback, but EntryAbility.ets does not invoke getSystemLocale()."]
+          "gaps": ["EntryAbility.ets never imports @kit.LocalizationKit or calls i18n.System.getSystemLocale(); Rust falls back to POSIX env / 'en-US'."],
+          "verdict_notes": "Injection slot exists (harmonyos/mod.rs:76) but host never populates it with a real OHOS native locale call."
         },
         "HarmonyOS-Mobile": {
           "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/mod.rs:75-110"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/mod.rs:76",
+            "crates/forma-platform/src/harmonyos/mod.rs:94",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1"
+          ],
           "native_api_symbols": [],
-          "gaps": ["Same as PC: Rust override hook exists, EntryAbility.ets does not push i18n.System.getSystemLocale()."]
+          "gaps": ["EntryAbility.ets never imports @kit.LocalizationKit or calls i18n.System.getSystemLocale(); Rust falls back to POSIX env / 'en-US'."],
+          "verdict_notes": "Injection slot exists but host never queries OHOS native locale API."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/mod.rs:62-92"],
+          "evidence_file_lines": ["crates/forma-platform/src/web/mod.rs:187"],
           "native_api_symbols": ["navigator.languages", "navigator.language"],
-          "gaps": ["Reads browser languages safely with BCP-47 normalization; no multi-locale CDP assertion."]
+          "gaps": ["No languagechange event listener for runtime browser locale switches."],
+          "verdict_notes": "Real browser navigator.languages[0] -> navigator.language BCP 47 query via js_sys::Reflect."
         },
         "Android": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/android/ffi.rs:38-62", "crates/forma-platform/src/android/mod.rs:47"],
+          "level": "L3",
+          "evidence_file_lines": ["crates/forma-platform/src/android/ffi.rs:30", "crates/forma-platform/src/android/ffi.rs:38"],
           "native_api_symbols": ["__system_property_get"],
-          "gaps": ["Reads persist.sys.locale / ro.product.locale without libc crate; unverified on emulator CI (runner-pending)."]
+          "gaps": ["Reads persist.sys.locale / ro.product.locale (zero libc dep); does not read per-app LocaleList on Android 13+."],
+          "verdict_notes": "Real Bionic NDK __system_property_get locale read with strict buffer bound (92 B)."
         },
         "iOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/ffi.rs:318-365", "crates/forma-platform/src/ios/mod.rs:43"],
-          "native_api_symbols": ["CFLocaleCopyPreferredLanguages", "CFStringGetCString", "CFRelease"],
-          "gaps": ["Real CoreFoundation call with paired CFRelease; unverified across non-en locales in CI."]
+          "level": "L3",
+          "evidence_file_lines": ["crates/forma-platform/src/ios/ffi.rs:366", "crates/forma-platform/src/ios/ffi.rs:382"],
+          "native_api_symbols": ["CFLocaleCopyPreferredLanguages"],
+          "gaps": ["No dynamic currentLocaleDidChangeNotification subscription."],
+          "verdict_notes": "Real CoreFoundation CFLocaleCopyPreferredLanguages() with paired CFRelease and BCP 47 normalization."
         }
       }
     },
     {
-      "id": "input_multimodal_pointer_key",
-      "title": "Multimodal Input (Mouse, Keyboard, Touch, Wheel, Stylus)",
+      "id": "T3-07",
+      "title": "IME Composition, Preedit & Candidate Window Anchoring",
+      "cross_ref_tags": ["ime_composition_preedit"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:4075",
+            "crates/forma-platform/src/win32/ffi.rs:5148",
+            "crates/forma-platform/src/win32/ffi.rs:5158",
+            "crates/forma-platform/src/win32/ffi.rs:5193",
+            "crates/forma-platform/src/win32/ffi.rs:5255",
+            "crates/forma-platform/src/win32/decode.rs:806"
+          ],
+          "native_api_symbols": ["ITfThreadMgr", "ITfDocumentMgr", "ITfContext", "ITfSource", "ITextStoreACP", "ImmGetContext", "ImmGetCompositionStringW", "ImmSetCompositionWindow", "WM_IME_COMPOSITION"],
+          "gaps": ["TsfCompositionTracker caps buffer at 16,384 UTF-16 units; physical CJK IME candidate popup positioning requires interactive desktop test."],
+          "verdict_notes": "Dual-stack TSF (hand-rolled COM ITfThreadMgr/ITextStoreACP/ITfSource with full teardown) plus IMM32 fallback (ImmGetContext/ImmSetCompositionWindow)."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1345",
+            "crates/forma-platform/src/linux/x11/ffi.rs:647",
+            "crates/forma-platform/src/linux/x11/ffi.rs:657",
+            "crates/forma-platform/src/linux/x11/tests.rs:2551"
+          ],
+          "native_api_symbols": ["zwp_text_input_v3", "XOpenIM", "XCreateIC", "XSetICValues", "XFilterEvent", "Xutf8LookupString", "XIM_PREEDIT_POSITION"],
+          "gaps": ["X11 XIM relies on runtime dlopen(libX11) and degrades cleanly if unavailable; Wayland IME requires compositor supporting zwp_text_input_v3."],
+          "verdict_notes": "Both Wayland zwp_text_input_v3 (Enter/Leave/PreeditString/CommitString/Done) and X11 XIM (XIM_PREEDIT_POSITION + Xutf8LookupString) are genuinely implemented and unit-tested."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:484",
+            "crates/forma-platform/src/macos/ffi.rs:507",
+            "crates/forma-platform/src/macos/ffi.rs:923",
+            "crates/forma-platform/src/macos/surface.rs:418",
+            "crates/forma-platform/src/macos/surface.rs:427"
+          ],
+          "native_api_symbols": ["NSTextInputClient", "setMarkedText:selectedRange:replacementRange:", "firstRectForCharacterRange:actualRange:", "characterIndexForPoint:"],
+          "gaps": ["characterIndexForPoint depends on host pushing hit-test snapshot."],
+          "verdict_notes": "Full Objective-C NSTextInputClient conformance verified by dedicated tests/macos_ime.rs harness on macos-latest CI."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:541",
+            "crates/forma-platform/src/harmonyos/ffi.rs:583",
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:224",
+            "bindings/forma-ohos-napi/src/capi.rs:654",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1"
+          ],
+          "native_api_symbols": ["OH_CursorInfo_Create", "OH_CursorInfo_Destroy", "OH_InputMethodProxy_NotifyCursorUpdate", "forma_ohos_session_ime_commit_v3"],
+          "gaps": [
+            "EntryAbility.ets does not wire OH_InputMethodController/TextEditorProxy or call formaHost.onComposition/onImeCommitV3/onTextInput.",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Rust CAPI CursorInfoGuard + NotifyCursorUpdate and ABI v3 UTF-8 ime_commit_v3 are real and tested on host, but ArkTS/C++ host does not attach an OS IME controller."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:541",
+            "crates/forma-platform/src/harmonyos/ffi.rs:583",
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:224",
+            "bindings/forma-ohos-napi/src/capi.rs:654"
+          ],
+          "native_api_symbols": ["OH_CursorInfo_Create", "OH_CursorInfo_Destroy", "OH_InputMethodProxy_NotifyCursorUpdate", "forma_ohos_session_ime_commit_v3"],
+          "gaps": [
+            "EntryAbility.ets does not attach OH_InputMethodController or call onComposition/onImeCommitV3/onTextInput.",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Same Rust CAPI & ABI v3 gap: solid Rust bridge, missing ArkTS OS IME attachment."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/web_surface.rs:122",
+            "crates/forma-platform/src/web/web_surface.rs:491",
+            "crates/forma-platform/src/web/web_surface.rs:958"
+          ],
+          "native_api_symbols": ["HtmlInputElement", "CompositionEvent", "InputEvent"],
+          "gaps": ["Hidden <input> anchor style synced cleanly, but candidate window positioning varies across browser/OS IME engines."],
+          "verdict_notes": "Real hidden <input> + CompositionEvent/InputEvent dedup against keydown while composing."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaInputConnection.java:165",
+            "examples/android-e2e/java/com/formaui/e2e/FormaInputConnection.java:186",
+            "examples/android-e2e/java/com/formaui/e2e/FormaInputConnection.java:240",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:256"
+          ],
+          "native_api_symbols": ["InputConnection", "onCreateInputConnection", "nativeOnComposition", "nativeOnSetComposingRegion", "nativeOnDeleteSurrounding"],
+          "gaps": ["Candidate anchor CursorAnchorInfo update not observed in FormaInputConnection.java."],
+          "verdict_notes": "Real Java InputConnection forwarding composition, commit, region, selection, deleteSurrounding, and editorAction into JNI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:728",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:782",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:923",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1006",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:8"
+          ],
+          "native_api_symbols": ["UITextInput", "UIKeyInput", "UITextInputStringTokenizer", "UITextSelectionRect"],
+          "gaps": ["FormaUniffiBridge.swift:8 documents glyphRects is empty on live snapshots, so UITextInput.characterRange(at:) returns nil."],
+          "verdict_notes": "Genuine Swift UITextInput/UIKeyInput conformance with honest characterRange(at:) limitation."
+        }
+      }
+    },
+    {
+      "id": "T3-08",
+      "title": "Multimodal Input (Mouse, Keyboard, Touch, Trackpad & Stylus/Pen)",
       "cross_ref_tags": ["input_multimodal_pointer_key"],
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:108,125-128"],
-          "native_api_symbols": ["WM_LBUTTONDOWN", "WM_MOUSEWHEEL", "WM_MOUSEHWHEEL", "WM_KEYDOWN", "GetKeyState"],
-          "gaps": ["Legacy WM_MOUSE*/WM_KEY* only; WM_POINTERDOWN / GetPointerPenInfo stylus pressure/tilt APIs are completely absent."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:5033",
+            "crates/forma-platform/src/win32/ffi.rs:5043",
+            "crates/forma-platform/src/win32/ffi.rs:5067"
+          ],
+          "native_api_symbols": ["WM_MOUSEMOVE", "WM_LBUTTONDOWN", "WM_RBUTTONDOWN", "WM_MBUTTONDOWN", "WM_MOUSEWHEEL", "WM_MOUSEHWHEEL", "WM_KEYDOWN", "GetKeyState"],
+          "gaps": ["No WM_POINTERDOWN / WM_POINTERUPDATE / GetPointerPenInfo / GetPointerTouchInfo handling found in win32/ffi.rs (mouse + keyboard only)."],
+          "verdict_notes": "Complete mouse/wheel/keyboard decoding, but missing modern Windows Pointer/Touch/Stylus APIs."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/state.rs:594,936-975", "crates/forma-platform/src/linux/wayland/wire.rs:21", "crates/forma-platform/src/linux/x11/input.rs:1-45"],
-          "native_api_symbols": ["wl_seat", "wl_pointer", "wl_keyboard", "wl_touch", "EV_KEY_PRESS", "EV_BUTTON_PRESS"],
-          "gaps": ["Wayland covers pointer/keyboard/touch + repeat; no zwp_tablet_manager_v2 stylus binding; X11 uses core events only (no XIQueryDevice)."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:865",
+            "crates/forma-platform/src/linux/wayland/wire.rs:973",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1044",
+            "crates/forma-platform/src/linux/x11/wire.rs:1658",
+            "crates/forma-platform/src/linux/x11/wire.rs:1683"
+          ],
+          "native_api_symbols": ["wl_pointer", "wl_keyboard", "wl_touch", "XIQueryVersion", "XIQueryDevice", "XISelectEvents"],
+          "gaps": ["Wayland lacks zwp_tablet_manager_v2 (stylus/pen pressure & tilt)."],
+          "verdict_notes": "Strong pointer, keyboard (repeat info + XKB mods), touch, and XInput2 2.1/2.2 smooth-scroll + direct-touch negotiation; missing Wayland tablet/stylus protocol."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:463-481", "crates/forma-platform/src/macos/surface.rs:1224"],
-          "native_api_symbols": ["NSEvent", "NSEventModifierFlags", "keyDown:"],
-          "gaps": ["Mouse/keyboard/scroll wired via AppKit; no tablet/stylus proximity test on CI."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:3134",
+            "crates/forma-platform/src/macos/ffi.rs:3138",
+            "crates/forma-platform/src/macos/ffi.rs:3182",
+            "crates/forma-platform/src/macos/surface.rs:876"
+          ],
+          "native_api_symbols": ["NSEvent", "NSEventType::TabletPoint", "NSEventType::TabletProximity", "NSEvent::pressure"],
+          "gaps": ["Pressure safely gated against AppKit exception on MouseMoved; dedicated tilt/rotation axis forwarding not expanded."],
+          "verdict_notes": "Real AppKit mouse/keyboard/tablet/pressure handling tested via macos_main_thread harness."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:955-1085,1653-1670", "crates/forma-platform/src/harmonyos/surface.rs:206-235"],
-          "native_api_symbols": ["OH_NativeXComponent_RegisterKeyEventCallback", "OH_NativeXComponent_RegisterMouseEventCallback", "OH_NativeXComponent_RegisterUIInputEventCallback", "OH_ArkUI_AxisEvent_GetVerticalAxisValue"],
-          "gaps": ["Real C++ NAPI mouse/key/axis callbacks wired; unverified on MateBook Pro / 2in1 CI (runner-pending exit 2)."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1154",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1229",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1946",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1951",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1955"
+          ],
+          "native_api_symbols": ["OH_NativeXComponent_RegisterKeyEventCallback", "OH_NativeXComponent_RegisterMouseEventCallback", "OH_NativeXComponent_GetMouseEvent", "OH_NativeXComponent_RegisterUIInputEventCallback"],
+          "gaps": ["No stylus/pen pressure/tilt extraction; modifier state tracked manually to avoid API 20+ GetKeyEventModifierKeyStates; 0 real-test CI jobs."],
+          "verdict_notes": "Real OH_NativeXComponent key, mouse, hover, and axis callbacks wired in C++ NAPI host."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:829-900,1653", "crates/forma-platform/src/harmonyos/surface.rs:206-225"],
-          "native_api_symbols": ["OH_NativeXComponent_GetTouchEvent", "OH_NativeXComponent_RegisterCallback"],
-          "gaps": ["Touch & key callbacks wired; unverified on Mate 90 Pro CI (runner-pending exit 2)."]
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:983",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1057",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1946"
+          ],
+          "native_api_symbols": ["OH_NativeXComponent_GetTouchEvent", "OH_NativeXComponent_RegisterKeyEventCallback"],
+          "gaps": ["Single primary touch coordinate forwarded to api->pointer (button=0), no full multi-touch array or stylus pressure; 0 real-test CI jobs."],
+          "verdict_notes": "Real touch down/move/up/cancel + finite coordinate guard in C++ host; multi-touch & stylus incomplete."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:190-470", "crates/forma-platform/src/web/mapping.rs:41-81"],
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/web_surface.rs:175",
+            "crates/forma-platform/src/web/web_surface.rs:361",
+            "crates/forma-platform/src/web/web_surface.rs:403",
+            "crates/forma-platform/src/web/mapping.rs:51",
+            "crates/forma-platform/src/web/mapping.rs:81"
+          ],
           "native_api_symbols": ["PointerEvent", "WheelEvent", "KeyboardEvent", "TouchEvent"],
-          "gaps": ["Maps multimodal PointerEvent (incl. pointerType) + Wheel + Keyboard; no physical pen/touch device CI."]
+          "gaps": ["WheelEvent uses ScrollPhase::Update without gesture start/end momentum distinction."],
+          "verdict_notes": "Clean PointerEvent (including pointerType mapping for mouse/touch/pen), WheelEvent, and KeyboardEvent handling."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/android/ffi.rs:589-630", "crates/forma-platform/src/android/surface.rs:164-180"],
-          "native_api_symbols": ["AInputQueue_getEvent", "AInputQueue_finishEvent", "AMotionEvent_getToolType", "AMotionEvent_getAxisValue", "AKeyEvent_getKeyCode"],
-          "gaps": ["Complete NDK input & stylus tool-type symbol bindings; unverified on Android emulator CI (runner-pending exit 2)."]
+          "evidence_file_lines": [
+            "examples/android-e2e/src/host.rs:1193",
+            "examples/android-e2e/src/host.rs:1226",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:24"
+          ],
+          "native_api_symbols": ["nativeOnTouch", "nativeOnKey"],
+          "gaps": ["No TOOL_TYPE_STYLUS pressure/tilt extraction found in FormaSurfaceView.java."],
+          "verdict_notes": "Real touch and key JNI forwarding verified in API 35 emulator E2E; stylus/pen missing."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:120", "bindings/forma-uniffi/src/ios_bridge.rs:454-490"],
-          "native_api_symbols": ["UITouch", "FormaIosSurfaceBridge::push_touch_began"],
-          "gaps": ["Multi-touch forwarded over UniFFI; no UITouchTypePencil pressure/tilt test."]
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:578",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:611",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:624",
+            "crates/forma-platform/src/ios/keymap.rs:1"
+          ],
+          "native_api_symbols": ["UITouch", "UITouch.TouchType.pencil", "altitudeAngle", "azimuthAngle(in:)"],
+          "gaps": ["Live Apple Pencil hardware untested in simulator CI (unit-tested with synthetic samples in FormaIosHostTests.swift:844)."],
+          "verdict_notes": "Genuine UITouch + Apple Pencil pressure/altitude/azimuth/tilt sanitization wired in Swift 6 host."
         }
       }
     },
     {
-      "id": "multi_window_lifecycle",
-      "title": "Multi-Window Creation, Independent Surfaces, and Lifecycle Management",
-      "cross_ref_tags": ["multi_window_lifecycle"],
-      "platform_matrix": {
+      "id": "T3-09",
+      "title": "OS Clipboard & Drag-and-Drop Protocol Depth",
+      "cross_ref_tags": ["clipboard_drag_drop"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:3897", "crates/forma-platform/src/win32/surface.rs:747,858"],
-          "native_api_symbols": ["CreateWindowExW", "DestroyWindow"],
-          "gaps": ["Per-window HWND and GPU backend map implemented; no multi-window CI integration test."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:1787",
+            "crates/forma-platform/src/win32/ffi.rs:1805",
+            "crates/forma-platform/src/win32/ffi.rs:7076",
+            "crates/forma-platform/src/win32/ffi.rs:7358",
+            "crates/forma-platform/src/win32/ffi.rs:7459",
+            "crates/forma-platform/src/win32/surface.rs:419"
+          ],
+          "native_api_symbols": ["IDataObject", "IDropSource", "IDropTarget", "RegisterDragDrop", "DoDragDrop", "OpenClipboard", "CF_DIB", "CF_HDROP"],
+          "gaps": ["Outbound DnD supports full COM vtables (12-slot IDataObject + 5-slot IDropSource); live interactive DoDragDrop drag loop cannot run headless in CI (probed via probe_outbound_drag_object in win32_clipboard.rs)."],
+          "verdict_notes": "Genuine COM OLE clipboard + bidirectional DnD verified by tests/win32_clipboard.rs on windows-latest CI."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:1110", "crates/forma-platform/src/linux/x11/wire.rs:731", "crates/forma-platform/src/linux/x11/surface.rs:985"],
-          "native_api_symbols": ["xdg_toplevel", "xcb_connect", "CreateWindow (X11 wire)"],
-          "gaps": ["Per-window tracking on both Wayland and X11; Weston/Xvfb CI smoke opens a single window."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1249",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1823",
+            "crates/forma-platform/src/linux/x11/clipboard.rs:530",
+            "crates/forma-platform/src/linux/x11/clipboard.rs:552",
+            "crates/forma-platform/src/linux/x11/dnd.rs:455",
+            "crates/forma-platform/src/linux/x11/dnd.rs:821",
+            "crates/forma-platform/src/linux/x11/surface.rs:2102"
+          ],
+          "native_api_symbols": ["wl_data_source", "wl_data_device", "wl_data_offer", "XdndSourceState", "XdndEnter", "INCR", "XSetSelectionOwner"],
+          "gaps": [
+            "X11 inbound CLIPBOARD explicitly rejects INCR transfers with CapabilityDenied (x11/clipboard.rs:552).",
+            "X11 inbound Xdnd skips optional INCR targets (x11/dnd.rs:307)."
+          ],
+          "verdict_notes": "Wayland wl_data_source/offer handles async fd writes (capped thread pool) + DnD lifecycle cleanly; X11 XdndSourceState implements full outbound chunked INCR (PropertyChangeMask before SelectionNotify, 64 KiB chunks, empty terminator) tested in x11/tests.rs."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:1224-1310,1472-1515"],
-          "native_api_symbols": ["NSWindow", "NSPanel", "CAMetalLayer"],
-          "gaps": ["Multi-window NSWindow/NSPanel lifecycle with safe drop order (GPU surface before CAMetalLayer); limited multi-window CI coverage."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:636",
+            "crates/forma-platform/src/macos/ffi.rs:1108",
+            "crates/forma-platform/src/macos/ffi.rs:1487",
+            "crates/forma-platform/src/macos/ffi.rs:1550",
+            "crates/forma-platform/src/macos/surface.rs:1749"
+          ],
+          "native_api_symbols": ["NSPasteboard", "NSPasteboardItem", "NSDraggingSource", "NSDraggingDestination", "beginDraggingSessionWithItems:event:source:"],
+          "gaps": ["Requires an active LeftMouseDown NSEvent for outbound drag; pasteboard tests run on unique pasteboardWithUniqueName()."],
+          "verdict_notes": "Real co-resident rich NSPasteboard (text/HTML/PNG/TIFF/fileURL) plus retained NSDraggingSource/NSDraggingDestination delegates verified on macos-latest CI."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/hybrid.rs:100-130", "crates/forma-platform/src/harmonyos/pc_ffi.rs:124-142", "crates/forma-platform/src/harmonyos/surface.rs:160-172"],
-          "native_api_symbols": ["OH_WindowManager_GetWindowProperties"],
-          "gaps": ["Multi-window keyed by window_id in OhosPcHybridSurfaceHost & adapters map; runner-pending CI."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:106",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:163",
+            "crates/forma-platform/src/harmonyos/ffi.rs:1496",
+            "crates/forma-platform/src/harmonyos/ffi.rs:2069",
+            "crates/forma-platform/src/harmonyos/ffi.rs:2110"
+          ],
+          "native_api_symbols": ["OH_UdmfData_Create", "OH_Pasteboard_Create", "OH_Pasteboard_GetData", "OH_Pasteboard_SetData"],
+          "gaps": [
+            "image_rgba honestly returns CapabilityDenied (OH_UdsPixelMap requires OH_PixelmapNative bridge, pc_ffi.rs:163).",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Real lazy dlopen libudmf.so + libpasteboard.so supporting text/HTML/FileUri with honest error mapping (201/801 -> CapabilityDenied) and Pc2In1-only UDMF drag gate."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/stage.rs:1-120", "crates/forma-platform/src/harmonyos/hybrid.rs:173-200"],
-          "native_api_symbols": ["OH_ArkUI_XComponent_GetNativeWindow"],
-          "gaps": ["Single-window lifecycle state machine (Detached/Created/Shown/Hidden/Destroyed); runner-pending CI."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:106",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:163",
+            "crates/forma-platform/src/harmonyos/ffi.rs:2069",
+            "crates/forma-platform/src/harmonyos/ffi.rs:2110"
+          ],
+          "native_api_symbols": ["OH_Pasteboard_Create", "OH_Pasteboard_GetData", "OH_Pasteboard_SetData"],
+          "gaps": [
+            "UDMF cross-window drag honestly denied on Mobile (pc_ffi.rs:106).",
+            "image_rgba denied; 0 real-test CI jobs."
+          ],
+          "verdict_notes": "Real lazy libpasteboard.so text/HTML/FileUri path; mobile cross-window UDMF drag intentionally gated to Pc2In1."
         },
         "Web": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:1-160,979"],
-          "native_api_symbols": ["HtmlCanvasElement"],
-          "gaps": ["Single canvas WINDOW_ID only; no multi-window popup/Window API."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/web_surface.rs:648",
+            "crates/forma-platform/src/web/web_surface.rs:758",
+            "crates/forma-platform/src/web/web_surface.rs:766",
+            "crates/forma-platform/src/web/web_surface.rs:777"
+          ],
+          "native_api_symbols": ["navigator.clipboard", "ClipboardItem", "DragEvent", "DataTransfer"],
+          "gaps": ["Sync write_clipboard_payload honestly returns CapabilityDenied (async write_clipboard_payload_async required); no outbound HTML5 drag initiator wired."],
+          "verdict_notes": "Real async ClipboardItem write with rejection handler plus inbound DragEvent/DataTransfer handling."
         },
         "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:352-398"],
-          "native_api_symbols": ["ANativeWindow_acquire", "ANativeWindow_release"],
-          "gaps": ["Single ANativeWindow lifecycle; runner-pending CI."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/lifecycle.rs:459",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:43",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:335",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:53",
+            "examples/android-e2e/src/host.rs:1606"
+          ],
+          "native_api_symbols": ["ClipboardManager", "OnPrimaryClipChangedListener", "View.startDragAndDrop", "DragEvent"],
+          "gaps": ["AndroidSurface uses injectable BridgeSlot<dyn AndroidClipboardBridge>; host.rs MAX_CLIPBOARD_JNI_UTF16_LEN allows 4M UTF-16 units (~12 MiB UTF-8) before UTF-8 rejection."],
+          "verdict_notes": "Real Java ClipboardManager + View.startDragAndDrop + OnDragListener bridged over JNI with 4 MiB SSOT cap."
         },
         "iOS": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:501"],
-          "native_api_symbols": ["CAMetalLayer"],
-          "gaps": ["Single active UIWindow/CAMetalLayer; no UIScene multi-window session routing in Rust."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/mod.rs:41",
+            "crates/forma-platform/src/ios/surface.rs:122",
+            "crates/forma-platform/src/ios/surface.rs:156",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:10"
+          ],
+          "native_api_symbols": ["UIPasteboard.general", "UTType.utf8PlainText", "UTType.html", "UTType.fileURL"],
+          "gaps": ["No UIDragInteraction / UIDropInteraction implementation found in examples/forma-ios-host/Sources/ (IosSurface start_drag_drop returns CapabilityDenied when detached)."],
+          "verdict_notes": "Genuine UIPasteboard.general co-resident text/HTML/fileURL Swift backend; drag-and-drop interaction missing in Swift UIKit host."
         }
       }
     },
     {
-      "id": "heterogeneous_dpi_scaling",
-      "title": "Per-Monitor / Fractional DPI Scaling and Dynamic Resize",
-      "cross_ref_tags": ["heterogeneous_dpi_scaling"],
-      "platform_matrix": {
+      "id": "T3-10",
+      "title": "OS Shell Integration: System Tray, Native Menus & Global Hotkeys",
+      "cross_ref_tags": ["os_shell_tray_menu_hotkey"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:101,1799,2231,2477-2556", "crates/forma-platform/src/win32/surface.rs:812"],
-          "native_api_symbols": ["SetProcessDpiAwarenessContext", "GetDpiForWindow", "WM_DPICHANGED", "AdjustWindowRectExForDpi"],
-          "gaps": ["Per-Monitor Aware v2 + WM_DPICHANGED implemented; no dual-monitor heterogeneous DPI CI test."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:4576",
+            "crates/forma-platform/src/win32/ffi.rs:4683",
+            "crates/forma-platform/src/win32/decode.rs:671",
+            "crates/forma-platform/src/win32/surface.rs:901",
+            "crates/forma-platform/src/win32/surface.rs:932",
+            "crates/forma-platform/src/win32/surface.rs:1029"
+          ],
+          "native_api_symbols": ["Shell_NotifyIconW", "NOTIFYICON_VERSION_4", "CreatePopupMenu", "TrackPopupMenuEx", "RegisterHotKey", "UnregisterHotKey"],
+          "gaps": ["hwnd=0 hotkeys are only dispatched via wnd_proc once an owner window exists (surface.rs:937); 16-bit uID cap (65,535) under NOTIFYICON_VERSION_4."],
+          "verdict_notes": "Real NOTIFYICON_VERSION_4 tray (with duplicate callback guard), popup context menus, and RegisterHotKey with sound RAII deferred-cleanup handles."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/wire.rs:31", "crates/forma-platform/src/linux/wayland/state.rs:2342-2357", "crates/forma-platform/src/linux/x11/wire.rs:1728-1790"],
-          "native_api_symbols": ["wp_fractional_scale_v1", "wp_fractional_scale_manager_v1"],
-          "gaps": ["Wayland supports wp_fractional_scale_v1 + wp_viewporter negotiation with integer fallback; X11 uses screen_width_px/screen_width_mm without XRRGetScreenResources per-monitor DPI."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/tray.rs:26",
+            "crates/forma-platform/src/linux/tray.rs:30",
+            "crates/forma-platform/src/linux/tray.rs:685",
+            "crates/forma-platform/src/linux/portal.rs:1326",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1671",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1744",
+            "crates/forma-platform/src/linux/x11/surface.rs:2058"
+          ],
+          "native_api_symbols": ["org.kde.StatusNotifierItem", "com.canonical.dbusmenu", "org.freedesktop.portal.GlobalShortcuts", "grab_key", "ungrab_key"],
+          "gaps": ["SNI/dbusmenu and Wayland GlobalShortcuts require feature linux-portal and active D-Bus session watcher/portal."],
+          "verdict_notes": "Pure-Rust SNI + dbusmenu sole-writer worker thread, Wayland GlobalShortcuts portal session, and X11 root-window GrabKey/UngrabKey global hotkeys."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:1028,1378", "crates/forma-platform/src/macos/ffi.rs:3360"],
-          "native_api_symbols": ["backingScaleFactor", "CAMetalLayer"],
-          "gaps": ["Per-window scale factor tracked; no dual-display Retina/non-Retina move test in CI."]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:1945",
+            "crates/forma-platform/src/macos/ffi.rs:1994",
+            "crates/forma-platform/src/macos/ffi.rs:2089",
+            "crates/forma-platform/src/macos/ffi.rs:2216",
+            "crates/forma-platform/src/macos/surface.rs:1657",
+            "crates/forma-platform/src/macos/surface.rs:1695"
+          ],
+          "native_api_symbols": ["NSStatusBar::systemStatusBar", "NSMenu", "NSMenuItem", "InstallEventHandler", "RegisterEventHotKey", "UnregisterEventHotKey"],
+          "gaps": ["Carbon HIToolbox global hotkeys are deprecated on macOS SDK but remain standard for non-entitled global shortcuts; explicit carbon_id mapping used."],
+          "verdict_notes": "Real NSStatusBar item + NSMenu + Carbon RegisterEventHotKey with panic-catching event handler and RAII teardown."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:104-106"],
-          "native_api_symbols": ["windowSizeChange"],
-          "gaps": ["Forwards windowSizeChange; lacks display.getAllDisplays per-monitor heterogeneous DPI queries and CI."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:104-106", "crates/forma-platform/src/harmonyos/surface.rs:669"],
-          "native_api_symbols": ["windowSizeChange"],
-          "gaps": ["Dynamic window resize wired; no live density-change listener verified on device."]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/web_surface.rs:166,1042"],
-          "native_api_symbols": ["Window::device_pixel_ratio"],
-          "gaps": ["Verified at DPR 1 (WebGL2) and DPR 2 (Canvas2D) in web-cdp CI; no live ResizeObserver DPR-transition check."]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:428"],
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/harmonyos/surface.rs:741"],
           "native_api_symbols": [],
-          "gaps": ["Host-supplied scale_factor only; no AConfiguration_getDensity binding."]
+          "gaps": ["HarmonyosSurface has empty OsShell impl; no desktop tray, menu, or global hotkey API implemented on OHOS 2in1."],
+          "verdict_notes": "Honestly returns CapabilityDenied via OsShell defaults."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/harmonyos/surface.rs:741"],
+          "native_api_symbols": [],
+          "gaps": ["Mobile platform; empty OsShell impl."],
+          "verdict_notes": "Honestly returns CapabilityDenied via OsShell defaults."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/web/web_surface.rs:971", "crates/forma-platform/src/web/mod.rs:179"],
+          "native_api_symbols": [],
+          "gaps": ["Browsers expose no system tray or global hotkey API; empty OsShell impl."],
+          "verdict_notes": "Honestly reports web_shell_capabilities() == NONE."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/android/surface.rs:374"],
+          "native_api_symbols": [],
+          "gaps": ["Mobile platform; empty OsShell impl."],
+          "verdict_notes": "Honestly returns CapabilityDenied."
         },
         "iOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:326-342,550"],
-          "native_api_symbols": ["CAMetalLayer"],
-          "gaps": ["Validates dynamic set_scale_factor and emits ShellEvent::ScaleChanged; no physical ProMotion/multi-display test."]
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/ios/surface.rs:523"],
+          "native_api_symbols": [],
+          "gaps": ["Mobile platform; empty OsShell impl."],
+          "verdict_notes": "Honestly returns CapabilityDenied."
         }
       }
     },
     {
-      "id": "system_dialogs_notif_perm_deeplink",
-      "title": "System File Dialogs, Notifications, Runtime Permissions, and Deep Links",
+      "id": "T3-11",
+      "title": "Mobile Safe Areas, Cutouts, IME Keyboard Insets & Foldable Posture",
+      "cross_ref_tags": ["mobile_safe_area_foldable"],
+      "per_platform": {
+        "Windows": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/win32/surface.rs:851"],
+          "native_api_symbols": [],
+          "gaps": ["Desktop platform; no mobile cutout/foldable posture API."],
+          "verdict_notes": "N/A on desktop Win32."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/linux/wayland/mod.rs:1540"],
+          "native_api_symbols": [],
+          "gaps": ["Desktop platform; no mobile cutout/foldable posture API."],
+          "verdict_notes": "N/A on desktop Linux."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/macos/surface.rs:1552"],
+          "native_api_symbols": [],
+          "gaps": ["Desktop platform; no foldable posture API."],
+          "verdict_notes": "N/A on desktop macOS."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:137",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:381",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:395"
+          ],
+          "native_api_symbols": ["getWindowAvoidArea", "display.isFoldable", "display.getFoldStatus", "display.getCurrentFoldCreaseRegion"],
+          "gaps": ["Shares EntryAbility listener (useful on foldable 2in1 devices), but 0 real-test CI jobs."],
+          "verdict_notes": "Avoid-area and fold posture callbacks wired through shared EntryAbility into C-ABI v3."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:36",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:137",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:381",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:395",
+            "bindings/forma-ohos-napi/src/capi.rs:263",
+            "bindings/forma-ohos-napi/src/capi.rs:368"
+          ],
+          "native_api_symbols": ["getWindowAvoidArea", "TYPE_SYSTEM", "TYPE_CUTOUT", "TYPE_KEYBOARD", "TYPE_NAVIGATION_INDICATOR", "display.isFoldable", "display.on('foldStatusChange')", "display.getCurrentFoldCreaseRegion"],
+          "gaps": ["0 real-test CI jobs (hardware-gated-exit2); live Mate 90 Pro fold crease untested in GitHub CI."],
+          "verdict_notes": "Full HarmonyOS avoid area (all 4 types) + foldable posture + crease rect pipeline wired ArkTS->C++->Rust with strict teardown via display.off('foldStatusChange')."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/web/web_surface.rs:971"],
+          "native_api_symbols": [],
+          "gaps": ["No CSS env(safe-area-inset-*) / Device Posture API binding found in crates/forma-platform/src/web/."],
+          "verdict_notes": "Absent on Web HAL."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:69",
+            "examples/android-e2e/java/com/formaui/e2e/FormaFoldTracker.java:20",
+            "examples/android-e2e/java/com/formaui/e2e/FormaFoldTracker.java:34",
+            "examples/android-e2e/src/host.rs:1309",
+            "examples/android-e2e/src/host.rs:1342"
+          ],
+          "native_api_symbols": ["View.OnApplyWindowInsetsListener", "WindowInsets", "androidx.window.layout.FoldingFeature", "nativeOnSafeArea", "nativeOnFoldPosture"],
+          "gaps": [
+            "FormaFoldTracker uses Class.forName reflection because androidx.window is absent from bare android-35/android.jar; in the standalone E2E APK it logs unavailable and never receives live fold events.",
+            "safeDensity is captured once at start() (FormaFoldTracker.java:32)."
+          ],
+          "verdict_notes": "Honest WindowInsets handling on root FrameLayout plus reflection-based fold tracker that never fakes posture when AndroidX is absent."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:384",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:436",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:548",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:32"
+          ],
+          "native_api_symbols": ["UIView.safeAreaInsetsDidChange", "safeAreaInsets", "UIResponder.keyboardWillChangeFrameNotification", "UIResponder.keyboardWillHideNotification"],
+          "gaps": ["No foldable hardware on iOS; keyboardWillChangeFrame merge tested via Swift host tests."],
+          "verdict_notes": "Real UIKit safeAreaInsets + keyboard frame inset merge forwarded across UniFFI."
+        }
+      }
+    },
+    {
+      "id": "T3-12",
+      "title": "Hybrid Native View Embedding, Z-Order, Clipping & Input Passthrough",
+      "cross_ref_tags": ["hybrid_native_view_embed"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:5597",
+            "crates/forma-platform/src/win32/ffi.rs:6009",
+            "crates/forma-platform/src/win32/ffi.rs:6406",
+            "crates/forma-platform/src/win32/ffi.rs:6432",
+            "crates/forma-platform/src/win32/hybrid.rs:114",
+            "crates/forma-platform/src/win32/hybrid.rs:272"
+          ],
+          "native_api_symbols": ["DCompositionCreateDevice2", "IDCompositionDesktopDevice", "IDCompositionDevice2", "IDCompositionTarget", "SetParent", "SetWindowRgn"],
+          "gaps": ["Rollback SetParent handled on error; no direct ICoreWebView2 controller wrapper inside win32/hybrid.rs."],
+          "verdict_notes": "Real HWND container reparenting + DirectComposition visual tree + ordered Drop (clears & commits DComp targets before releasing device)."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/hybrid.rs:132",
+            "crates/forma-platform/src/linux/wayland/hybrid.rs:150",
+            "crates/forma-platform/src/linux/wayland/hybrid.rs:348",
+            "crates/forma-platform/src/linux/x11/hybrid.rs:290",
+            "crates/forma-platform/src/linux/x11/hybrid.rs:348",
+            "crates/forma-platform/src/linux/x11/hybrid.rs:872"
+          ],
+          "native_api_symbols": ["wl_subcompositor", "wl_subsurface", "wl_subsurface::place_above", "ReparentWindow", "SHAPE", "ShapeRectangles"],
+          "gaps": ["X11 SHAPE requires X server SHAPE extension (returns CapabilityDenied when absent and rounded/occluder clip requested)."],
+          "verdict_notes": "Wayland enforces strict wl_subsurface destroy-before-wl_surface order; X11 encodes pure-Rust ReparentWindow + coalesced SHAPE rectangles for rounded corners and occluders."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:4262",
+            "crates/forma-platform/src/macos/ffi.rs:4268",
+            "crates/forma-platform/src/macos/hybrid.rs:98",
+            "crates/forma-platform/src/macos/hybrid.rs:222"
+          ],
+          "native_api_symbols": ["WKWebViewConfiguration", "WKWebView", "NSView", "CALayer"],
+          "gaps": ["Instantiates WKWebView via lazy WebKit lookup; navigation/JS message handler bridge not built into MacHybridSurfaceHost."],
+          "verdict_notes": "Real main-thread-guarded NSView/WKWebView/CALayer mount/sync/unmount with strict RAII."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/hybrid.rs:230",
+            "crates/forma-platform/src/harmonyos/hybrid.rs:314",
+            "bindings/forma-ohos-napi/src/capi.rs:693",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:267"
+          ],
+          "native_api_symbols": ["forma_ohos_node_content_register", "OH_ArkUI_NodeContent"],
+          "gaps": [
+            "forma_xcomponent_napi.cpp:267 resolves forma_ohos_node_content_register via LoadSym but never invokes it anywhere in examples/forma-ohos-host/, so live mount/sync/unmount return CapabilityDenied on OHOS hardware.",
+            "0 real-test CI jobs."
+          ],
+          "verdict_notes": "Rust geometry resolver and C-ABI hook slots exist, but no live ArkUI_NodeContent host callbacks are registered in C++."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/hybrid.rs:371",
+            "crates/forma-platform/src/harmonyos/hybrid.rs:463",
+            "bindings/forma-ohos-napi/src/capi.rs:693",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:267"
+          ],
+          "native_api_symbols": ["forma_ohos_node_content_register", "OH_ArkUI_NodeContent"],
+          "gaps": [
+            "forma_xcomponent_napi.cpp:267 loads forma_ohos_node_content_register without ever calling it, so live mount/sync/unmount fail with CapabilityDenied on device.",
+            "0 real-test CI jobs."
+          ],
+          "verdict_notes": "Same unhooked C-ABI registration gap as HarmonyOS-PC."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence_file_lines": ["crates/forma-platform/src/web/hybrid.rs:89", "crates/forma-platform/src/web/hybrid.rs:177", "crates/forma-platform/src/web/hybrid.rs:182"],
+          "native_api_symbols": ["Document::create_element"],
+          "gaps": ["Mounts nested plain <div> placeholders + shield overlays rather than real <iframe>/<video> or custom element slot projection."],
+          "verdict_notes": "Geometry/clipping/drop-cleanup DOM mechanics are real, but embeds only empty <div> containers."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/hybrid.rs:90",
+            "crates/forma-platform/src/android/hybrid.rs:156",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:379",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:403",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:408"
+          ],
+          "native_api_symbols": ["SurfaceView", "SurfaceView.setZOrderMediaOverlay", "TextureView"],
+          "gaps": ["SurfaceView.setZOrderMediaOverlay is initial-only; dynamic Z/rounded clipping requires TextureView (explicitly documented at FormaActivity.java:379)."],
+          "verdict_notes": "Real SurfaceView/TextureView host embedding drained via nativeDrainHybridOps in API 35 E2E."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/hybrid.rs:113",
+            "crates/forma-platform/src/ios/hybrid.rs:179",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:53",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:92"
+          ],
+          "native_api_symbols": ["UIView", "WKWebView", "CALayer.zPosition", "CALayer.cornerRadius"],
+          "gaps": ["Fallback to UIView when WebKit unavailable; no WKNavigationDelegate/JS bridge wired."],
+          "verdict_notes": "Real two-view nested UIKit clipping container supporting both UIView and WKWebView with safe zPosition and teardown."
+        }
+      }
+    },
+    {
+      "id": "T3-13",
+      "title": "System File Dialogs, Notifications, Permissions & Deep Links",
       "cross_ref_tags": ["system_dialogs_notif_perm_deeplink"],
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/surface.rs:947-985", "crates/forma-platform/src/win32/ffi.rs:96,2280-2337,2402-2405"],
-          "native_api_symbols": ["GetOpenFileNameW", "GetSaveFileNameW", "Shell_NotifyIconW"],
-          "gaps": ["Uses legacy GetSaveFileNameW (not IFileOpenDialog); balloon notification requires an active tray item; query_permission/request_permission return CapabilityDenied."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:2321",
+            "crates/forma-platform/src/win32/ffi.rs:2549",
+            "crates/forma-platform/src/win32/ffi.rs:2653",
+            "crates/forma-platform/src/win32/ffi.rs:4430",
+            "crates/forma-platform/src/win32/ffi.rs:7704",
+            "crates/forma-platform/src/win32/surface.rs:968",
+            "crates/forma-platform/src/win32/surface.rs:987"
+          ],
+          "native_api_symbols": ["IFileSaveDialog", "GetOpenFileNameW", "RoGetActivationFactory", "RoActivateInstance", "IToastNotificationManagerStatics", "IToastNotifier"],
+          "gaps": [
+            "Open file dialog still uses legacy GetOpenFileNameW (win32/ffi.rs:7704) instead of modern COM IFileOpenDialog.",
+            "No OsShell::query_permission / request_permission override on Win32Surface.",
+            "No protocol activation / deep-link URI handler."
+          ],
+          "verdict_notes": "Real COM IFileSaveDialog + dynamic WinRT ToastNotificationManager (with tray balloon fallback) + legacy GetOpenFileNameW; permissions & deep links missing."
         },
         "Linux": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/linux/portal.rs:6,33-44,743-850", "crates/forma-platform/src/linux/wayland/mod.rs:1395-1455", "crates/forma-platform/src/linux/x11/surface.rs:1222-1270"],
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/portal.rs:161",
+            "crates/forma-platform/src/linux/portal.rs:220",
+            "crates/forma-platform/src/linux/portal.rs:273",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1609",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1644",
+            "crates/forma-platform/src/linux/x11/surface.rs:1940",
+            "crates/forma-platform/src/linux/x11/surface.rs:1969"
+          ],
           "native_api_symbols": ["org.freedesktop.portal.FileChooser", "org.freedesktop.portal.Notification"],
-          "gaps": ["Pure-Rust XDG Portal D-Bus client exists, but `linux-portal` is default-off and completely untested in ci.yml / platform-matrix.yml; permissions unsupported."]
+          "gaps": ["Requires feature linux-portal and reachable session bus; no OsShell permission overrides or deep-link activation."],
+          "verdict_notes": "Genuine pure-Rust D-Bus FileChooser (OpenFile/SaveFile) and Notification portal clients shared by Wayland and X11."
         },
         "macOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/surface.rs:1544-1556", "crates/forma-platform/src/macos/ffi.rs:1684-1710"],
-          "native_api_symbols": ["NSOpenPanel", "NSSavePanel"],
-          "gaps": ["Open/save panels wired with auth guard; UNUserNotificationCenter and permissions return CapabilityDenied."]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:1818",
+            "crates/forma-platform/src/macos/ffi.rs:1841",
+            "crates/forma-platform/src/macos/ffi.rs:2292",
+            "crates/forma-platform/src/macos/ffi.rs:2420",
+            "crates/forma-platform/src/macos/surface.rs:1680",
+            "crates/forma-platform/src/macos/surface.rs:1727",
+            "crates/forma-platform/src/macos/surface.rs:1734"
+          ],
+          "native_api_symbols": ["NSOpenPanel", "NSSavePanel", "UNUserNotificationCenter", "UNMutableNotificationContent"],
+          "gaps": [
+            "UNUserNotificationCenter honestly rejects when not inside a bundled .app with CFBundleIdentifier (unbundled_notification_guard).",
+            "request_permission handles PermissionKind::Notifications only; query_permission not overridden.",
+            "No NSWorkspace/AppleEvent deep-link handler."
+          ],
+          "verdict_notes": "Real NSOpenPanel/NSSavePanel and guarded UNUserNotificationCenter; permissions partial and deep links absent."
         },
         "HarmonyOS-PC": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/harmonyos/surface.rs:616"],
+          "evidence_file_lines": ["crates/forma-platform/src/harmonyos/surface.rs:741", "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1"],
           "native_api_symbols": [],
-          "gaps": ["Empty OsShell; no DocumentViewPicker or notificationManager binding."]
+          "gaps": ["No DocumentViewPicker, notificationManager, abilityAccessCtrl, or onNewWant deep-link integration in EntryAbility.ets or Rust."],
+          "verdict_notes": "Not implemented; OsShell returns CapabilityDenied."
         },
         "HarmonyOS-Mobile": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/harmonyos/surface.rs:616"],
+          "evidence_file_lines": ["crates/forma-platform/src/harmonyos/surface.rs:741", "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1"],
           "native_api_symbols": [],
-          "gaps": ["Empty OsShell; no PhotoViewPicker, notificationManager, or abilityAccessCtrl binding."]
+          "gaps": ["No PhotoViewPicker, notificationManager, abilityAccessCtrl, or onNewWant deep-link integration (only onCreate FHMC CONTINUATION is wired)."],
+          "verdict_notes": "Not implemented; OsShell returns CapabilityDenied."
         },
         "Web": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/web/navigation.rs:175,336-356", "crates/forma-platform/src/web/web_surface.rs:977"],
-          "native_api_symbols": ["History::push_state", "History::replace_state"],
-          "gaps": ["Route/history deep-link navigation implemented; no Notification or showOpenFilePicker in OsShell."]
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-platform/src/web/navigation.rs:270", "crates/forma-platform/src/web/navigation.rs:347", "crates/forma-platform/src/web/web_surface.rs:971"],
+          "native_api_symbols": ["web_sys::History::push_state_with_url", "popstate", "hashchange"],
+          "gaps": ["No showOpenFilePicker/showSaveFilePicker, no browser Notification API, no Permissions API; OsShell empty."],
+          "verdict_notes": "Only browser history/deep-link routing (WebNavigationHost) is implemented; file pickers, notifications, and permissions absent."
         },
         "Android": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/android/surface.rs:374"],
+          "evidence_file_lines": ["crates/forma-platform/src/android/surface.rs:374", "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:1"],
           "native_api_symbols": [],
-          "gaps": ["Empty OsShell; no NotificationManager, requestPermissions, ACTION_OPEN_DOCUMENT, or ACTION_VIEW JNI bridge."]
+          "gaps": ["No NotificationManager, requestPermissions, ACTION_OPEN_DOCUMENT, or ACTION_VIEW deep-link handling found in FormaActivity.java; OsShell empty."],
+          "verdict_notes": "Not implemented in HEAD Android host."
         },
         "iOS": {
           "level": "L0",
-          "evidence": ["crates/forma-platform/src/ios/surface.rs:499"],
+          "evidence_file_lines": ["crates/forma-platform/src/ios/surface.rs:523", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1"],
           "native_api_symbols": [],
-          "gaps": ["Empty OsShell; no UNUserNotificationCenter, UIDocumentPickerViewController, or continueUserActivity bridge."]
+          "gaps": ["No UNUserNotificationCenter, UIDocumentPickerViewController, or continueUserActivity found in Swift host; OsShell empty."],
+          "verdict_notes": "Not implemented in HEAD iOS host."
         }
       }
-    }
-  ],
-  "l3_l4_claims": [
-    {
-      "item_id": "frameless_titlebar_backdrop",
-      "platform": "macOS",
-      "level": "L3",
-      "evidence": [
-        "crates/forma-platform/src/macos/surface.rs:472-543,1417-1469",
-        "crates/forma-platform/src/macos/ffi.rs:1733,2040-2041",
-        "crates/forma-platform/tests/backdrop.rs:1-60"
-      ],
-      "native_api_symbols": ["NSVisualEffectView", "NSVisualEffectMaterial", "NSWindowStyleMask"],
-      "test_proof": "ci.yml gates (macos-latest) runs `harness = false` main-thread AppKit test `backdrop.rs` asserting live NSVisualEffectView material, frame Y-flip, and removal.",
-      "redteam_focus": "Verify no pixel/visual vibrancy assertion gap should downgrade this from L3 to L2 on a virtualized runner."
     },
     {
-      "item_id": "ime_composition_preedit",
-      "platform": "macOS",
-      "level": "L3",
-      "evidence": [
-        "crates/forma-platform/src/macos/ffi.rs:482-620,749-765",
-        "crates/forma-platform/src/macos/surface.rs:375-391",
-        "crates/forma-platform/tests/macos_ime.rs:1-60"
-      ],
-      "native_api_symbols": ["NSTextInputClient", "setMarkedText", "insertText", "unmarkText", "firstRectForCharacterRange", "characterIndexForPoint"],
-      "test_proof": "ci.yml gates (macos-latest) runs `harness = false` main-thread AppKit test `macos_ime.rs` verifying FormaContentView protocol conformance and full selector roundtrip.",
-      "redteam_focus": "Verify whether synthetic ObjC selector invocation without an active live OS CJK input method qualifies as L3."
+      "id": "T3-14",
+      "title": "Native Accessibility Bridges (UIA / AT-SPI2 / NSAccessibility / ArkUI / ARIA / TalkBack / VoiceOver)",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:534",
+            "crates/forma-platform/src/win32/ffi.rs:569",
+            "crates/forma-platform/src/win32/ffi.rs:5206",
+            "crates/forma-platform/src/win32/ffi.rs:5210",
+            "crates/forma-platform/src/win32/ffi.rs:9096"
+          ],
+          "native_api_symbols": ["IRawElementProviderSimple", "UiaReturnRawElementProvider", "UiaHostProviderFromHwnd", "UiaRaiseAutomationEvent", "UIA_InvokePatternId", "UIA_ValuePatternId", "UIA_TogglePatternId", "UIA_SelectionItemPatternId", "WM_GETOBJECT"],
+          "gaps": ["Hand-rolled COM vtables (27 role mappings verified via const asserts); TextPattern/GridPattern not implemented."],
+          "verdict_notes": "Real UIA server-side provider verified by WM_GETOBJECT tests and live_ax_attach_e2e on windows-latest CI."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/atspi_dbus.rs:29",
+            "crates/forma-platform/src/linux/atspi_dbus.rs:45",
+            "crates/forma-platform/src/linux/atspi_dbus.rs:46",
+            "crates/forma-platform/src/linux/atspi_dbus.rs:47",
+            "crates/forma-platform/src/linux/keymap.rs:55"
+          ],
+          "native_api_symbols": ["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Component"],
+          "gaps": ["Requires feature linux-atspi and live AT-SPI2 bus."],
+          "verdict_notes": "Zero-dep pure-Rust AT-SPI2 D-Bus 1.0 server verified live in CI with FORMA_REQUIRE_LIVE_ATSPI=1 dbus-run-session live_ax_attach_e2e."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:180",
+            "crates/forma-platform/src/macos/ffi.rs:187",
+            "crates/forma-platform/src/macos/ffi.rs:3518",
+            "crates/forma-platform/src/macos/ffi.rs:3581",
+            "crates/forma-platform/src/macos/surface.rs:302",
+            "crates/forma-platform/src/macos/surface.rs:697"
+          ],
+          "native_api_symbols": ["NSAccessibilityElement", "accessibilityLabel", "accessibilityPerformPress"],
+          "gaps": ["Press action wired cleanly; specialized slider/stepper increment/decrement selector coverage can expand."],
+          "verdict_notes": "Real NSAccessibilityElement subclass verified by live_ax_attach_e2e on macos-latest CI."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:593",
+            "crates/forma-platform/src/harmonyos/ffi.rs:705",
+            "bindings/forma-ohos-napi/src/capi.rs:616"
+          ],
+          "native_api_symbols": ["OH_ArkUI_AccessibilityElementInfoSetElementId", "OH_ArkUI_AccessibilityElementInfoSetComponentType", "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText", "OH_ArkUI_AccessibilityElementInfoSetScreenRect"],
+          "gaps": [
+            "EntryAbility.ets does not invoke formaHost.getAxSnapshotV3 or wire an ArkUI_AccessibilityProvider callback.",
+            "0 real-test CI jobs (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Real OHOS ace_ndk.z accessibility setters and ABI v3 snapshot JSON exist in Rust, but C++/ArkTS host does not register a live provider."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:593",
+            "crates/forma-platform/src/harmonyos/ffi.rs:705",
+            "bindings/forma-ohos-napi/src/capi.rs:616"
+          ],
+          "native_api_symbols": ["OH_ArkUI_AccessibilityElementInfoSetElementId", "OH_ArkUI_AccessibilityElementInfoSetComponentType", "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText", "OH_ArkUI_AccessibilityElementInfoSetScreenRect"],
+          "gaps": [
+            "Same gap: EntryAbility.ets/C++ host does not register ArkUI_AccessibilityProvider or pull getAxSnapshotV3.",
+            "0 real-test CI jobs."
+          ],
+          "verdict_notes": "Solid Rust CAPI setters and ABI v3 JSON snapshot; unverified end-to-end with TalkBack/ScreenReader equivalent on device."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/aria_mirror.rs:112",
+            "crates/forma-platform/src/web/aria_mirror.rs:160",
+            "crates/forma-platform/src/web/aria_mirror.rs:176",
+            "crates/forma-platform/src/web/aria_mirror.rs:183",
+            "crates/forma-platform/src/web/web_surface.rs:882"
+          ],
+          "native_api_symbols": ["Element::set_attribute", "aria-label", "aria-live", "aria-labelledby"],
+          "gaps": ["Hidden DOM mirror without full screen-reader automated NVDA/VoiceOver matrix."],
+          "verdict_notes": "Real ARIA DOM mirror propagating roles, labels, live regions, relations, and agent actions, tested in unit tests and Chrome CDP E2E."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:263",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:291",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:357",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:397",
+            "examples/android-e2e/src/host.rs:1471",
+            "examples/android-e2e/src/host.rs:1493"
+          ],
+          "native_api_symbols": ["AccessibilityNodeProvider", "AccessibilityNodeInfo", "setLabeledBy", "performAccessibilityAction"],
+          "gaps": ["Live TalkBack audio verification not run in API 35 emulator E2E."],
+          "verdict_notes": "Real virtual-view AccessibilityNodeProvider forwarding nodes, labeledBy relations, and reverse actions over JNI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:658",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:702",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:707",
+            "bindings/forma-uniffi/src/ios_bridge.rs:23"
+          ],
+          "native_api_symbols": ["UIAccessibilityElement", "UIAccessibilityCustomAction", "UIAccessibility.post"],
+          "gaps": ["FormaUIKitHost.swift:702 registers UIAccessibilityCustomAction with a no-op closure `{ _ in false }` (metadata-only, non-executable)."],
+          "verdict_notes": "Real UIAccessibilityElement projection, activate handler (via UniFFI iosSurface.pushSemanticAction), and live-region announcements; custom agent actions are metadata-only no-ops."
+        }
+      }
+    },
+    {
+      "id": "T3-15",
+      "title": "HarmonyOS-PC vs HarmonyOS-Mobile Split & ABI v3 Bridge (g_draw_mutex, B-abort, C++/ArkTS Parity, OhosNativeWindow)",
+      "cross_ref_tags": ["surface_loss_hal_ffi"],
+      "per_platform": {
+        "Windows": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/win32/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on Windows."],
+          "verdict_notes": "Not applicable to Windows."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/linux/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on desktop Linux."],
+          "verdict_notes": "Not applicable to non-OHOS Linux."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/macos/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on macOS."],
+          "verdict_notes": "Not applicable to macOS."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "bindings/forma-ohos-napi/Cargo.toml:45",
+            "bindings/forma-ohos-napi/src/capi.rs:30",
+            "bindings/forma-ohos-napi/src/capi.rs:34",
+            "bindings/forma-ohos-napi/src/capi.rs:36",
+            "bindings/forma-ohos-napi/src/capi.rs:151",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:198",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:201",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:267",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:500",
+            "crates/forma-render/src/gpu_window.rs:384",
+            "crates/forma-render/src/gpu_window.rs:1054",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:1"
+          ],
+          "native_api_symbols": ["FORMA_OHOS_ABI_VERSION", "forma_ohos_abi_handshake", "g_draw_mutex", "OH_NativeWindow_NativeWindowAbortBuffer", "GpuSurfaceSource::OhosNativeWindow", "HarmonyFormFactor::Pc2In1"],
+          "gaps": [
+            "0 real-test CI jobs (platform-matrix.yml harmonyos-pc is hardware-gated-exit2; ubuntu-latest has no OHOS NDK/sysroot).",
+            "25/25 C-ABI v3 Rust<->C++ dlsym parity holds, but C++ exports 14 NAPI JS functions of which EntryAbility.ets calls only 6 (getAxSnapshotV3/getStatus/onComposition/onImeCommitV3/onKey/onTextInput/setDarkMode/setFormFactor unused by EntryAbility.ets).",
+            "forma_ohos_node_content_register loaded (cpp:267) but never called.",
+            "GpuSurfaceSource::OhosNativeWindow missing in gpu_window.rs:surface_target_unsafe (line 1054).",
+            "Single global HostState g_state (cpp:156) blocks multi-window XComponent routing."
+          ],
+          "verdict_notes": "Clean panic=abort Branch B (retired -6, -10 mismatch), strict g_draw_mutex->g_mutex lock order, AbortBuffer on every failure path, and exact 25/25 Rust<->C++ ABI v3 symbol parity; capped at L2 by unprovisioned CI runner and incomplete GPU/hybrid/multi-window host wiring."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "bindings/forma-ohos-napi/Cargo.toml:45",
+            "bindings/forma-ohos-napi/src/capi.rs:34",
+            "bindings/forma-ohos-napi/src/capi.rs:151",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:198",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:201",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:267",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:500",
+            "crates/forma-render/src/gpu_window.rs:384",
+            "crates/forma-render/src/gpu_window.rs:1054"
+          ],
+          "native_api_symbols": ["FORMA_OHOS_ABI_VERSION", "forma_ohos_abi_handshake", "g_draw_mutex", "OH_NativeWindow_NativeWindowAbortBuffer", "GpuSurfaceSource::OhosNativeWindow", "HarmonyFormFactor::Mobile"],
+          "gaps": [
+            "0 real-test CI jobs (platform-matrix.yml harmonyos-mobile is hardware-gated-exit2).",
+            "GpuSurfaceSource::OhosNativeWindow unimplemented in gpu_window.rs:surface_target_unsafe (line 1054).",
+            "forma_ohos_node_content_register loaded (cpp:267) but never called.",
+            "8 of 14 C++ NAPI JS exports are not called by EntryAbility.ets (setAppearance covers setDarkMode/setFormFactor, while IME/A11y v3 exports remain unused)."
+          ],
+          "verdict_notes": "Clean panic=abort Branch B, exact 25/25 C-ABI v3 parity, g_draw_mutex->g_mutex ordering, and AbortBuffer hygiene; capped at L2 by unprovisioned CI runner and missing OhosNativeWindow wgpu swapchain."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/web/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on Web."],
+          "verdict_notes": "Not applicable to Web."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/android/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on Android."],
+          "verdict_notes": "Not applicable to Android."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence_file_lines": ["crates/forma-platform/src/ios/mod.rs:1"],
+          "native_api_symbols": [],
+          "gaps": ["HarmonyOS-specific ABI v3 item; N/A on iOS."],
+          "verdict_notes": "Not applicable to iOS."
+        }
+      }
+    },
+    {
+      "id": "T3-16",
+      "title": "FFI unsafe '// SAFETY:' Hygiene, Panic/Error Boundaries, Android BridgeSlot/4 MiB Cap & iOS Swift 6 @MainActor/UniFFI",
+      "cross_ref_tags": ["surface_loss_hal_ffi"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:6",
+            "crates/forma-platform/src/win32/ffi.rs:429",
+            "crates/forma-platform/src/win32/ffi.rs:4728"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "AssertUnwindSafe"],
+          "gaps": ["100 unsafe blocks inside #[cfg(test)] mod tests (lines >= 8660) omit nearby SAFETY: comments; 0 production unsafe blocks miss SAFETY:."],
+          "verdict_notes": "Single allow(unsafe_code) in win32/ffi.rs, 0 prod unsafe blocks missing SAFETY:, and catch_unwind guards WndProc and COM callbacks."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/ffi.rs:7",
+            "crates/forma-platform/src/linux/ffi.rs:80",
+            "crates/forma-platform/src/linux/wayland/ffi.rs:1",
+            "crates/forma-platform/src/linux/x11/ffi.rs:1",
+            "crates/forma-platform/src/linux/x11/ffi.rs:511"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "dlopen", "dlsym"],
+          "gaps": ["x11/ffi.rs:511 has 1 unsafe block without a SAFETY: comment within 4 preceding lines; wayland/ffi.rs has only 1 unsafe block total."],
+          "verdict_notes": "Tightly isolated unsafe across linux/ffi.rs, wayland/ffi.rs, and x11/ffi.rs with catch_unwind on callbacks and ASan/LSan CI gate."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:6",
+            "crates/forma-platform/src/macos/ffi.rs:2039"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "MainThreadMarker"],
+          "gaps": ["114 unsafe blocks in macos/ffi.rs; 0 missing SAFETY: comments within 4 preceding lines."],
+          "verdict_notes": "Cleanest unsafe hygiene on desktop: 0 missing SAFETY:, MainThreadMarker static enforcement, and catch_unwind on Carbon hotkey C callback."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "bindings/forma-ohos-napi/src/capi.rs:15",
+            "bindings/forma-ohos-napi/Cargo.toml:45",
+            "crates/forma-platform/src/harmonyos/ffi.rs:7",
+            "crates/forma-platform/src/harmonyos/ffi.rs:115",
+            "crates/forma-platform/src/harmonyos/ffi.rs:967"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "OH_NativeWindow_NativeWindowAbortBuffer", "dlopen"],
+          "gaps": [
+            "harmonyos/ffi.rs:115 has 1 unsafe block without SAFETY: within 4 lines (comment is 5 lines up).",
+            "forma-ohos-napi intentionally uses panic=abort (no catch_unwind) per Wave 43 Branch B 2.5 MB .so budget; transitive dep panic terminates process cleanly rather than UB unwind."
+          ],
+          "verdict_notes": "17/17 unsafe blocks in capi.rs have SAFETY: comments, clippy unwrap/expect/panic denied; capped at L2 by unverified OHOS target runtime in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "bindings/forma-ohos-napi/src/capi.rs:15",
+            "bindings/forma-ohos-napi/Cargo.toml:45",
+            "crates/forma-platform/src/harmonyos/ffi.rs:7",
+            "crates/forma-platform/src/harmonyos/ffi.rs:967"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "OH_NativeWindow_NativeWindowAbortBuffer", "dlopen"],
+          "gaps": ["Same panic=abort Branch B trade-off and unprovisioned OHOS target CI runner as HarmonyOS-PC."],
+          "verdict_notes": "Strict pointer/len/UTF-8 validation in capi.rs with 0 missing SAFETY: comments; unverified on device in CI."
+        },
+        "Web": {
+          "level": "L3",
+          "evidence_file_lines": ["crates/forma-platform/src/lib.rs:7", "crates/forma-platform/src/web/mod.rs:1"],
+          "native_api_symbols": ["wasm_bindgen", "js_sys::Reflect"],
+          "gaps": ["No custom unsafe code; relies on wasm-bindgen/web-sys bindings."],
+          "verdict_notes": "100% safe Rust (zero allow(unsafe_code) in web module), verified across 3 Chrome CDP e2e-browser CI jobs."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/ffi.rs:6",
+            "crates/forma-platform/src/common/stub.rs:8",
+            "crates/forma-platform/src/android/lifecycle.rs:459",
+            "examples/android-e2e/src/lib.rs:7",
+            "examples/android-e2e/src/host.rs:183",
+            "examples/android-e2e/src/host.rs:241",
+            "examples/android-e2e/src/host.rs:562",
+            "examples/android-e2e/src/host.rs:1606"
+          ],
+          "native_api_symbols": ["std::panic::catch_unwind", "BridgeSlot", "GetStringChars", "MAX_CLIPBOARD_BYTES"],
+          "gaps": [
+            "examples/android-e2e/src/host.rs has 24 production unsafe blocks (e.g. lines 183, 193, 205, 241-243, 257-260, 346, 364-376) lacking '// SAFETY:' comments within 6 preceding lines.",
+            "MAX_CLIPBOARD_JNI_UTF16_LEN == MAX_CLIPBOARD_BYTES (4 MiB UTF-16 units) permits temporary ~12 MiB UTF-8 allocation for BMP CJK strings before byte-cap rejection."
+          ],
+          "verdict_notes": "android/ffi.rs has 0 missing SAFETY: comments and BridgeSlot wraps optional Arc<dyn AndroidClipboardBridge> safely; every JNI entrypoint uses catch_jni/catch_unwind, but host.rs lacks SAFETY: discipline on 24 prod blocks."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/ffi.rs:6",
+            "bindings/forma-uniffi/src/ios_bridge.rs:106",
+            "bindings/forma-uniffi/src/session.rs:1310",
+            "examples/forma-ios-host/Package.swift:1",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:10",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:10"
+          ],
+          "native_api_symbols": ["swift-tools-version: 6.0", "@MainActor", "Sendable", "std::panic::catch_unwind", "std::sync::mpsc::SyncSender"],
+          "gaps": ["check-ios-rquickjs.sh is compile/bindgen only; uniffi 0.33.0 is MPL-2.0 isolated in standalone bindings/forma-uniffi."],
+          "verdict_notes": "ios/ffi.rs has 0/29 missing SAFETY: comments; Swift 6.0 strict concurrency (@MainActor + Sendable) and UniFFI worker-thread isolation of !Send IosSurface prevent raw pointer crossing."
+        }
+      }
     }
   ]
 }

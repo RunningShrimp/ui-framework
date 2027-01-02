@@ -32,8 +32,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush,
-    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea,
+    DwmFlush, DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, ClientToScreen, CombineRgn, CreateRectRgn,
@@ -52,8 +52,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     WriteFile,
 };
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT,
-    FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
+    STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -99,10 +100,9 @@ use windows_sys::Win32::UI::Accessibility::{
     UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
-    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_NOCHANGEDIR, OPENFILENAMEW,
+    CDERR_DIALOGFAILURE, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME, FNERR_SUBCLASSFAILURE,
 };
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -115,32 +115,35 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
-    DROPFILES, DragQueryFileW, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, HDROP,
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, Shell_NotifyIconW,
+    DROPFILES, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, HDROP, NIF_ICON, NIF_INFO,
+    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
-    GetClientRect, GetCursorPos, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindow, IsZoomed, LoadCursorW,
-    LoadIconW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_SETANIMATION,
-    SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetMenu, SetParent, SetWindowPos,
+    ACCEL, AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateAcceleratorTableW,
+    CreateIconFromResourceEx, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyAcceleratorTable, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    DrawMenuBar, FALT, FCONTROL, FSHIFT, FVIRTKEY, GetClientRect, GetCursorPos, HACCEL, HICON,
+    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadIconW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, NCCALCSIZE_PARAMS,
+    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetMenu, SetParent, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateAcceleratorW, TranslateMessage, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -149,22 +152,36 @@ use crate::win32::decode::{
     FNERR_BUFFERTOOSMALL_CODE, FNERR_INVALIDFILENAME_CODE, FNERR_SUBCLASSFAILURE_CODE,
     MAX_AX_ACTION_QUEUE, MAX_ENV_EVENT_QUEUE, MAX_UIA_VALUE_UNITS, SPI_SETANIMATION_CODE,
     SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, TOGGLE_STATE_INDETERMINATE,
-    TOGGLE_STATE_OFF, TOGGLE_STATE_ON, TsfCompositionTracker, TsfImeTransition,
+    TOGGLE_STATE_OFF, TOGGLE_STATE_ON, TrayIconFormat, TsfCompositionTracker, TsfImeTransition,
     UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID, UIA_TOGGLE_PATTERN_ID,
     UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind, Utf16CharDecoder,
-    Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32UiaRelationKind,
-    build_win32_toast_xml, classify_imm_buffer_bytes, classify_setting_change,
-    classify_uia_pattern_id, decode_apps_use_light_theme, decode_bounded_utf16_z,
-    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
-    dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
-    map_open_file_dialog_result, map_save_dialog_show_hresult, push_bounded_fifo,
-    resolve_ime_cursor_rect, resolve_tray_callback, setting_change_events, signed_hiword,
-    signed_loword, take_ime_end_should_cancel, uia_control_type_id,
-    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states, uia_relation_targets,
-    uia_toggle_state_from_ax_states,
+    WIN32_E_FAIL, WIN32_E_INVALIDARG, WIN32_FALT, WIN32_FCONTROL, WIN32_FSHIFT, WIN32_FVIRTKEY,
+    WIN32_MENU_BAR_CMD_MAX, WIN32_RPC_E_CHANGED_MODE, WIN32_S_FALSE, WIN32_S_OK, Win32AccelEntry,
+    Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32TrayMenuItem,
+    Win32UiaProbeResult, Win32UiaRelationKind, WmCommandSource, build_open_dialog_filter_specs,
+    build_win32_toast_xml, check_dwm_hresult, classify_imm_buffer_bytes, classify_setting_change,
+    classify_uia_pattern_id, compute_tsf_acp_from_point_logical, compute_tsf_text_ext_logical,
+    decode_apps_use_light_theme, decode_bounded_utf16_z, decode_win32_modifiers,
+    decode_win32_pointer_button, decode_wm_command, dwm_backdrop_margins, dwm_backdrop_value,
+    format_menu_label, ime_caret_point, logical_to_physical, map_file_dialog_show_hresult,
+    physical_to_logical, push_bounded_fifo, replace_retained_sink_slot, resolve_ime_cursor_rect,
+    resolve_tray_callback, scale_from_dpi, setting_change_events, should_balance_com_init,
+    should_reinsert_tray_accel, should_ro_uninitialize, signed_hiword, signed_loword,
+    take_ime_end_should_cancel, uia_control_type_id, uia_is_read_only_from_ax_states,
+    uia_is_selected_from_ax_states, uia_relation_targets, uia_toggle_state_from_ax_states,
+    validate_tray_icon_bytes, validate_win32_hotkey_hwnd,
 };
 
 const _: () = {
+    assert!(WIN32_S_OK == S_OK);
+    assert!(WIN32_S_FALSE == S_FALSE);
+    assert!(WIN32_RPC_E_CHANGED_MODE == RPC_E_CHANGED_MODE);
+    assert!(WIN32_E_INVALIDARG == E_INVALIDARG);
+    assert!(WIN32_E_FAIL == E_FAIL);
+    assert!(WIN32_FVIRTKEY == FVIRTKEY);
+    assert!(WIN32_FSHIFT == FSHIFT);
+    assert!(WIN32_FCONTROL == FCONTROL);
+    assert!(WIN32_FALT == FALT);
     assert!(dwm_backdrop_value(NativeBackdrop::None) == DWMSBT_NONE);
     assert!(dwm_backdrop_value(NativeBackdrop::Mica) == DWMSBT_MAINWINDOW);
     assert!(dwm_backdrop_value(NativeBackdrop::Acrylic) == DWMSBT_TRANSIENTWINDOW);
@@ -1167,6 +1184,7 @@ fn create_uia_provider(hwnd: isize) -> *mut UiaElementProvider {
     new_uia_provider_with_snapshot(snapshot)
 }
 
+// SAFETY: caller transfers one owned COM reference created by `new_uia_provider_with_snapshot`.
 unsafe fn release_uia_provider(provider: *mut UiaElementProvider) {
     // SAFETY: caller transfers one owned COM reference created by new_uia_provider_with_snapshot.
     unsafe {
@@ -1185,9 +1203,11 @@ impl UiaProviderGuard {
 impl Drop for UiaProviderGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: UiaProviderGuard owns the initial refcount=1 allocation exclusively.
+            // SAFETY: UiaProviderGuard owns the initial refcount=1 allocation exclusively;
+            // release through COM vtable slot 2 (`IUnknown::Release`).
             unsafe {
-                release_uia_provider(self.0);
+                let vtbl = &*(*self.0).lp_vtbl;
+                let _ = (vtbl.release)(self.0.cast());
             }
             self.0 = null_mut();
         }
@@ -1462,6 +1482,163 @@ unsafe extern "system" fn uia_get_host_raw_element_provider(
         }
         // SAFETY: hwnd is non-zero and cleared on WM_DESTROY/destroy; p_ret_val was checked non-null.
         unsafe { UiaHostProviderFromHwnd(hwnd as HWND, p_ret_val) }
+    })
+}
+
+/// Live UIA `IRawElementProviderSimple` + `IInvokeProvider::Invoke` probe for `live_ax_attach_e2e`.
+pub(crate) fn probe_uia_simple_and_invoke(hwnd: isize) -> Result<Win32UiaProbeResult, FormaError> {
+    use windows_sys::Win32::Foundation::SysStringLen;
+    use windows_sys::Win32::System::Variant::VariantClear;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    // SAFETY: `hwnd` is a live window owned by the caller on the UI thread.
+    let wm_token =
+        unsafe { SendMessageW(hwnd as HWND, WM_GETOBJECT, 0, UiaRootObjectId as LPARAM) };
+    let guard = UiaProviderGuard(create_uia_provider(hwnd));
+    let raw = guard.as_ptr();
+
+    let mut simple_ptr: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `raw` is a live `UiaElementProvider` owned by `guard`; dispatch through slot 0 (`QueryInterface`) of `IRawElementProviderSimpleVtbl`.
+    let qi_hr = unsafe {
+        let vtbl = &*(*guard.0).lp_vtbl;
+        (vtbl.query_interface)(raw, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE, &mut simple_ptr)
+    };
+    if qi_hr < 0 || simple_ptr.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("QueryInterface(IRawElementProviderSimple) failed (hr=0x{qi_hr:08x})"),
+        });
+    }
+    let simple_guard =
+        ComPtr::from_raw(simple_ptr).ok_or_else(|| FormaError::InvalidOperation {
+            reason: "QueryInterface(IRawElementProviderSimple) returned null".to_owned(),
+        })?;
+    // SAFETY: `simple_guard.raw` was returned by `QueryInterface(IID_IRAW_ELEMENT_PROVIDER_SIMPLE)` so its first field is `*const IRawElementProviderSimpleVtbl`.
+    let simple_vtbl = unsafe {
+        &**(simple_guard
+            .raw
+            .cast::<*const IRawElementProviderSimpleVtbl>())
+    };
+
+    let mut name = String::new();
+    let mut name_var = empty_variant();
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `name_var` is cleared below.
+    let name_hr = unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_NamePropertyId, &mut name_var)
+    };
+    if name_hr >= 0 {
+        // SAFETY: `name_var` initialized by `GetPropertyValue`; check `vt` before reading `bstrVal`.
+        unsafe {
+            if name_var.Anonymous.Anonymous.vt == VT_BSTR {
+                let bstr = name_var.Anonymous.Anonymous.Anonymous.bstrVal;
+                if !bstr.is_null() {
+                    let len = SysStringLen(bstr) as usize;
+                    let slice = core::slice::from_raw_parts(bstr, len);
+                    name = String::from_utf16_lossy(slice);
+                }
+            }
+            let _ = VariantClear(&mut name_var);
+        }
+    }
+
+    let mut control_type_id = 0i32;
+    let mut ct_var = empty_variant();
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `ct_var` is cleared below.
+    if unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_ControlTypePropertyId, &mut ct_var)
+    } >= 0
+    {
+        // SAFETY: `vt == VT_I4` checked before reading `lVal`.
+        unsafe {
+            if ct_var.Anonymous.Anonymous.vt == VT_I4 {
+                control_type_id = ct_var.Anonymous.Anonymous.Anonymous.lVal;
+            }
+            let _ = VariantClear(&mut ct_var);
+        }
+    }
+
+    let mut is_enabled = false;
+    let mut en_var = empty_variant();
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `en_var` is cleared below.
+    if unsafe {
+        (simple_vtbl.get_property_value)(simple_guard.raw, UIA_IsEnabledPropertyId, &mut en_var)
+    } >= 0
+    {
+        // SAFETY: `vt == VT_BOOL` checked before reading `boolVal`.
+        unsafe {
+            if en_var.Anonymous.Anonymous.vt == VT_BOOL {
+                is_enabled = en_var.Anonymous.Anonymous.Anonymous.boolVal == VARIANT_TRUE;
+            }
+            let _ = VariantClear(&mut en_var);
+        }
+    }
+
+    let mut has_keyboard_focus = false;
+    let mut foc_var = empty_variant();
+    // SAFETY: `simple_vtbl.get_property_value` is slot 5 of `IRawElementProviderSimpleVtbl`; `foc_var` is cleared below.
+    if unsafe {
+        (simple_vtbl.get_property_value)(
+            simple_guard.raw,
+            UIA_HasKeyboardFocusPropertyId,
+            &mut foc_var,
+        )
+    } >= 0
+    {
+        // SAFETY: `vt == VT_BOOL` checked before reading `boolVal`.
+        unsafe {
+            if foc_var.Anonymous.Anonymous.vt == VT_BOOL {
+                has_keyboard_focus = foc_var.Anonymous.Anonymous.Anonymous.boolVal == VARIANT_TRUE;
+            }
+            let _ = VariantClear(&mut foc_var);
+        }
+    }
+
+    let mut pattern_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `simple_vtbl.get_pattern_provider` is slot 4 of `IRawElementProviderSimpleVtbl`.
+    let pat_hr = unsafe {
+        (simple_vtbl.get_pattern_provider)(simple_guard.raw, UIA_InvokePatternId, &mut pattern_raw)
+    };
+    if pat_hr < 0 || pattern_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("GetPatternProvider(UIA_InvokePatternId) failed (hr=0x{pat_hr:08x})"),
+        });
+    }
+    let pattern_guard =
+        ComPtr::from_raw(pattern_raw).ok_or_else(|| FormaError::InvalidOperation {
+            reason: "GetPatternProvider(UIA_InvokePatternId) returned null".to_owned(),
+        })?;
+    let mut invoke_raw: *mut core::ffi::c_void = null_mut();
+    let iid_invoke = IID_IINVOKE_PROVIDER;
+    // SAFETY: `pattern_guard.raw` is a live COM object whose first slot is `IUnknownVtbl::QueryInterface`.
+    let inv_qi_hr = unsafe {
+        let unk_vtbl = &**(pattern_guard.raw.cast::<*const IUnknownVtbl>());
+        (unk_vtbl.query_interface)(
+            pattern_guard.raw,
+            (&raw const iid_invoke).cast(),
+            &mut invoke_raw,
+        )
+    };
+    if inv_qi_hr < 0 || invoke_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("QueryInterface(IInvokeProvider) failed (hr=0x{inv_qi_hr:08x})"),
+        });
+    }
+    let invoke_guard =
+        ComPtr::from_raw(invoke_raw).ok_or_else(|| FormaError::InvalidOperation {
+            reason: "QueryInterface(IInvokeProvider) returned null".to_owned(),
+        })?;
+    // SAFETY: `invoke_guard.raw` was returned by `QueryInterface(IID_IINVOKE_PROVIDER)` so slot 3 is `IInvokeProvider::Invoke`.
+    let invoke_hr = unsafe {
+        let invoke_vtbl = &**(invoke_guard.raw.cast::<*const IInvokeProviderVtbl>());
+        (invoke_vtbl.invoke)(invoke_guard.raw)
+    };
+
+    Ok(Win32UiaProbeResult {
+        wm_getobject_nonzero: wm_token != 0,
+        name,
+        control_type_id,
+        is_enabled,
+        has_keyboard_focus,
+        invoke_hr,
     })
 }
 
@@ -1772,6 +1949,36 @@ impl Drop for OleInitGuard {
     }
 }
 
+/// Scoped COM apartment guard calling `CoUninitialize` strictly on `S_OK`/`S_FALSE` (never `RPC_E_CHANGED_MODE`).
+struct CoInitGuard {
+    should_uninit: bool,
+}
+
+impl CoInitGuard {
+    fn new_sta() -> Result<Self, FormaError> {
+        // SAFETY: initializes STA COM apartment on the calling thread; `CoUninitialize` is gated
+        // by `should_balance_com_init(hr)` so `RPC_E_CHANGED_MODE` never uninitializes another owner.
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr == RPC_E_CHANGED_MODE || should_balance_com_init(hr) {
+            return Ok(Self {
+                should_uninit: should_balance_com_init(hr),
+            });
+        }
+        Err(FormaError::InvalidOperation {
+            reason: format!("CoInitializeEx(COINIT_APARTMENTTHREADED) failed (hr=0x{hr:08x})"),
+        })
+    }
+}
+
+impl Drop for CoInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matched with a prior `CoInitializeEx` returning `S_OK` or `S_FALSE`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 struct StgMediumGuard(STGMEDIUM);
 
 impl Drop for StgMediumGuard {
@@ -1968,6 +2175,7 @@ fn read_hdrop_uris(handle: *mut core::ffi::c_void) -> Vec<String> {
     }
 }
 
+// SAFETY: caller passes a valid COM `IDataObject*` (or null, which returns `None`).
 unsafe fn query_data_object_hglobal(
     data_obj: *mut IDataObjectRaw,
     cf: u16,
@@ -2269,14 +2477,61 @@ struct WindowChromeCache {
     interactive_rects: Vec<forma_kernel::Rect>,
 }
 
+/// Owned custom `HICON` created via `CreateIconFromResourceEx` (never wraps stock `IDI_*` icons).
+struct OwnedIconHandle(HICON);
+
+impl Drop for OwnedIconHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a custom icon handle returned by `CreateIconFromResourceEx`.
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Owned Win32 `HACCEL` table freed via `DestroyAcceleratorTable`.
+struct AccelTableHandle(HACCEL);
+
+impl Drop for AccelTableHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateAcceleratorTableW` and is owned solely here.
+            unsafe {
+                let _ = DestroyAcceleratorTable(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
 thread_local! {
     // Isolated from `UI` RefCell so SetWindowPos(SWP_FRAMECHANGED) re-entering WM_NCCALCSIZE never panics.
     static CHROME_STATE: RefCell<BTreeMap<isize, WindowChromeCache>> = const { RefCell::new(BTreeMap::new()) };
     static HOTKEY_EVENTS: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
     // Isolated from `UI` RefCell so TrackPopupMenuEx's modal loop never causes RefCell re-entrancy panic.
-    static TRAY_MENUS: RefCell<BTreeMap<(isize, u32), Vec<(u32, String)>>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_MENUS: RefCell<BTreeMap<(isize, u32), Vec<Win32TrayMenuItem>>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_ICONS: RefCell<BTreeMap<(isize, u32), OwnedIconHandle>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_ACCELS: RefCell<BTreeMap<(isize, u32), AccelTableHandle>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_ACCEL_GENS: RefCell<BTreeMap<(isize, u32), u64>> = const { RefCell::new(BTreeMap::new()) };
+    static NEXT_TRAY_ACCEL_GEN: Cell<u64> = const { Cell::new(1) };
     static TRAY_VERSIONS: RefCell<BTreeMap<(isize, u32), bool>> = const { RefCell::new(BTreeMap::new()) };
     static TRAY_EVENTS: RefCell<VecDeque<Win32TrayEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn bump_tray_accel_gen(key: (isize, u32)) {
+    let next_gen = NEXT_TRAY_ACCEL_GEN.with(|c| {
+        let next = c.get().wrapping_add(1).max(1);
+        c.set(next);
+        next
+    });
+    TRAY_ACCEL_GENS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.insert(key, next_gen);
+        }
+    });
 }
 
 const WM_FORMA_TRAY: u32 = WM_APP + 0x41;
@@ -2285,6 +2540,7 @@ const WM_FORMA_TRAY: u32 = WM_APP + 0x41;
 // Minimal RAII COM helpers (`IUnknown::Release` reuses Wave 44 `IUnknownVtbl` + `ComPtr`)
 // ---------------------------------------------------------------------------
 
+// SAFETY: caller transfers one owned COM interface reference whose first vtable slot is `IUnknownVtbl` (null ignored).
 unsafe fn release_com_raw(ptr: *mut core::ffi::c_void) {
     if ptr.is_null() {
         return;
@@ -2321,9 +2577,110 @@ impl Drop for CoTaskMemGuard {
 // IFileSaveDialog COM bridge (replaces `GetSaveFileNameW`)
 // ---------------------------------------------------------------------------
 
+const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c_5a9c_e88a_4dde_a5a1_60f8_2a20_aef7);
+const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xd57c_7288_d4ad_4768_be02_9d96_9532_d960);
 const CLSID_FILE_SAVE_DIALOG: GUID = GUID::from_u128(0xc0b4_e2f3_ba21_4773_8dba_335e_c946_eb8b);
 const IID_IFILE_SAVE_DIALOG: GUID = GUID::from_u128(0x84bc_cd23_5fde_4cdb_aea4_af64_b83d_78ab);
 const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x4382_6d1e_e718_42ee_bc55_a1e2_61c3_7bfe);
+
+/// `IFileOpenDialog` COM vtable (`IFileDialog` slots 0..=26 + `GetResults`/`GetSelectedItems` 27..=28).
+#[repr(C)]
+struct IFileOpenDialogVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    show: unsafe extern "system" fn(*mut core::ffi::c_void, HWND) -> HRESULT,
+    set_file_types:
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const ComdlgFilterSpec) -> HRESULT,
+    set_file_type_index: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    get_file_type_index: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    advise: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT,
+    unadvise: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    set_options: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    get_options: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    set_default_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    set_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    get_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_current_selection:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    set_file_name: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    get_file_name: unsafe extern "system" fn(*mut core::ffi::c_void, *mut PWSTR) -> HRESULT,
+    set_title: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    set_ok_button_label: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    set_file_name_label: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    get_result:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    add_place:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, i32) -> HRESULT,
+    set_default_extension: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    close: unsafe extern "system" fn(*mut core::ffi::c_void, HRESULT) -> HRESULT,
+    set_client_guid: unsafe extern "system" fn(*mut core::ffi::c_void, *const GUID) -> HRESULT,
+    clear_client_data: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+    set_filter:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    get_results:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_selected_items:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+/// `IShellItemArray` COM vtable (`IUnknown` slots 0..=2 + slots 3..=9).
+#[repr(C)]
+struct IShellItemArrayVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    bind_to_handler: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *const GUID,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_property_store: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_property_description_list: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_attributes:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32, u32, *mut u32) -> HRESULT,
+    get_count: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    get_item_at: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    enum_items:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+const _: () = {
+    let ptr_sz = core::mem::size_of::<*const core::ffi::c_void>();
+    assert!(core::mem::size_of::<IFileOpenDialogVtbl>() == 29 * ptr_sz);
+    assert!(core::mem::size_of::<IShellItemArrayVtbl>() == 10 * ptr_sz);
+};
 
 #[repr(C)]
 struct IFileSaveDialogVtbl {
@@ -2427,6 +2784,7 @@ const IID_IXML_DOCUMENT_IO: GUID = GUID::from_u128(0x6cd0_e74e_ee65_4489_9ebf_ca
 
 type HString = *mut core::ffi::c_void;
 type RoInitializeFn = unsafe extern "system" fn(i32) -> HRESULT;
+type RoUninitializeFn = unsafe extern "system" fn();
 type RoGetActivationFactoryFn =
     unsafe extern "system" fn(HString, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
 type RoActivateInstanceFn =
@@ -2436,6 +2794,7 @@ type WindowsDeleteStringFn = unsafe extern "system" fn(HString) -> HRESULT;
 
 struct CombaseFns {
     ro_initialize: RoInitializeFn,
+    ro_uninitialize: RoUninitializeFn,
     ro_get_activation_factory: RoGetActivationFactoryFn,
     ro_activate_instance: RoActivateInstanceFn,
     windows_create_string: WindowsCreateStringFn,
@@ -2457,6 +2816,11 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
             // SAFETY: `module` is live and all symbol names are static NUL-terminated ASCII strings.
             unsafe {
                 let Some(ro_init) = GetProcAddress(module, c"RoInitialize".as_ptr().cast()) else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(ro_uninit) = GetProcAddress(module, c"RoUninitialize".as_ptr().cast())
+                else {
                     let _ = FreeLibrary(module);
                     return None;
                 };
@@ -2487,6 +2851,7 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
                 // Keep `combase.dll` loaded for process lifetime so function pointers stay valid.
                 Some(CombaseFns {
                     ro_initialize: core::mem::transmute::<_, RoInitializeFn>(ro_init),
+                    ro_uninitialize: core::mem::transmute::<_, RoUninitializeFn>(ro_uninit),
                     ro_get_activation_factory: core::mem::transmute::<_, RoGetActivationFactoryFn>(
                         ro_factory,
                     ),
@@ -2503,6 +2868,30 @@ fn ensure_combase() -> Option<&'static CombaseFns> {
             }
         })
         .as_ref()
+}
+
+struct RoInitGuard {
+    active: bool,
+    uninit_fn: RoUninitializeFn,
+}
+
+impl RoInitGuard {
+    fn new(active: bool, uninit_fn: RoUninitializeFn) -> Self {
+        Self { active, uninit_fn }
+    }
+}
+
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: `self.active` is true iff `RoInitialize(0)` returned `S_OK` or
+            // `S_FALSE` on this thread; `self.uninit_fn` resides in permanently loaded
+            // `combase.dll`, and LIFO drop order releases all COM/HSTRING locals declared
+            // after `_ro_guard` before `RoUninitialize` runs.
+            unsafe { (self.uninit_fn)() };
+            self.active = false;
+        }
+    }
 }
 
 struct HStringGuard {
@@ -2666,6 +3055,8 @@ pub(crate) fn send_toast_notification(
             reason: format!("RoInitialize failed (hr=0x{:08x})", init_hr as u32),
         });
     }
+    // Declared before all HStringGuard/ComPtr locals so LIFO drop releases them before RoUninitialize.
+    let _ro_guard = RoInitGuard::new(should_ro_uninitialize(init_hr), fns.ro_uninitialize);
 
     let xml_cls = HStringGuard::new(fns, "Windows.Data.Xml.Dom.XmlDocument")?;
     let mut xml_doc_raw: *mut core::ffi::c_void = null_mut();
@@ -2828,6 +3219,7 @@ const IID_ITEXT_STORE_ACP: GUID = GUID::from_u128(0x2888_8fe3_c2a0_483a_a3ea_8cb
 const TF_POPF_ALL: u32 = 1;
 const TF_INVALID_COOKIE: u32 = 0xFFFF_FFFF;
 const TS_E_NOLOCK: HRESULT = 0x8004_0201u32 as i32;
+const TS_E_NOLAYOUT: HRESULT = 0x8004_0206u32 as i32;
 const TS_E_SYNCHRONOUS: HRESULT = 0x8004_0208u32 as i32;
 const TS_LF_SYNC: u32 = 0x1;
 const TS_LF_READ: u32 = 0x2;
@@ -3204,6 +3596,7 @@ static COMP_SINK_VTBL: ITfContextOwnerCompositionSinkVtbl = ITfContextOwnerCompo
 };
 
 /// Adjust a secondary `ITfContextOwnerCompositionSink*` back to the primary `FormaTextStore*`.
+// SAFETY: caller guarantees `this` points to the `lp_comp_sink_vtbl` field of a live `FormaTextStore`.
 unsafe fn text_store_from_comp_sink(this: *mut core::ffi::c_void) -> *mut FormaTextStore {
     let offset = core::mem::offset_of!(FormaTextStore, lp_comp_sink_vtbl);
     // SAFETY: caller guarantees `this` points to the `lp_comp_sink_vtbl` field of a live `FormaTextStore`.
@@ -3387,6 +3780,8 @@ unsafe extern "system" fn comp_sink_on_end(
     })
 }
 
+type IUnknownAddRefFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+
 unsafe extern "system" fn ts_advise_sink(
     this: *mut core::ffi::c_void,
     _riid: *const GUID,
@@ -3397,18 +3792,41 @@ unsafe extern "system" fn ts_advise_sink(
         return E_INVALIDARG;
     }
     com_catch_hresult(|| {
-        // SAFETY: `this` is a live `FormaTextStore*`.
+        // SAFETY: `this` is checked non-null and points to a live `FormaTextStore*`.
         let store = unsafe { &*this.cast::<FormaTextStore>() };
-        release_retained_sink(store);
-        // SAFETY: retain caller-provided `ITextStoreACPSink` via COM `AddRef`.
-        unsafe {
-            let vtbl = *(punk.cast::<*const IUnknownVtbl>());
-            let _ = ((*vtbl).add_ref)(punk);
+        let vtbl_slot = punk.cast::<*const IUnknownVtbl>();
+        if !vtbl_slot.is_aligned() {
+            return E_INVALIDARG;
         }
-        if let Ok(mut slot) = store.sink.try_borrow_mut() {
-            *slot = Some(punk);
+        // SAFETY: `punk` is non-null and `vtbl_slot` is pointer-aligned; reads the vtable
+        // pointer before borrowing `store.sink` or releasing any retained sink.
+        let vtbl = unsafe { *vtbl_slot };
+        let add_ref_opt: Option<IUnknownAddRefFn> = if vtbl.is_null() || !vtbl.is_aligned() {
+            None
+        } else {
+            // SAFETY: `vtbl` is non-null and aligned to `IUnknownVtbl`; reading slot 1 as
+            // `Option<IUnknownAddRefFn>` avoids UB if a corrupt C vtable contains null.
+            unsafe {
+                (&raw const (*vtbl).add_ref)
+                    .cast::<Option<IUnknownAddRefFn>>()
+                    .read()
+            }
+        };
+        let add_ref_cb = add_ref_opt.map(|add_ref_fn| {
+            move |raw: *mut core::ffi::c_void| {
+                // SAFETY: `add_ref_fn` was read non-null from `punk`'s `IUnknownVtbl`; `raw` is
+                // the exact validated `punk` pointer passed to `replace_retained_sink_slot`.
+                let _ = unsafe { add_ref_fn(raw) };
+            }
+        });
+        match replace_retained_sink_slot(&store.sink, punk, add_ref_cb, |prev| {
+            // SAFETY: `prev` is an owned `ITextStoreACPSink` reference previously retained by
+            // `ts_advise_sink`; `store.sink`'s `RefCell` borrow has already been dropped.
+            unsafe { release_com_raw(prev) };
+        }) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
         }
-        S_OK
     })
 }
 
@@ -3915,27 +4333,53 @@ unsafe extern "system" fn ts_get_active_view(
 }
 
 unsafe extern "system" fn ts_get_acp_from_point(
-    _this: *mut core::ffi::c_void,
+    this: *mut core::ffi::c_void,
     _vc_view: u32,
-    _pt: *const POINT,
+    pt: *const POINT,
     _flags: u32,
     pacp: *mut i32,
 ) -> HRESULT {
-    if pacp.is_null() {
+    if this.is_null() || pt.is_null() || pacp.is_null() {
         return E_POINTER;
     }
-    // SAFETY: `pacp` checked non-null.
-    unsafe {
-        *pacp = 0;
-    }
-    S_OK
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let Some(rect) = resolve_ime_cursor_rect_for_window(store.hwnd) else {
+            return TS_E_NOLAYOUT;
+        };
+        let hwnd = store.hwnd as HWND;
+        // SAFETY: `pt` checked non-null above.
+        let mut client_pt = unsafe { *pt };
+        // SAFETY: converts incoming screen-space `POINT` to client coordinates on `hwnd`.
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut client_pt);
+        }
+        // SAFETY: queries DPI for the live owner HWND.
+        let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+        let lx = physical_to_logical(client_pt.x, dpi);
+        let ly = physical_to_logical(client_pt.y, dpi);
+        let len_units = store.tracker.try_borrow().map_or(0, |t| t.len_units());
+        let Some(acp) = compute_tsf_acp_from_point_logical(rect, lx, ly, len_units) else {
+            return TS_E_NOLAYOUT;
+        };
+        // SAFETY: `pacp` checked non-null above.
+        unsafe {
+            *pacp = acp;
+        }
+        S_OK
+    })
 }
 
 unsafe extern "system" fn ts_get_text_ext(
     this: *mut core::ffi::c_void,
     _vc_view: u32,
-    _acp_start: i32,
-    _acp_end: i32,
+    acp_start: i32,
+    acp_end: i32,
     prc: *mut RECT,
     pf_clipped: *mut BOOL,
 ) -> HRESULT {
@@ -3948,23 +4392,32 @@ unsafe extern "system" fn ts_get_text_ext(
         if !store.lock_held.get() {
             return TS_E_NOLOCK;
         }
+        let Some(rect) = resolve_ime_cursor_rect_for_window(store.hwnd) else {
+            return TS_E_NOLAYOUT;
+        };
+        let len_units = store.tracker.try_borrow().map_or(0, |t| t.len_units());
+        let Some((left, top, right, bottom)) =
+            compute_tsf_text_ext_logical(rect, acp_start, acp_end, len_units)
+        else {
+            return TS_E_NOLAYOUT;
+        };
         let hwnd = store.hwnd as HWND;
         // SAFETY: queries DPI for the live owner HWND.
         let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
         let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
-        let (x, y, h) = if let Some(rect) = ime_cursor_rect_for_window(store.hwnd) {
-            (
-                logical_to_physical(rect.x.max(0.0) as u32, dpi) as i32,
-                logical_to_physical(rect.y.max(0.0) as u32, dpi) as i32,
-                logical_to_physical(rect.height.max(1.0) as u32, dpi) as i32,
-            )
-        } else {
-            (0, 0, 20)
+        let scale = f64::from(scale_from_dpi(dpi));
+        let to_px = |v: f32| {
+            (f64::from(v) * scale)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
         };
-        let mut pt_tl = POINT { x, y };
+        let mut pt_tl = POINT {
+            x: to_px(left),
+            y: to_px(top),
+        };
         let mut pt_br = POINT {
-            x: x.saturating_add(1),
-            y: y.saturating_add(h),
+            x: to_px(right),
+            y: to_px(bottom),
         };
         // SAFETY: valid stack points converted to screen coordinates for candidate window placement.
         unsafe {
@@ -4431,7 +4884,7 @@ pub(crate) fn save_file_dialog(
     hwnd: isize,
     spec: &crate::shell::SaveFileDialogSpec,
 ) -> Result<Option<String>, FormaError> {
-    let _ = OleInitGuard::ensure_on_thread();
+    let _co_init = CoInitGuard::new_sta()?;
     let mut dialog_raw: *mut core::ffi::c_void = null_mut();
     // SAFETY: instantiates COM `FileSaveDialog` implementing `IFileSaveDialogVtbl`.
     let hr = unsafe {
@@ -4524,7 +4977,7 @@ pub(crate) fn save_file_dialog(
 
     // SAFETY: displays modal Save dialog owned by `hwnd` (or 0 for unowned).
     let show_hr = unsafe { (vtbl.show)(dialog.raw, hwnd as HWND) };
-    if !map_save_dialog_show_hresult(show_hr)? {
+    if !map_file_dialog_show_hresult("IFileSaveDialog", show_hr)? {
         return Ok(None);
     }
 
@@ -4544,11 +4997,16 @@ pub(crate) fn save_file_dialog(
             reason: "IFileSaveDialog::GetResult returned null".to_owned(),
         });
     };
+    let path = shell_item_display_path(&result_item)?;
+    Ok((!path.is_empty()).then_some(path))
+}
+
+fn shell_item_display_path(item: &ComPtr) -> Result<String, FormaError> {
     let mut psz_path: PWSTR = null_mut();
-    // SAFETY: `result_item` implements `IShellItemVtbl`; `psz_path` freed by `CoTaskMemGuard`.
+    // SAFETY: `item` implements `IShellItemVtbl`; `psz_path` freed by `CoTaskMemGuard`.
     let name_hr = unsafe {
-        let item_vtbl = &**(result_item.raw.cast::<*const IShellItemVtbl>());
-        (item_vtbl.get_display_name)(result_item.raw, SIGDN_FILESYSPATH, &mut psz_path)
+        let item_vtbl = &**(item.raw.cast::<*const IShellItemVtbl>());
+        (item_vtbl.get_display_name)(item.raw, SIGDN_FILESYSPATH, &mut psz_path)
     };
     if name_hr < 0 || psz_path.is_null() {
         return Err(FormaError::InvalidOperation {
@@ -4569,20 +5027,47 @@ pub(crate) fn save_file_dialog(
     }
     // SAFETY: `len` stops before the terminating NUL and is bounded by 32_768.
     let units = unsafe { core::slice::from_raw_parts(psz_path, len) };
-    let path = decode_bounded_utf16_z(units, 32_768);
-    Ok((!path.is_empty()).then_some(path))
+    Ok(decode_bounded_utf16_z(units, 32_768))
 }
 
-pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(), FormaError> {
+pub(crate) fn create_tray_icon(
+    hwnd: isize,
+    uid: u32,
+    tooltip: &str,
+    icon_bytes: Option<&[u8]>,
+) -> Result<(), FormaError> {
+    let custom_icon = icon_bytes.and_then(|bytes| match validate_tray_icon_bytes(bytes)? {
+        TrayIconFormat::Png => {
+            let len_u32 = u32::try_from(bytes.len()).ok()?;
+            // SAFETY: `bytes` is validated PNG data (<= 1 MiB); `CreateIconFromResourceEx` reads
+            // `len_u32` bytes and returns NULL on malformed PNG bodies without panicking.
+            let raw = unsafe {
+                CreateIconFromResourceEx(
+                    bytes.as_ptr(),
+                    len_u32,
+                    1,
+                    0x0003_0000,
+                    0,
+                    0,
+                    LR_DEFAULTCOLOR,
+                )
+            };
+            (!raw.is_null()).then_some(OwnedIconHandle(raw))
+        }
+    });
     // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused handles and buffers.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as HWND;
-    nid.uID = uid & 0xFFFF;
+    let masked = uid & 0xFFFF;
+    nid.uID = masked;
     nid.uFlags = NIF_TIP | NIF_MESSAGE | NIF_ICON | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_FORMA_TRAY;
-    // SAFETY: loads shared stock application icon handle (does not require DestroyIcon).
-    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    nid.hIcon = match custom_icon.as_ref() {
+        Some(owned) => owned.0,
+        // SAFETY: loads shared stock application icon handle (must NOT be passed to DestroyIcon).
+        None => unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+    };
     copy_utf16_fixed(&mut nid.szTip, tooltip);
     // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
@@ -4595,24 +5080,94 @@ pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(
     let is_v4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) } != 0;
     TRAY_VERSIONS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
-            map.insert((hwnd, uid & 0xFFFF), is_v4);
+            map.insert((hwnd, masked), is_v4);
+        }
+    });
+    TRAY_ICONS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if let Some(owned) = custom_icon {
+                map.insert((hwnd, masked), owned);
+            } else {
+                map.remove(&(hwnd, masked));
+            }
         }
     });
     Ok(())
 }
 
-pub(crate) fn set_tray_menu(hwnd: isize, uid: u32, items: Vec<(u32, String)>) {
+pub(crate) fn set_tray_menu_items(
+    hwnd: isize,
+    uid: u32,
+    items: Vec<Win32TrayMenuItem>,
+    accels: Vec<Win32AccelEntry>,
+) {
+    let masked = uid & 0xFFFF;
+    bump_tray_accel_gen((hwnd, masked));
     TRAY_MENUS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
-            map.insert((hwnd, uid & 0xFFFF), items);
+            map.insert((hwnd, masked), items);
+        }
+    });
+    let table = if accels.is_empty() {
+        None
+    } else {
+        let raw_accels: Vec<ACCEL> = accels
+            .into_iter()
+            .map(|a| ACCEL {
+                fVirt: a.f_virt,
+                key: a.key,
+                cmd: a.cmd,
+            })
+            .collect();
+        if let Ok(count) = i32::try_from(raw_accels.len()) {
+            // SAFETY: `raw_accels` contains `count` initialized `ACCEL` structs alive for the call.
+            let haccel = unsafe { CreateAcceleratorTableW(raw_accels.as_ptr(), count) };
+            (!haccel.is_null()).then_some(AccelTableHandle(haccel))
+        } else {
+            None
+        }
+    };
+    TRAY_ACCELS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if let Some(handle) = table {
+                map.insert((hwnd, masked), handle);
+            } else {
+                map.remove(&(hwnd, masked));
+            }
         }
     });
 }
 
+pub(crate) fn set_tray_menu(hwnd: isize, uid: u32, items: Vec<(u32, String)>) {
+    let converted = items
+        .into_iter()
+        .map(|(command_id, label)| Win32TrayMenuItem {
+            id: u64::from(command_id),
+            command_id,
+            label,
+            enabled: true,
+            separator: false,
+            accel: None,
+        })
+        .collect();
+    set_tray_menu_items(hwnd, uid, converted, Vec::new());
+}
+
 pub(crate) fn clear_tray_menu(hwnd: isize, uid: u32) {
+    let masked = uid & 0xFFFF;
+    TRAY_ACCEL_GENS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, masked));
+        }
+    });
     TRAY_MENUS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
-            map.remove(&(hwnd, uid & 0xFFFF));
+            map.remove(&(hwnd, masked));
+        }
+    });
+    TRAY_ACCELS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, masked));
         }
     });
 }
@@ -4625,6 +5180,29 @@ pub(crate) fn drain_tray_events() -> Vec<Win32TrayEvent> {
             Vec::new()
         }
     })
+}
+
+#[cfg(test)]
+pub(crate) fn push_tray_and_hotkey_events_for_test(uid: u32, command_id: u32, hkid: i32) {
+    TRAY_EVENTS.with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            push_bounded_fifo(
+                &mut q,
+                Win32TrayEvent::Activated { uid },
+                MAX_ENV_EVENT_QUEUE,
+            );
+            push_bounded_fifo(
+                &mut q,
+                Win32TrayEvent::MenuCommand { uid, command_id },
+                MAX_ENV_EVENT_QUEUE,
+            );
+        }
+    });
+    HOTKEY_EVENTS.with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            push_bounded_fifo(&mut q, hkid, MAX_ENV_EVENT_QUEUE);
+        }
+    });
 }
 
 pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> {
@@ -4641,7 +5219,14 @@ pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> 
     nid.hWnd = hwnd as HWND;
     nid.uID = masked;
     // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
-    if unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) } == 0 {
+    let ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+    // Drop any owned custom HICON only after NIM_DELETE; stock icons are never in `TRAY_ICONS`.
+    TRAY_ICONS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, masked));
+        }
+    });
+    if ok == 0 {
         return Err(FormaError::InvalidOperation {
             reason: "Shell_NotifyIconW(NIM_DELETE) failed".to_owned(),
         });
@@ -4685,12 +5270,8 @@ pub(crate) fn register_global_hotkey(
     id: i32,
     shortcut: &str,
 ) -> Result<(), FormaError> {
-    let Some((mods, vk)) = crate::win32::decode::parse_win32_hotkey(shortcut) else {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("unsupported Win32 hotkey shortcut `{shortcut}`"),
-        });
-    };
-    // SAFETY: hwnd is caller-owned window (or 0 for thread queue); mods/vk validated above.
+    let (mods, vk) = validate_win32_hotkey_hwnd(hwnd, shortcut)?;
+    // SAFETY: `hwnd` is validated non-zero and `mods`/`vk` are validated above.
     if unsafe { RegisterHotKey(hwnd as HWND, id, mods, vk) } == 0 {
         return Err(FormaError::InvalidOperation {
             reason: format!("RegisterHotKey failed for `{shortcut}`"),
@@ -4852,13 +5433,24 @@ unsafe extern "system" fn wnd_proc(
                             if !items.is_empty()
                                 && let Some(menu) = MenuHandle::new_popup()
                             {
-                                for (cmd_id, label) in &items {
-                                    let label_w = wide(label);
+                                for item in &items {
+                                    if item.separator {
+                                        // SAFETY: `menu` is live; separator takes id=0 and null label.
+                                        let _ =
+                                            AppendMenuW(menu.as_hmenu(), MF_SEPARATOR, 0, null());
+                                        continue;
+                                    }
+                                    let flags = if item.enabled {
+                                        MF_STRING
+                                    } else {
+                                        MF_STRING | MF_GRAYED | MF_DISABLED
+                                    };
+                                    let label_w = wide(&item.label);
                                     // SAFETY: `menu` is live and `label_w` is NUL-terminated UTF-16.
                                     let _ = AppendMenuW(
                                         menu.as_hmenu(),
-                                        MF_STRING,
-                                        *cmd_id as usize,
+                                        flags,
+                                        item.command_id as usize,
                                         label_w.as_ptr(),
                                     );
                                 }
@@ -4977,6 +5569,21 @@ unsafe extern "system" fn wnd_proc(
                             map.retain(|&(h, _), _| h != hwnd as isize);
                         }
                     });
+                    TRAY_ICONS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
+                    TRAY_ACCELS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
+                    TRAY_ACCEL_GENS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
                     CHROME_STATE.with(|cell| {
                         if let Ok(mut map) = cell.try_borrow_mut() {
                             map.remove(&(hwnd as isize));
@@ -4995,15 +5602,47 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_COMMAND => {
-                    if let Some(cmd_id) = decode_wm_command_menu_id(wparam, lparam) {
-                        let command_id = UI.with(|ui| {
-                            ui.borrow()
-                                .menu_commands
-                                .get(&(hwnd as isize))
-                                .and_then(|map| map.get(&cmd_id).cloned())
+                    if let Some((source, cmd_id)) = decode_wm_command(wparam, lparam) {
+                        if matches!(source, WmCommandSource::Menu) {
+                            let command_id = UI.with(|ui| {
+                                ui.borrow()
+                                    .menu_commands
+                                    .get(&(hwnd as isize))
+                                    .and_then(|map| map.get(&cmd_id).cloned())
+                            });
+                            if let Some(command_id) = command_id {
+                                push(id, RawKind::MenuCommand { command_id });
+                                return 0;
+                            }
+                        }
+                        let cmd_id_u32 = u32::from(cmd_id);
+                        let tray_uid = TRAY_MENUS.with(|cell| {
+                            cell.try_borrow().ok().and_then(|map| {
+                                map.iter()
+                                    .find(|((h, _), items)| {
+                                        *h == hwnd as isize
+                                            && items.iter().any(|it| {
+                                                it.enabled
+                                                    && !it.separator
+                                                    && it.command_id == cmd_id_u32
+                                            })
+                                    })
+                                    .map(|((_, uid), _)| *uid)
+                            })
                         });
-                        if let Some(command_id) = command_id {
-                            push(id, RawKind::MenuCommand { command_id });
+                        if let Some(uid) = tray_uid {
+                            TRAY_EVENTS.with(|cell| {
+                                if let Ok(mut q) = cell.try_borrow_mut() {
+                                    push_bounded_fifo(
+                                        &mut q,
+                                        Win32TrayEvent::MenuCommand {
+                                            uid,
+                                            command_id: cmd_id_u32,
+                                        },
+                                        MAX_ENV_EVENT_QUEUE,
+                                    );
+                                }
+                            });
                             return 0;
                         }
                     }
@@ -5250,6 +5889,7 @@ fn current_modifiers(lparam: LPARAM) -> KeyModifiers {
     )
 }
 
+// SAFETY: caller runs on the window thread with a valid live `HWND` for IMM32 queries.
 unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
     // SAFETY: caller runs inside wnd_proc with a valid live HWND.
     let himc = unsafe { ImmGetContext(hwnd) };
@@ -5283,6 +5923,7 @@ unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
     result
 }
 
+// SAFETY: caller runs on the window thread with a valid live `HWND` for IMM32 updates.
 unsafe fn apply_ime_window_position(hwnd: HWND) {
     let Some((x, y)) = UI
         .with(|ui| {
@@ -5324,6 +5965,7 @@ unsafe fn apply_ime_window_position(hwnd: HWND) {
 /// # Safety
 /// Windows requires `wparam == 0` on `WM_SETTINGCHANGE` for a non-null `lparam` to point to a
 /// valid, readable, NUL-terminated UTF-16 string; the 64-unit cap bounds scanning.
+// SAFETY: caller enforces `wparam == 0` so non-null `lparam` points to a readable NUL-terminated UTF-16 string.
 unsafe fn read_setting_name(lparam: LPARAM) -> Option<String> {
     if lparam == 0 {
         return None;
@@ -5458,6 +6100,11 @@ fn append_menu_items(
             let _ = submenu.disarm();
         } else {
             let cmd_id = *next_id;
+            if cmd_id > WIN32_MENU_BAR_CMD_MAX {
+                return Err(FormaError::InvalidOperation {
+                    reason: "Win32 menu bar command ID space exhausted (max 0x7FFF)".to_owned(),
+                });
+            }
             *next_id = cmd_id
                 .checked_add(1)
                 .ok_or_else(|| FormaError::InvalidOperation {
@@ -5585,8 +6232,16 @@ fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
     UI.with(|ui| ui.borrow().ime_cursor_rects.get(&hwnd).copied())
+}
+
+fn resolve_ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
+    UI.with(|ui| {
+        let state = ui.borrow();
+        resolve_ime_cursor_rect(&state.ime_cursor_rects, state.default_ime_cursor_rect, hwnd)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5769,7 +6424,6 @@ impl Drop for Win32HybridView {
 }
 
 struct Win32HybridLibs {
-    webview2_available: bool,
     dcomp_create_device2: Option<DCompositionCreateDevice2Fn>,
 }
 
@@ -5785,28 +6439,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 fn ensure_win32_hybrid_libs() -> &'static Win32HybridLibs {
     WIN32_HYBRID_LIBS.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let wv2_name = wide_nul("WebView2Loader.dll");
-        // SAFETY: `wv2_name` is a NUL-terminated UTF-16 DLL name.
-        let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };
-        let webview2_available = if wv2.is_null() {
-            false
-        } else {
-            // SAFETY: `wv2` is a live module handle and symbol name is static NUL-terminated ASCII.
-            let found = unsafe {
-                GetProcAddress(
-                    wv2,
-                    c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
-                )
-            }
-            .is_some();
-            // Probe-only: release `WebView2Loader.dll` immediately since no WebView2 fn ptr is retained.
-            // SAFETY: `wv2` was loaded above and no pointer into it escapes this initializer.
-            unsafe {
-                let _ = FreeLibrary(wv2);
-            }
-            found
-        };
-
+        // Per ADR-030 (Branch B), Win32 hybrid host scope is nested child HWND + DirectComposition (`dcomp.dll`).
         let dcomp_name = wide_nul("dcomp.dll");
         // SAFETY: `dcomp_name` is a NUL-terminated UTF-16 DLL name.
         let dcomp = unsafe { LoadLibraryW(dcomp_name.as_ptr()) };
@@ -5835,7 +6468,6 @@ fn ensure_win32_hybrid_libs() -> &'static Win32HybridLibs {
         };
 
         Win32HybridLibs {
-            webview2_available,
             dcomp_create_device2,
         }
     })
@@ -6018,8 +6650,7 @@ pub(crate) fn try_create_dcomp_device() -> Option<DCompDeviceHandle> {
 }
 
 pub(crate) fn win32_hybrid_runtime_available() -> bool {
-    let libs = ensure_win32_hybrid_libs();
-    libs.webview2_available && libs.dcomp_create_device2.is_some()
+    ensure_win32_hybrid_libs().dcomp_create_device2.is_some()
 }
 
 fn visible_rect_i32(rect: forma_kernel::Rect) -> (i32, i32, i32, i32) {
@@ -7700,79 +8331,175 @@ pub(crate) fn probe_drop_target_sequence(
     Ok(())
 }
 
-/// 打开 Win32 原生文件对话框（`GetOpenFileNameW`，支持扩展名筛选与多选路径规范拼接）。
+/// 打开 Win32 原生文件对话框（COM `IFileOpenDialog`，支持扩展名筛选与多选，Vista+）。
 pub(crate) fn open_file_dialog(
     hwnd: isize,
     req: &FileDialogRequest,
 ) -> Result<Vec<String>, FormaError> {
-    let mut buf = vec![0u16; 32_768];
-    let title = wide(&req.title);
-    let cleaned_exts: Vec<String> = req
-        .extensions
-        .iter()
-        .map(|ext| ext.trim_start_matches('.').to_owned())
-        .filter(|ext| !ext.is_empty())
-        .collect();
-    let filter_units = if cleaned_exts.is_empty() {
-        None
-    } else {
-        let patterns: Vec<String> = cleaned_exts.iter().map(|ext| format!("*.{ext}")).collect();
-        let mut units: Vec<u16> = "Allowed Files".encode_utf16().collect();
-        units.push(0);
-        units.extend(patterns.join(";").encode_utf16());
-        units.push(0);
-        units.push(0);
-        Some(units)
+    const MAX_OPEN_DIALOG_RESULTS: u32 = 4096;
+
+    let _co_guard = CoInitGuard::new_sta()?;
+    let mut dialog_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: instantiates COM `FileOpenDialog` implementing `IFileOpenDialogVtbl`.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_OPEN_DIALOG,
+            &mut dialog_raw,
+        )
     };
-    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if hr < 0 || dialog_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "CoCreateInstance(CLSID_FileOpenDialog) failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
+    }
+    let Some(dialog) = ComPtr::from_raw(dialog_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "CoCreateInstance(CLSID_FileOpenDialog) returned null".to_owned(),
+        });
+    };
+    // SAFETY: `dialog` implements `IFileOpenDialogVtbl` (29 slots verified against `shobjidl.h`).
+    let vtbl = unsafe { &**(dialog.raw.cast::<*const IFileOpenDialogVtbl>()) };
+
+    let mut opts = FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
     if req.allow_multiple {
-        flags |= OFN_ALLOWMULTISELECT;
+        opts |= FOS_ALLOWMULTISELECT;
     }
-    // SAFETY: OPENFILENAMEW is a plain C struct; zeroed initializes all optional pointers and flags to null/0.
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = hwnd as HWND;
-    ofn.lpstrFilter = filter_units.as_ref().map_or(null(), |u| u.as_ptr());
-    ofn.lpstrFile = buf.as_mut_ptr();
-    ofn.nMaxFile = buf.len() as u32;
-    ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = flags;
-    // SAFETY: all pointers reference local buffers alive across GetOpenFileNameW.
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
-        // SAFETY: CommDlgExtendedError reads the thread-local common-dialog status code.
-        let commdlg_err = unsafe { CommDlgExtendedError() };
-        return map_open_file_dialog_result(ok, commdlg_err, Vec::new());
+    // SAFETY: `dialog` is live; `opts` contains standard `FILEOPENDIALOGOPTIONS` flags.
+    let hr = unsafe { (vtbl.set_options)(dialog.raw, opts) };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IFileOpenDialog::SetOptions failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
     }
-    let parts: Vec<String> = buf
-        .split(|&u| u == 0)
-        .take_while(|slice| !slice.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect();
-    let joined = if parts.len() <= 1 {
-        parts
-    } else {
-        let dir = parts[0].trim_end_matches(['\\', '/']);
-        parts[1..]
-            .iter()
-            .map(|name| format!("{dir}\\{name}"))
-            .collect()
+
+    let title_w = wide(&req.title);
+    // SAFETY: `title_w` is NUL-terminated UTF-16 alive throughout the synchronous COM call.
+    let hr = unsafe { (vtbl.set_title)(dialog.raw, title_w.as_ptr()) };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("IFileOpenDialog::SetTitle failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+
+    if let Some((filter_name, pattern)) = build_open_dialog_filter_specs(&req.extensions) {
+        let name_w = wide(&filter_name);
+        let pattern_w = wide(&pattern);
+        let filters = [ComdlgFilterSpec {
+            psz_name: name_w.as_ptr(),
+            psz_spec: pattern_w.as_ptr(),
+        }];
+        // SAFETY: `filters` and both UTF-16 buffers stay alive for the synchronous call.
+        let hr = unsafe { (vtbl.set_file_types)(dialog.raw, 1, filters.as_ptr()) };
+        if hr < 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "IFileOpenDialog::SetFileTypes failed (hr=0x{:08x})",
+                    hr as u32
+                ),
+            });
+        }
+    }
+
+    // SAFETY: displays modal Open dialog owned by `hwnd` (or 0 for unowned).
+    let show_hr = unsafe { (vtbl.show)(dialog.raw, hwnd as HWND) };
+    if !map_file_dialog_show_hresult("IFileOpenDialog", show_hr)? {
+        return Ok(Vec::new());
+    }
+
+    if !req.allow_multiple {
+        let mut item_raw: *mut core::ffi::c_void = null_mut();
+        // SAFETY: `Show` succeeded; fetches owning `IShellItem*` result.
+        let res_hr = unsafe { (vtbl.get_result)(dialog.raw, &mut item_raw) };
+        if res_hr < 0 || item_raw.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "IFileOpenDialog::GetResult failed (hr=0x{:08x})",
+                    res_hr as u32
+                ),
+            });
+        }
+        let Some(item) = ComPtr::from_raw(item_raw) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "IFileOpenDialog::GetResult returned null".to_owned(),
+            });
+        };
+        let path = shell_item_display_path(&item)?;
+        return Ok(if path.is_empty() {
+            Vec::new()
+        } else {
+            vec![path]
+        });
+    }
+
+    let mut array_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `Show` succeeded with `FOS_ALLOWMULTISELECT`; fetches owning `IShellItemArray*`.
+    let arr_hr = unsafe { (vtbl.get_results)(dialog.raw, &mut array_raw) };
+    if arr_hr < 0 || array_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IFileOpenDialog::GetResults failed (hr=0x{:08x})",
+                arr_hr as u32
+            ),
+        });
+    }
+    let Some(array) = ComPtr::from_raw(array_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "IFileOpenDialog::GetResults returned null".to_owned(),
+        });
     };
-    let filtered = joined
-        .into_iter()
-        .filter(|path| {
-            cleaned_exts.is_empty()
-                || std::path::Path::new(path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        cleaned_exts
-                            .iter()
-                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                    })
-        })
-        .collect();
-    map_open_file_dialog_result(ok, 0, filtered)
+    // SAFETY: `array` implements `IShellItemArrayVtbl` (10 slots verified against `shobjidl.h`).
+    let arr_vtbl = unsafe { &**(array.raw.cast::<*const IShellItemArrayVtbl>()) };
+    let mut count: u32 = 0;
+    // SAFETY: `count` is a valid stack out-param.
+    let count_hr = unsafe { (arr_vtbl.get_count)(array.raw, &mut count) };
+    if count_hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IShellItemArray::GetCount failed (hr=0x{:08x})",
+                count_hr as u32
+            ),
+        });
+    }
+    if count > MAX_OPEN_DIALOG_RESULTS {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IFileOpenDialog returned {count} items exceeding cap {MAX_OPEN_DIALOG_RESULTS}"
+            ),
+        });
+    }
+    let mut paths = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let mut item_raw: *mut core::ffi::c_void = null_mut();
+        // SAFETY: `idx < count`; fetches owning `IShellItem*` element.
+        let item_hr = unsafe { (arr_vtbl.get_item_at)(array.raw, idx, &mut item_raw) };
+        if item_hr < 0 || item_raw.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "IShellItemArray::GetItemAt({idx}) failed (hr=0x{:08x})",
+                    item_hr as u32
+                ),
+            });
+        }
+        let Some(item) = ComPtr::from_raw(item_raw) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("IShellItemArray::GetItemAt({idx}) returned null"),
+            });
+        };
+        let path = shell_item_display_path(&item)?;
+        if !path.is_empty() {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复/并发调用幂等)。
@@ -7785,6 +8512,7 @@ pub fn init() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let class_name = wide("FormaUIWin32Window");
+    // SAFETY: passing `null()` to `GetModuleHandleW` returns the current executable's module handle.
     let hinstance = unsafe { GetModuleHandleW(null()) };
     if hinstance.is_null() {
         return Err("GetModuleHandleW 失败".to_owned());
@@ -7875,8 +8603,64 @@ pub fn pump() -> Vec<RawEvent> {
     // SAFETY: 标准 Win32 消息循环;PM_REMOVE 立即取走。
     unsafe {
         while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let mut translated = false;
+            if !msg.hwnd.is_null() {
+                let target_hwnd = msg.hwnd as isize;
+                let accel_keys: Vec<(isize, u32)> = TRAY_ACCELS.with(|cell| {
+                    cell.try_borrow().map_or_else(
+                        |_| Vec::new(),
+                        |map| {
+                            map.keys()
+                                .copied()
+                                .filter(|&(h, _)| h == target_hwnd)
+                                .collect()
+                        },
+                    )
+                });
+                for key in accel_keys {
+                    // Move handle out and capture generation before TranslateAcceleratorW so re-entrant
+                    // remove_tray/clear_tray_menu/WM_DESTROY cannot alias, UAF, or resurrect a stale HACCEL.
+                    let saved_gen = TRAY_ACCEL_GENS.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|map| map.get(&key).copied())
+                    });
+                    let removed = TRAY_ACCELS.with(|cell| {
+                        cell.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut map| map.remove(&key))
+                    });
+                    if let Some(handle) = removed {
+                        // SAFETY: `msg.hwnd` is non-null, `handle.0` is exclusively owned here, and `msg` is initialized.
+                        let hit = TranslateAcceleratorW(msg.hwnd, handle.0, &msg) != 0;
+                        let has_menu = TRAY_MENUS
+                            .with(|cell| cell.try_borrow().is_ok_and(|map| map.contains_key(&key)));
+                        let current_gen = TRAY_ACCEL_GENS.with(|cell| {
+                            cell.try_borrow()
+                                .ok()
+                                .and_then(|map| map.get(&key).copied())
+                        });
+                        if let Some(prev_gen) = saved_gen
+                            && is_hwnd_live(key.0)
+                            && should_reinsert_tray_accel(has_menu, prev_gen, current_gen)
+                        {
+                            TRAY_ACCELS.with(|cell| {
+                                if let Ok(mut map) = cell.try_borrow_mut() {
+                                    map.entry(key).or_insert(handle);
+                                }
+                            });
+                        }
+                        if hit {
+                            translated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !translated {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
     let uia_events = drain_pending_uia_actions();
@@ -7954,16 +8738,21 @@ fn set_dwm_i32_attr(hwnd: isize, attr: i32, value: i32, name: &str) -> Result<()
             std::mem::size_of::<i32>() as u32,
         )
     };
-    if hr < 0 {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("DwmSetWindowAttribute({name}) failed: 0x{hr:08X}"),
-        });
-    }
-    Ok(())
+    check_dwm_hresult(&format!("DwmSetWindowAttribute({name})"), hr)
 }
 
-/// 设置 Windows 11 DWM 系统背景材质(`DWMWA_SYSTEMBACKDROP_TYPE = 38`)。
+/// 设置 Windows 11 DWM 系统背景材质(`DwmExtendFrameIntoClientArea` + `DWMWA_SYSTEMBACKDROP_TYPE = 38`)。
 pub(crate) fn set_backdrop(hwnd: isize, backdrop: NativeBackdrop) -> Result<(), FormaError> {
+    let (left, right, top, bottom) = dwm_backdrop_margins(backdrop);
+    let margins = MARGINS {
+        cxLeftWidth: left,
+        cxRightWidth: right,
+        cyTopHeight: top,
+        cyBottomHeight: bottom,
+    };
+    // SAFETY: `margins` is initialized stack memory valid for the synchronous DWM call.
+    let ext_hr = unsafe { DwmExtendFrameIntoClientArea(hwnd as HWND, &margins) };
+    check_dwm_hresult("DwmExtendFrameIntoClientArea", ext_hr)?;
     set_dwm_i32_attr(
         hwnd,
         DWMWA_SYSTEMBACKDROP_TYPE,
@@ -8147,6 +8936,7 @@ fn build_owner_only_sddl() -> Result<String, FormaError> {
         let _ = GetTokenInformation(token_guard.0, TokenUser, null_mut(), 0, &mut needed);
     }
     if needed == 0 {
+        // SAFETY: reads the calling thread's last-error code set by `GetTokenInformation` above.
         let err = unsafe { GetLastError() };
         return Err(FormaError::Platform {
             code: err,
@@ -9183,6 +9973,77 @@ mod tests {
         });
         assert_eq!(ime_cursor_rect_for_window(h2), None);
         assert_eq!(default_ime_cursor_rect_for_test(), None);
+    }
+
+    #[test]
+    fn win32_tsf_geometry_uses_real_layout_rect() {
+        let hwnd: isize = 0x7711;
+        let rect = ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 24.0,
+        };
+        UI.with(|ui| {
+            ui.borrow_mut().ime_cursor_rects.insert(hwnd, rect);
+        });
+        let mut tracker = TsfCompositionTracker::new();
+        let _ = tracker.start_composition();
+        let _ = tracker.replace_range(0, 0, "abcd");
+        let store = Box::new(FormaTextStore {
+            lp_text_store_vtbl: &raw const TEXT_STORE_VTBL,
+            lp_comp_sink_vtbl: &raw const COMP_SINK_VTBL,
+            ref_count: AtomicU32::new(1),
+            hwnd,
+            window_id: 77,
+            tracker: RefCell::new(tracker),
+            sink: RefCell::new(None),
+            lock_held: Cell::new(true),
+        });
+        let raw = (&raw const *store).cast_mut().cast::<core::ffi::c_void>();
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut clipped: BOOL = 1;
+        // SAFETY: `raw` points to a heap-allocated `FormaTextStore` initialized with valid vtables
+        // and `lock_held == true`; `rc` and `clipped` are valid writable stack locals.
+        let hr = unsafe { ts_get_text_ext(raw, 1, 0, 4, &mut rc, &mut clipped) };
+        assert_eq!(hr, S_OK);
+        assert_eq!(clipped, 0);
+        assert!(
+            rc.right - rc.left >= 100,
+            "expected multi-pixel span width, got ({}, {}, {}, {})",
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom
+        );
+        assert!(
+            rc.bottom - rc.top >= 20,
+            "expected real line height, got ({}, {}, {}, {})",
+            rc.left,
+            rc.top,
+            rc.right,
+            rc.bottom
+        );
+
+        let mid_pt = POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        };
+        let mut acp: i32 = -1;
+        // SAFETY: `raw` points to a live `FormaTextStore` with `lock_held == true`; `mid_pt` and
+        // `acp` are valid stack locals for the duration of the call.
+        let acp_hr = unsafe { ts_get_acp_from_point(raw, 1, &mid_pt, 0, &mut acp) };
+        assert_eq!(acp_hr, S_OK);
+        assert_eq!(acp, 2, "midpoint must map to character index 2, got {acp}");
+
+        UI.with(|ui| {
+            ui.borrow_mut().ime_cursor_rects.remove(&hwnd);
+        });
     }
 
     #[test]
