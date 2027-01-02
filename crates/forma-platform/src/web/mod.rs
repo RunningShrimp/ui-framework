@@ -22,7 +22,6 @@ pub mod scene_gpu;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 
-#[cfg(target_arch = "wasm32")]
 pub mod worker;
 
 #[cfg(target_arch = "wasm32")]

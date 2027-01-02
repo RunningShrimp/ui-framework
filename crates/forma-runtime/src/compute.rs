@@ -122,6 +122,46 @@ impl JobOutcome {
     }
 }
 
+/// Execution-wait capability reported by [`JobHandle::wait_mode`] (`SPEC-V6-02-R5`, `P1-2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WaitMode {
+    /// True blocking wait supported (OS threads/condvar or `wasm32 + atomics`; `as_str() == "atomics-ring"`).
+    AtomicsBlocking,
+    /// Non-blocking poll only (`wasm32` without `+atomics`, or single-threaded worker transport;
+    /// `as_str() == "async-poll"`). [`JobHandle::wait`] returns the current [`JobStatus`] immediately.
+    AsyncPollOnly,
+}
+
+impl WaitMode {
+    /// Stable diagnostic label (`"atomics-ring"` or `"async-poll"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtomicsBlocking => "atomics-ring",
+            Self::AsyncPollOnly => "async-poll",
+        }
+    }
+
+    /// Classify wait semantics for `(is_wasm32, has_atomics)`.
+    #[must_use]
+    pub const fn for_target(is_wasm32: bool, has_atomics: bool) -> Self {
+        if is_wasm32 && !has_atomics {
+            Self::AsyncPollOnly
+        } else {
+            Self::AtomicsBlocking
+        }
+    }
+
+    /// Compile-time wait mode for the current target.
+    #[must_use]
+    pub const fn current_target() -> Self {
+        Self::for_target(
+            cfg!(target_arch = "wasm32"),
+            cfg!(target_feature = "atomics"),
+        )
+    }
+}
+
 /// 已提交任务的句柄(含代际号与取消令牌)。
 #[derive(Clone, Debug)]
 pub struct JobHandle {
@@ -131,6 +171,7 @@ pub struct JobHandle {
     pub epoch: u64,
     /// 协作式取消令牌。
     pub token: CancellationToken,
+    wait_mode: WaitMode,
     outcome: Arc<JobOutcome>,
 }
 
@@ -138,6 +179,11 @@ impl JobHandle {
     /// 请求取消该任务。
     pub fn cancel(&self) {
         self.token.cancel();
+    }
+    /// 查询当前句柄的等待契约([`WaitMode::AtomicsBlocking`] 或 [`WaitMode::AsyncPollOnly`])。
+    #[must_use]
+    pub const fn wait_mode(&self) -> WaitMode {
+        self.wait_mode
     }
     /// 查询当前任务状态(非阻塞,返回拥有副本)。
     #[must_use]
@@ -152,10 +198,14 @@ impl JobHandle {
             JobStatus::Pending | JobStatus::Completed | JobStatus::Cancelled => None,
         }
     }
-    /// 阻塞等待任务到达终态并唤醒等待者;无 `atomics` 的 `wasm32` 退化为瞬时查询。
+    /// 阻塞等待任务到达终态并唤醒等待者;[`WaitMode::AsyncPollOnly`] 下显式退化为瞬时状态查询。
     #[must_use]
     pub fn wait(&self) -> JobStatus {
-        self.outcome.wait()
+        if matches!(self.wait_mode, WaitMode::AsyncPollOnly) {
+            self.outcome.status()
+        } else {
+            self.outcome.wait()
+        }
     }
 }
 
@@ -581,6 +631,7 @@ impl<T: WorkerTransport> WorkerComputePool<T> {
             id,
             epoch,
             token,
+            wait_mode: WaitMode::AsyncPollOnly,
             outcome,
         })
     }
@@ -1018,6 +1069,7 @@ impl ComputePool {
                 id,
                 epoch,
                 token,
+                wait_mode: WaitMode::current_target(),
                 outcome,
             })
         }
@@ -2052,5 +2104,41 @@ mod tests {
             JobStatus::Failed(FormaError::InvalidOperation { ref reason })
                 if reason.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn compute_wait_mode_reports_async_poll_without_atomics() {
+        assert_eq!(WaitMode::for_target(true, false), WaitMode::AsyncPollOnly);
+        assert_eq!(WaitMode::for_target(true, false).as_str(), "async-poll");
+        assert_eq!(WaitMode::for_target(true, true), WaitMode::AtomicsBlocking);
+        assert_eq!(WaitMode::for_target(true, true).as_str(), "atomics-ring");
+        assert_eq!(
+            WaitMode::for_target(false, false),
+            WaitMode::AtomicsBlocking
+        );
+        assert_eq!(WaitMode::for_target(false, true), WaitMode::AtomicsBlocking);
+
+        let caps = WebComputeCapabilities {
+            worker_supported: true,
+            shared_array_buffer: false,
+            cross_origin_isolated: false,
+        };
+        let mut pool = WorkerComputePool::new(MockWorkerTransport::new(caps, 1), 1, 4).unwrap();
+        let worker_handle = pool
+            .try_submit(TaskPriority::Interactive, 1, "echo".into(), vec![1], None)
+            .unwrap();
+        assert_eq!(worker_handle.wait_mode(), WaitMode::AsyncPollOnly);
+        assert_eq!(worker_handle.wait(), JobStatus::Pending);
+
+        let native_pool = ComputePool::new(1, 4).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let native_handle = native_pool
+            .try_submit(TaskPriority::Normal, 1, move |_tok| {
+                let _ = done_rx.recv();
+            })
+            .unwrap();
+        assert_eq!(native_handle.wait_mode(), WaitMode::current_target());
+        let _ = done_tx.send(());
+        assert_eq!(native_handle.wait(), JobStatus::Completed);
     }
 }

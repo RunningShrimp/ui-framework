@@ -18,6 +18,9 @@ pub use web::{
     debug_worker_smoke, debug_worker_status, negotiate_backend, register_font_bytes, start, tick,
 };
 
+#[cfg(target_arch = "wasm32")]
+pub use forma_platform::web::worker::{forma_worker_buf_ptr, forma_worker_dispatch};
+
 /// 视口逻辑宽(dp;桌面三栏 Workbench 布局)。
 pub const VIEWPORT_WIDTH: u32 = 1120;
 
