@@ -822,6 +822,7 @@ const TS_RUNTIME_EXPORTS: &[&str] = &[
     "attachWebHost",
     "computed",
     "createRoot",
+    "createVirtualHeightIndex",
     "customPaint",
     "defineView",
     "dispatchActions",
@@ -841,7 +842,7 @@ const TS_RUNTIME_EXPORTS: &[&str] = &[
 ];
 
 /// Internal non-public keys permitted on `globalThis.FormaTS` inside `forma.js` only.
-const TS_INTERNAL_KEYS: &[&str] = &["_lastFlushVisitCount"];
+const TS_INTERNAL_KEYS: &[&str] = &["_lastFlushVisitCount", "_filteredHeightBuildCount"];
 
 /// Deterministic catalog diff and behavioral report (`SPEC-V4-05-R2`, `SPEC-V5-04-R4`).
 #[derive(Debug, Clone, Default, Eq, PartialEq)]

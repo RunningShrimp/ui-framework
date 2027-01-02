@@ -474,7 +474,7 @@ impl VsyncScheduler {
     /// 更新目标刷新率（Hz）并保留 `last_present_ns`；非法值 `0` 钳制为 `60 Hz`。
     pub fn set_refresh_hz(&mut self, refresh_hz: u32) {
         let hz = if refresh_hz == 0 { 60 } else { refresh_hz };
-        self.interval_ns = 1_000_000_000 / hz as u64;
+        self.interval_ns = (1_000_000_000 / hz as u64).max(1);
     }
 
     /// 以显式纳秒间隔构造调度器，并钳制为 `>= 1 ns`（`SPEC-V4-01-R4`）。
@@ -808,6 +808,8 @@ mod tests {
         let next = sched.mark_presented(1_000_000);
         assert!(!sched.should_present(1_000_000 + 1_000_000));
         assert!(sched.should_present(next));
+        sched.set_refresh_hz(u32::MAX);
+        assert!(sched.interval_ns() >= 1);
     }
 
     #[test]

@@ -231,6 +231,8 @@ struct MacRusage {
 const _: () = assert!(core::mem::size_of::<MacRusage>() == 144);
 const _: () = assert!(core::mem::align_of::<MacRusage>() == 8);
 
+// SAFETY: Standard Darwin libSystem declarations (`mach_task_self_`, `task_info`, `getrusage`)
+// matching `<mach/task.h>`, `<mach/task_info.h>`, and `<sys/resource.h>` on 64-bit macOS.
 unsafe extern "C" {
     static mach_task_self_: u32;
     fn task_info(
@@ -257,6 +259,17 @@ fn read_u64_pair(
     } else {
         (lo << 32) | hi
     })
+}
+
+fn read_non_negative_i64_pair(
+    words: &[u32; TASK_VM_INFO_REV7_WORDS],
+    count: u32,
+    word_idx: usize,
+) -> Option<u64> {
+    let raw = read_u64_pair(words, count, word_idx)?;
+    u64::try_from(i64::from_ne_bytes(raw.to_ne_bytes()))
+        .ok()
+        .filter(|&b| b > 0)
 }
 
 fn query_task_vm_info() -> Option<([u32; TASK_VM_INFO_REV7_WORDS], u32)> {
@@ -294,7 +307,7 @@ pub fn resident_bytes() -> Option<u64> {
 pub fn peak_resident_bytes() -> Option<u64> {
     if let Some((words, count)) = query_task_vm_info() {
         if let Some(peak) =
-            read_u64_pair(&words, count, TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD).filter(|&b| b > 0)
+            read_non_negative_i64_pair(&words, count, TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD)
         {
             return Some(peak);
         }
@@ -5636,11 +5649,12 @@ mod tests {
     use super::{
         BLOCK_IS_GLOBAL, CMD_KEY, CONTROL_KEY, CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE,
         KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch, NSEventModifierFlags, OPTION_KEY,
-        ObjCGlobalBlock, SHIFT_KEY, alloc_window_id, clamp_utf16_cursor,
-        clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
-        handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
-        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
-        is_valid_notification_bundle, parse_mac_hotkey, parse_shortcut, resolve_scale_factor,
+        ObjCGlobalBlock, SHIFT_KEY, TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD,
+        TASK_VM_INFO_REV7_WORDS, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
+        cv_time_period_ns, handle_insert_text, handle_set_marked_text, handle_unmark_text,
+        image_size_points, ime_caret_to_appkit_local, ime_cursor_rect_for_window,
+        ime_has_marked_text, ime_marked_range, ime_selected_range, is_valid_notification_bundle,
+        parse_mac_hotkey, parse_shortcut, read_non_negative_i64_pair, resolve_scale_factor,
         set_ime_cursor_rect, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
         static_notif_auth_block, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
@@ -6077,5 +6091,41 @@ mod tests {
         unsafe {
             (block.invoke)(block, objc2::runtime::Bool::NO, std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn read_non_negative_i64_pair_rejects_negative_sentinels_and_zero() {
+        let write_i64 = |words: &mut [u32; TASK_VM_INFO_REV7_WORDS], idx: usize, val: i64| {
+            let bits = u64::from_ne_bytes(val.to_ne_bytes());
+            let (first, second) = if cfg!(target_endian = "little") {
+                (bits as u32, (bits >> 32) as u32)
+            } else {
+                ((bits >> 32) as u32, bits as u32)
+            };
+            words[idx] = first;
+            words[idx + 1] = second;
+        };
+
+        let mut words = [0u32; TASK_VM_INFO_REV7_WORDS];
+        let count = TASK_VM_INFO_REV7_WORDS as u32;
+        let idx = TASK_VM_INFO_LEDGER_FOOTPRINT_PEAK_WORD;
+
+        write_i64(&mut words, idx, -1);
+        assert_eq!(read_non_negative_i64_pair(&words, count, idx), None);
+
+        write_i64(&mut words, idx, i64::MIN);
+        assert_eq!(read_non_negative_i64_pair(&words, count, idx), None);
+
+        write_i64(&mut words, idx, 0);
+        assert_eq!(read_non_negative_i64_pair(&words, count, idx), None);
+
+        write_i64(&mut words, idx, 4_096);
+        assert_eq!(read_non_negative_i64_pair(&words, count, idx), Some(4_096));
+
+        write_i64(&mut words, idx, i64::MAX);
+        assert_eq!(
+            read_non_negative_i64_pair(&words, count, idx),
+            Some(i64::MAX as u64)
+        );
     }
 }
