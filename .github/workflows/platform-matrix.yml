@@ -705,6 +705,33 @@ jobs:
         if: vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: bash scripts/check-android-run.sh
 
+      - name: cross-backend golden check (android-emu sim)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
+        env:
+          FORMA_SIM_CAPTURE_PNG: /tmp/forma-android-e2e/sim-default.png
+        run: |
+          set -euo pipefail
+          test -s "$FORMA_SIM_CAPTURE_PNG" || { echo "ERROR: missing $FORMA_SIM_CAPTURE_PNG" >&2; exit 1; }
+          cargo run -q -p forma-cli -- capture --check --backends sim --platform android-emu
+
+      - name: capture golden baselines (android-emu)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        env:
+          FORMA_SIM_CAPTURE_PNG: /tmp/forma-android-e2e/sim-default.png
+        run: |
+          set -euo pipefail
+          test -s "$FORMA_SIM_CAPTURE_PNG" || { echo "ERROR: missing $FORMA_SIM_CAPTURE_PNG" >&2; exit 1; }
+          cargo run -q -p forma-cli -- capture --update --backends sim --platform android-emu
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-android-emu
+          path: |
+            tests/goldens/android-emu
+            tests/goldens/manifest.json
+          if-no-files-found: error
+
       - name: upload android evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -781,9 +808,38 @@ jobs:
 
       - name: run ios simulator verification
         # Runs check-ios-rquickjs.sh unconditionally (compile/bindgen check for
-        # aarch64-apple-ios-sim; in-simulator JS evaluation and tests/goldens/sim/ +
-        # CaptureBackend::Sim pixel goldens are tracked as follow-ups).
+        # aarch64-apple-ios-sim; in-simulator JS evaluation is a tracked follow-up)
+        # and emits a deterministic RGBA8 sim capture frame via FormaUniFFI/CoreGraphics.
+        env:
+          FORMA_IOS_SIM_CAPTURE_OUT: ${{ runner.temp }}/ios-sim-default.png
         run: bash scripts/check-ios-sim.sh --run-sim
+
+      - name: cross-backend golden check (ios-sim sim)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
+        env:
+          FORMA_SIM_CAPTURE_PNG: ${{ runner.temp }}/ios-sim-default.png
+        run: |
+          set -euo pipefail
+          test -s "$FORMA_SIM_CAPTURE_PNG" || { echo "ERROR: missing $FORMA_SIM_CAPTURE_PNG" >&2; exit 1; }
+          cargo run -q -p forma-cli -- capture --check --backends sim --platform ios-sim
+
+      - name: capture golden baselines (ios-sim)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        env:
+          FORMA_SIM_CAPTURE_PNG: ${{ runner.temp }}/ios-sim-default.png
+        run: |
+          set -euo pipefail
+          test -s "$FORMA_SIM_CAPTURE_PNG" || { echo "ERROR: missing $FORMA_SIM_CAPTURE_PNG" >&2; exit 1; }
+          cargo run -q -p forma-cli -- capture --update --backends sim --platform ios-sim
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-ios-sim
+          path: |
+            tests/goldens/ios-sim
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: write status record
         if: always()

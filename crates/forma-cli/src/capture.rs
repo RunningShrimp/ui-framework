@@ -1874,10 +1874,13 @@ fn commit_goldens(
     write_file_atomic(&manifest_path, &manifest_bytes)
 }
 
-fn load_manifest_for_check(goldens_dir: &Path) -> Result<Option<(u64, Value)>, CliError> {
+fn load_manifest_for_check(goldens_dir: &Path) -> Result<(u64, Value), CliError> {
     let manifest_path = goldens_dir.join("manifest.json");
     if !manifest_path.is_file() {
-        return Ok(None);
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("missing manifest: {}", manifest_path.display()),
+        ));
     }
     let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
         CliError::new(
@@ -1903,16 +1906,100 @@ fn load_manifest_for_check(goldens_dir: &Path) -> Result<Option<(u64, Value)>, C
                 ),
             )
         })?;
-    if version != 1 && version != GOLDEN_MANIFEST_SCHEMA_VERSION {
+    if version != GOLDEN_MANIFEST_SCHEMA_VERSION {
         return Err(CliError::new(
             EXIT_IO,
             format!(
-                "unsupported manifest schema_version {version} in {}",
+                "unsupported manifest schema_version {version} in {} (expected {GOLDEN_MANIFEST_SCHEMA_VERSION})",
                 manifest_path.display()
             ),
         ));
     }
-    Ok(Some((version, parsed)))
+    Ok((version, parsed))
+}
+
+fn default_sim_renderer(active_platform: &str) -> &'static str {
+    match active_platform {
+        "android-emu" => "angle-swiftshader",
+        "ios-sim" => "metal-sim",
+        _ => "sim",
+    }
+}
+
+fn capture_sim_scene(
+    active_platform: &str,
+    scene: &str,
+    png_path: &Path,
+    renderer_override: Option<&str>,
+) -> Result<BackendCapturedFrame, String> {
+    let raw = std::fs::read(png_path).map_err(|e| {
+        format!(
+            "failed to read FORMA_SIM_CAPTURE_PNG {}: {e}",
+            png_path.display()
+        )
+    })?;
+    let buffer =
+        decode_png(&raw, MAX_PNG_WIRE_BYTES, MAX_PNG_DIM, MAX_PNG_DECODED_BYTES).map_err(|e| {
+            format!(
+                "failed to decode FORMA_SIM_CAPTURE_PNG {}: {e}",
+                png_path.display()
+            )
+        })?;
+    if buffer.width == 0 || buffer.height == 0 {
+        return Err(format!(
+            "FORMA_SIM_CAPTURE_PNG {} has zero dimensions ({}x{})",
+            png_path.display(),
+            buffer.width,
+            buffer.height
+        ));
+    }
+    let expected_len = (buffer.width as usize)
+        .checked_mul(buffer.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "sim capture RGBA byte count overflow".to_owned())?;
+    if buffer.rgba.len() != expected_len {
+        return Err(format!(
+            "FORMA_SIM_CAPTURE_PNG {} RGBA length mismatch ({} != {expected_len})",
+            png_path.display(),
+            buffer.rgba.len()
+        ));
+    }
+    let first_px = [
+        buffer.rgba[0],
+        buffer.rgba[1],
+        buffer.rgba[2],
+        buffer.rgba[3],
+    ];
+    let has_variation = buffer
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| *px != first_px);
+    if !has_variation {
+        return Err(format!(
+            "FORMA_SIM_CAPTURE_PNG {} is blank/uniform (all pixels RGBA {:?})",
+            png_path.display(),
+            first_px
+        ));
+    }
+    let renderer = renderer_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || default_sim_renderer(active_platform).to_owned(),
+            str::to_owned,
+        );
+    let png = encode_png(&buffer).map_err(|e| format!("encode_png failed for sim capture: {e}"))?;
+    Ok(BackendCapturedFrame {
+        backend: CaptureBackend::Sim,
+        renderer,
+        scene: scene.to_owned(),
+        buffer,
+        png,
+        encoded_blurs: None,
+        hdr_target_format: None,
+    })
 }
 
 fn verify_frame_against_png(
@@ -2035,6 +2122,21 @@ fn verify_frame_against_png(
 
 /// Run cross-backend golden verification (`--check`) or baseline generation (`--update`).
 pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i32), CliError> {
+    let sim_png = std::env::var_os("FORMA_SIM_CAPTURE_PNG")
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map(PathBuf::from);
+    let sim_renderer = std::env::var("FORMA_SIM_CAPTURE_RENDERER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    run_capture_backends_with_sim_env(config, sim_png.as_deref(), sim_renderer.as_deref())
+}
+
+fn run_capture_backends_with_sim_env(
+    config: &BackendCaptureConfig,
+    sim_png: Option<&Path>,
+    sim_renderer: Option<&str>,
+) -> Result<(String, i32), CliError> {
     let active_platform = match config.platform.as_deref() {
         Some(raw) => validate_platform_id(raw)?,
         None => default_platform_id(),
@@ -2103,13 +2205,26 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
             },
             CaptureBackend::Sim => {
                 for scene in scenes {
-                    failures.push(unavailable_entry(
-                        &entry_platform,
-                        backend,
-                        &scene,
-                        "runner-pending",
-                        "sim runner not attached (runner-pending)".to_owned(),
-                    ));
+                    if let Some(png_path) = sim_png {
+                        match capture_sim_scene(&active_platform, &scene, png_path, sim_renderer) {
+                            Ok(frame) => captured.push(frame),
+                            Err(error) => failures.push(unavailable_entry(
+                                &entry_platform,
+                                backend,
+                                &scene,
+                                "unavailable",
+                                error,
+                            )),
+                        }
+                    } else {
+                        failures.push(unavailable_entry(
+                            &entry_platform,
+                            backend,
+                            &scene,
+                            "runner-pending",
+                            "sim runner not attached (runner-pending)".to_owned(),
+                        ));
+                    }
                 }
             }
         }
@@ -2184,133 +2299,118 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
         return Ok((render_report_json(&report)?, EXIT_OK));
     }
 
-    let manifest_info = load_manifest_for_check(&config.goldens_dir)?;
     let mut results = Vec::with_capacity(captured.len() + failures.len());
-    for frame in &captured {
-        let entry_platform = entry_platform_for(frame.backend, &active_platform);
-        match manifest_info.as_ref() {
-            Some((2, manifest)) => {
-                let key = format!(
-                    "{entry_platform}/{}/{}",
-                    frame.backend.as_str(),
-                    frame.scene
-                );
-                let Some(entry) = manifest.get("entries").and_then(|e| e.get(&key)) else {
+    if !captured.is_empty() {
+        let (_version, manifest) = load_manifest_for_check(&config.goldens_dir)?;
+        for frame in &captured {
+            let entry_platform = entry_platform_for(frame.backend, &active_platform);
+            let key = format!(
+                "{entry_platform}/{}/{}",
+                frame.backend.as_str(),
+                frame.scene
+            );
+            let Some(entry) = manifest.get("entries").and_then(|e| e.get(&key)) else {
+                results.push(unavailable_entry(
+                    &entry_platform,
+                    frame.backend,
+                    &frame.scene,
+                    "pending-ci-remote",
+                    format!("manifest missing v2 entry `{key}`"),
+                ));
+                continue;
+            };
+            let status_val = entry.get("status");
+            match status_val {
+                None => {
                     results.push(unavailable_entry(
                         &entry_platform,
                         frame.backend,
                         &frame.scene,
                         "pending-ci-remote",
-                        format!("manifest missing v2 entry `{key}`"),
+                        format!("manifest entry `{key}` missing status"),
                     ));
                     continue;
-                };
-                let status_val = entry.get("status");
-                let status = match status_val {
-                    None => {
+                }
+                Some(v) => match v.as_str() {
+                    Some("PENDING-CI-REMOTE") => {
                         results.push(unavailable_entry(
                             &entry_platform,
                             frame.backend,
                             &frame.scene,
                             "pending-ci-remote",
-                            format!("manifest entry `{key}` missing status"),
+                            format!("baseline `{key}` is PENDING-CI-REMOTE"),
                         ));
                         continue;
                     }
-                    Some(v) => match v.as_str() {
-                        Some("PENDING-CI-REMOTE") => {
-                            results.push(unavailable_entry(
-                                &entry_platform,
-                                frame.backend,
-                                &frame.scene,
-                                "pending-ci-remote",
-                                format!("baseline `{key}` is PENDING-CI-REMOTE"),
-                            ));
-                            continue;
-                        }
-                        Some("verified") => "verified",
-                        Some(other) => {
-                            results.push(unavailable_entry(
-                                &entry_platform,
-                                frame.backend,
-                                &frame.scene,
-                                "manifest-sha-mismatch",
-                                format!("manifest entry `{key}` has non-verified status `{other}`"),
-                            ));
-                            continue;
-                        }
-                        None => {
-                            results.push(unavailable_entry(
-                                &entry_platform,
-                                frame.backend,
-                                &frame.scene,
-                                "manifest-sha-mismatch",
-                                format!("manifest entry `{key}` has non-string status"),
-                            ));
-                            continue;
-                        }
-                    },
-                };
-                let _ = status;
-                let Some(rel_str) = entry.get("path").and_then(Value::as_str) else {
-                    results.push(unavailable_entry(
-                        &entry_platform,
-                        frame.backend,
-                        &frame.scene,
-                        "manifest-sha-mismatch",
-                        format!("verified manifest entry `{key}` missing string path"),
-                    ));
-                    continue;
-                };
-                let Some(expected_sha) = entry
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_valid_sha256_hex(s))
-                else {
-                    results.push(unavailable_entry(
-                        &entry_platform,
-                        frame.backend,
-                        &frame.scene,
-                        "manifest-sha-mismatch",
-                        format!(
-                            "verified manifest entry `{key}` missing valid 64-char lowercase hex sha256"
-                        ),
-                    ));
-                    continue;
-                };
-                let rel_path = match validate_relative_golden_path(rel_str) {
-                    Ok(p) => p,
-                    Err(err) => {
+                    Some("verified") => {}
+                    Some(other) => {
                         results.push(unavailable_entry(
                             &entry_platform,
                             frame.backend,
                             &frame.scene,
                             "manifest-sha-mismatch",
-                            err.message,
+                            format!("manifest entry `{key}` has non-verified status `{other}`"),
                         ));
                         continue;
                     }
-                };
-                let golden_path = config.goldens_dir.join(rel_path);
-                results.push(verify_frame_against_png(
-                    &entry_platform,
-                    frame,
-                    &golden_path,
-                    Some(expected_sha),
-                ));
+                    None => {
+                        results.push(unavailable_entry(
+                            &entry_platform,
+                            frame.backend,
+                            &frame.scene,
+                            "manifest-sha-mismatch",
+                            format!("manifest entry `{key}` has non-string status"),
+                        ));
+                        continue;
+                    }
+                },
             }
-            _ => {
-                let golden_path = config
-                    .goldens_dir
-                    .join(frame.backend.as_str())
-                    .join(format!("{}.png", frame.scene));
-                results.push(verify_frame_against_png(
+            let Some(rel_str) = entry.get("path").and_then(Value::as_str) else {
+                results.push(unavailable_entry(
                     &entry_platform,
-                    frame,
-                    &golden_path,
-                    None,
+                    frame.backend,
+                    &frame.scene,
+                    "manifest-sha-mismatch",
+                    format!("verified manifest entry `{key}` missing string path"),
                 ));
-            }
+                continue;
+            };
+            let Some(expected_sha) = entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_sha256_hex(s))
+            else {
+                results.push(unavailable_entry(
+                    &entry_platform,
+                    frame.backend,
+                    &frame.scene,
+                    "manifest-sha-mismatch",
+                    format!(
+                        "verified manifest entry `{key}` missing valid 64-char lowercase hex sha256"
+                    ),
+                ));
+                continue;
+            };
+            let rel_path = match validate_relative_golden_path(rel_str) {
+                Ok(p) => p,
+                Err(err) => {
+                    results.push(unavailable_entry(
+                        &entry_platform,
+                        frame.backend,
+                        &frame.scene,
+                        "manifest-sha-mismatch",
+                        err.message,
+                    ));
+                    continue;
+                }
+            };
+            let golden_path = config.goldens_dir.join(rel_path);
+            results.push(verify_frame_against_png(
+                &entry_platform,
+                frame,
+                &golden_path,
+                Some(expected_sha),
+            ));
         }
     }
     results.extend(failures);
@@ -4140,5 +4240,184 @@ mod tests {
                 assert_eq!(entry["color_space"], Value::String(meta.color_space.into()));
             }
         }
+    }
+
+    #[test]
+    fn load_manifest_for_check_rejects_v1_and_missing() {
+        let dir = unique_temp_dir("forma-capture-manifest-strict-v2");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("manifest.json");
+
+        // 1. Missing manifest.json must return EXIT_IO (never Ok(None)).
+        let missing_err = load_manifest_for_check(&dir)
+            .expect_err("missing manifest.json must fail with EXIT_IO");
+        assert_eq!(missing_err.code, EXIT_IO);
+
+        // 2. Corrupt JSON must return EXIT_IO.
+        std::fs::write(&manifest_path, b"{not valid json").unwrap();
+        let corrupt_err = load_manifest_for_check(&dir)
+            .expect_err("corrupt manifest.json must fail with EXIT_IO");
+        assert_eq!(corrupt_err.code, EXIT_IO);
+
+        // 3. schema_version = 1 must return EXIT_IO.
+        let v1 = json!({
+            "schema_version": 1,
+            "platforms": {},
+            "entries": {}
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
+        let v1_err = load_manifest_for_check(&dir)
+            .expect_err("schema_version = 1 manifest must fail with EXIT_IO");
+        assert_eq!(v1_err.code, EXIT_IO);
+
+        // 4. schema_version = 2 succeeds.
+        let v2 = json!({
+            "schema_version": GOLDEN_MANIFEST_SCHEMA_VERSION,
+            "platforms": {},
+            "entries": {}
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&v2).unwrap()).unwrap();
+        assert!(load_manifest_for_check(&dir).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_sim_from_env_round_trips_and_rejects_blank() {
+        let dir = unique_temp_dir("forma-capture-sim-env");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid non-uniform 16x16 RGBA PNG.
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let idx = ((y * 16 + x) * 4) as usize;
+                rgba[idx] = (x * 16) as u8;
+                rgba[idx + 1] = (y * 16) as u8;
+                rgba[idx + 2] = 128;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let valid_png = encode_png(&PixelBuffer {
+            width: 16,
+            height: 16,
+            rgba,
+        })
+        .unwrap();
+        let valid_path = dir.join("sim-valid.png");
+        std::fs::write(&valid_path, &valid_png).unwrap();
+
+        // Blank/solid dummy PNG must be rejected loudly.
+        let blank_png = encode_png(&PixelBuffer {
+            width: 16,
+            height: 16,
+            rgba: vec![255u8; 16 * 16 * 4],
+        })
+        .unwrap();
+        let blank_path = dir.join("sim-blank.png");
+        std::fs::write(&blank_path, &blank_png).unwrap();
+
+        let goldens_dir = dir.join("goldens");
+        let make_cfg = |platform: &str, update: bool| BackendCaptureConfig {
+            backends: vec![CaptureBackend::Sim],
+            scenes: Vec::new(),
+            goldens_dir: goldens_dir.clone(),
+            update,
+            web_pkg: None,
+            platform: Some(platform.to_owned()),
+        };
+
+        // Unset sim PNG returns honest runner-pending (EXIT_GATE).
+        let (unset_out, unset_code) =
+            run_capture_backends_with_sim_env(&make_cfg("android-emu", false), None, None).unwrap();
+        assert_eq!(unset_code, EXIT_GATE, "{unset_out}");
+        let unset_json: Value = serde_json::from_str(&unset_out).unwrap();
+        assert_eq!(unset_json["results"][0]["status"], "runner-pending");
+
+        // Blank PNG rejected on --update without writing manifest.json.
+        let (blank_out, blank_code) = run_capture_backends_with_sim_env(
+            &make_cfg("android-emu", true),
+            Some(&blank_path),
+            None,
+        )
+        .unwrap();
+        assert_eq!(blank_code, EXIT_IO, "{blank_out}");
+        let blank_json: Value = serde_json::from_str(&blank_out).unwrap();
+        assert_eq!(blank_json["overall_pass"], Value::Bool(false));
+        assert_eq!(blank_json["results"][0]["status"], "unavailable");
+        assert!(!goldens_dir.join("manifest.json").exists());
+
+        // Missing PNG rejected on --update without writing manifest.json.
+        let (miss_out, miss_code) = run_capture_backends_with_sim_env(
+            &make_cfg("ios-sim", true),
+            Some(&dir.join("does-not-exist.png")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(miss_code, EXIT_IO, "{miss_out}");
+        assert!(!goldens_dir.join("manifest.json").exists());
+
+        // Round-trip --update then --check for both android-emu and ios-sim.
+        for (platform, expected_renderer) in [
+            ("android-emu", "angle-swiftshader"),
+            ("ios-sim", "metal-sim"),
+        ] {
+            let (upd_out, upd_code) = run_capture_backends_with_sim_env(
+                &make_cfg(platform, true),
+                Some(&valid_path),
+                None,
+            )
+            .unwrap();
+            assert_eq!(upd_code, EXIT_OK, "{platform} update: {upd_out}");
+
+            let (chk_out, chk_code) = run_capture_backends_with_sim_env(
+                &make_cfg(platform, false),
+                Some(&valid_path),
+                None,
+            )
+            .unwrap();
+            assert_eq!(chk_code, EXIT_OK, "{platform} check: {chk_out}");
+            let chk_json: Value = serde_json::from_str(&chk_out).unwrap();
+            assert_eq!(chk_json["overall_pass"], Value::Bool(true));
+            assert_eq!(chk_json["results"][0]["renderer"], expected_renderer);
+            assert_eq!(chk_json["results"][0]["status"], "pass");
+            assert_eq!(chk_json["results"][0]["max_channel_diff"], Value::from(0));
+            assert_eq!(chk_json["results"][0]["ssim"], Value::from(1.0));
+        }
+
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(goldens_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        for (platform, expected_renderer) in [
+            ("android-emu", "angle-swiftshader"),
+            ("ios-sim", "metal-sim"),
+        ] {
+            assert_eq!(manifest["platforms"][platform]["status"], "verified");
+            let key = format!("{platform}/sim/default");
+            let entry = &manifest["entries"][&key];
+            assert_eq!(entry["status"], "verified");
+            assert_eq!(entry["renderer"], expected_renderer);
+            assert_eq!(entry["width"], Value::from(16));
+            assert_eq!(entry["height"], Value::from(16));
+            assert_eq!(entry["capture_host"], host_platform_id());
+            assert_eq!(entry["path"], format!("{platform}/sim/default.png"));
+            assert!(entry["sha256"].as_str().is_some_and(is_valid_sha256_hex));
+        }
+
+        // Renderer override is honored.
+        let (ovr_out, ovr_code) = run_capture_backends_with_sim_env(
+            &make_cfg("android-emu", true),
+            Some(&valid_path),
+            Some("vulkan-emu"),
+        )
+        .unwrap();
+        assert_eq!(ovr_code, EXIT_OK, "{ovr_out}");
+        let ovr_json: Value = serde_json::from_str(&ovr_out).unwrap();
+        assert_eq!(ovr_json["results"][0]["renderer"], "vulkan-emu");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

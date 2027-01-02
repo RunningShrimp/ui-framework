@@ -1056,7 +1056,7 @@
   },
   "platforms": {
     "android-emu": {
-      "arch": "x86_64",
+      "arch": "arm64-v8a",
       "gpu_driver": "angle-swiftshader",
       "os": "android",
       "runner": "macos-latest",

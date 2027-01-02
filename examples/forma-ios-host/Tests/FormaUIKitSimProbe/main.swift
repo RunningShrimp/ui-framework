@@ -1,8 +1,11 @@
 #if canImport(UIKit)
+import CoreGraphics
 import FormaUniFFI
 import Foundation
+import ImageIO
 import QuartzCore
 import UIKit
+import UniformTypeIdentifiers
 
 private func simAppendU16(_ out: inout [UInt8], _ value: UInt16) {
     withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
@@ -60,6 +63,80 @@ private func makeSimFuicTextInputBatch(text: String = "Hi", label: String = "Nam
     simAppendU32(&out, commandCount)
     out.append(contentsOf: body)
     return Data(out)
+}
+
+private enum SimCaptureError: Error {
+    case invalidDimensions(UInt32, UInt32)
+    case rgbaLengthMismatch(Int, Int)
+    case blankFrame
+    case imageCreateFailed
+    case destinationCreateFailed
+    case finalizeFailed
+}
+
+private func writeDeterministicSimCapturePng(to outPath: String) throws -> (width: Int, height: Int) {
+    let captureBridge = try FormaUniffiBridge(width: 320, height: 240, platform: .ios)
+    _ = try captureBridge.applyFuic(makeSimFuicTextInputBatch(text: "Hi", label: "Name"))
+    _ = try captureBridge.tick()
+    let frame = try captureBridge.session.renderRgba()
+    let width = Int(frame.width)
+    let height = Int(frame.height)
+    guard width > 0, height > 0 else {
+        throw SimCaptureError.invalidDimensions(frame.width, frame.height)
+    }
+    let expectedBytes = width * height * 4
+    let rawBytes = [UInt8](frame.rgba)
+    guard rawBytes.count == expectedBytes else {
+        throw SimCaptureError.rgbaLengthMismatch(rawBytes.count, expectedBytes)
+    }
+    let firstPixel = rawBytes[0..<4]
+    var hasVariation = false
+    var idx = 4
+    while idx < rawBytes.count {
+        if rawBytes[idx..<(idx + 4)] != firstPixel {
+            hasVariation = true
+            break
+        }
+        idx += 4
+    }
+    guard hasVariation else {
+        throw SimCaptureError.blankFrame
+    }
+
+    let outUrl = URL(fileURLWithPath: outPath)
+    let parentDir = outUrl.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+    let cfData = Data(rawBytes) as CFData
+    guard let provider = CGDataProvider(data: cfData),
+          let cgImage = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: width * 4,
+              space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: false,
+              intent: .defaultIntent
+          ) else {
+        throw SimCaptureError.imageCreateFailed
+    }
+    guard let destination = CGImageDestinationCreateWithURL(
+        outUrl as CFURL,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else {
+        throw SimCaptureError.destinationCreateFailed
+    }
+    CGImageDestinationAddImage(destination, cgImage, nil)
+    guard CGImageDestinationFinalize(destination) else {
+        throw SimCaptureError.finalizeFailed
+    }
+    return (width, height)
 }
 
 @MainActor
@@ -438,7 +515,20 @@ private func runProbe() {
         return
     }
 
-    // 6. Teardown
+    // 6. Optional deterministic sim golden frame capture (zero status-bar clock drift)
+    if let captureOut = ProcessInfo.processInfo.environment["FORMA_IOS_SIM_CAPTURE_OUT"],
+       !captureOut.isEmpty {
+        do {
+            let size = try writeDeterministicSimCapturePng(to: captureOut)
+            print("FORMA_IOS_SIM_CAPTURE_WRITTEN path=\(captureOut) size=\(size.width)x\(size.height)")
+            passedChecks += 1
+        } catch {
+            expect(false, "writeDeterministicSimCapturePng failed: \(error)")
+            return
+        }
+    }
+
+    // 7. Teardown
     view.teardown()
     registry.destroyScene(id: sceneId)
     expect(registry.scene(id: sceneId) == nil, "destroyScene removes probe session")

@@ -442,8 +442,9 @@ public final class FormaMetalView: UIView, UITextInput {
                 object: nil,
                 queue: .main
             ) { [weak self] note in
+                let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
                 MainActor.assumeIsolated {
-                    self?.handleKeyboardWillChangeFrame(note)
+                    self?.handleKeyboardWillChangeFrame(endFrame)
                 }
             }
         }
@@ -486,14 +487,13 @@ public final class FormaMetalView: UIView, UITextInput {
         }
     }
 
-    private func handleKeyboardWillChangeFrame(_ notification: Notification) {
-        guard let window,
-              let rawValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else {
+    private func handleKeyboardWillChangeFrame(_ endFrame: CGRect?) {
+        guard let window, let endFrame else {
             resetKeyboardInset()
             return
         }
         // Convert both rects into `self` coordinate space so comparison stays exact across rotations/Split View.
-        let kbFrameInView = convert(rawValue.cgRectValue, from: window.screen.coordinateSpace)
+        let kbFrameInView = convert(endFrame, from: window.screen.coordinateSpace)
         let overlap = FormaSceneRegistry.computeKeyboardOverlapBottom(
             viewFrame: bounds,
             keyboardEndFrame: kbFrameInView

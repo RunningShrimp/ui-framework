@@ -6,8 +6,8 @@
 # and pixel7_api35 AVD (or an attached device).
 #
 # Evidence written to /tmp/forma-android-e2e/:
-#   before.png, catalog.png, knobs.png, after.png, android-e2e.png,
-#   logcat.txt, interaction-log.txt, ax-tree.json, elf-pt-load.txt,
+#   before.png, sim-default.png, catalog.png, knobs.png, after.png, android-e2e.png,
+#   boot-logcat.txt, logcat.txt, interaction-log.txt, ax-tree.json, elf-pt-load.txt,
 #   forma-e2e.apk, am-start.txt, taps.txt.
 
 set -euo pipefail
@@ -227,6 +227,136 @@ done
 step "capture before.png (Preview tab 0)"
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/before.png"
 
+# Emit deterministic app-content PNG excluding OS status/navigation/cutout insets (zero clock/bar drift).
+wait_for_log 'e2e_display ' 'display metrics' 5
+"$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/boot-logcat.txt"
+python3 - "$EVIDENCE_DIR/before.png" "$EVIDENCE_DIR/boot-logcat.txt" "$EVIDENCE_DIR/sim-default.png" <<'PY'
+import math, re, struct, sys, zlib
+
+in_png, log_path, out_png = sys.argv[1], sys.argv[2], sys.argv[3]
+log_text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+
+disp_matches = re.findall(r"e2e_display\s+\d+x\d+\s+logical\s+\d+x\d+\s+render\s+\d+x\d+\s+dpr=([0-9.]+)", log_text)
+if not disp_matches:
+    sys.stderr.write("ERROR: missing e2e_display dpr in boot-logcat.txt\n")
+    sys.exit(1)
+dpr = float(disp_matches[-1])
+if not math.isfinite(dpr) or dpr <= 0.0:
+    sys.stderr.write(f"ERROR: invalid dpr={dpr}\n")
+    sys.exit(1)
+
+safe_matches = re.findall(
+    r"e2e_safe_area\s+top=([0-9.]+)\s+right=([0-9.]+)\s+bottom=([0-9.]+)\s+left=([0-9.]+)",
+    log_text,
+)
+top_dp, right_dp, bottom_dp, left_dp = (float(v) for v in safe_matches[-1]) if safe_matches else (0.0, 0.0, 0.0, 0.0)
+
+def inset_px(dp: float) -> int:
+    # Add 0.1 dp to absorb :.1f formatting truncation in e2e_safe_area logs so no bar edge leaks.
+    return 0 if dp <= 0.0 else math.ceil((dp + 0.1) * dpr)
+
+top_px, right_px, bottom_px, left_px = (inset_px(v) for v in (top_dp, right_dp, bottom_dp, left_dp))
+
+def read_png_rgba(path: str):
+    data = open(path, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("invalid PNG signature")
+    pos = 8
+    ihdr = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if ihdr is None:
+        raise ValueError("missing IHDR")
+    w, h, bit_depth, color_type, comp, flt, interlace = ihdr
+    if bit_depth != 8 or interlace != 0 or color_type not in (2, 6):
+        raise ValueError(f"unsupported PNG format depth={bit_depth} color={color_type} interlace={interlace}")
+    bpp = 4 if color_type == 6 else 3
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) != h * (1 + stride):
+        raise ValueError(f"unexpected raw length {len(raw)}")
+    recon = bytearray(h * stride)
+
+    def paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    for y in range(h):
+        ftype = raw[y * (1 + stride)]
+        row_src = y * (1 + stride) + 1
+        row_dst = y * stride
+        prev_dst = (y - 1) * stride
+        for x in range(stride):
+            val = raw[row_src + x]
+            a = recon[row_dst + x - bpp] if x >= bpp else 0
+            b = recon[prev_dst + x] if y > 0 else 0
+            c = recon[prev_dst + x - bpp] if (y > 0 and x >= bpp) else 0
+            if ftype == 0:
+                recon[row_dst + x] = val
+            elif ftype == 1:
+                recon[row_dst + x] = (val + a) & 0xFF
+            elif ftype == 2:
+                recon[row_dst + x] = (val + b) & 0xFF
+            elif ftype == 3:
+                recon[row_dst + x] = (val + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                recon[row_dst + x] = (val + paeth(a, b, c)) & 0xFF
+            else:
+                raise ValueError(f"unsupported PNG filter {ftype}")
+    if bpp == 4:
+        return w, h, bytes(recon)
+    rgba = bytearray(w * h * 4)
+    for i in range(w * h):
+        rgba[i * 4:i * 4 + 3] = recon[i * 3:i * 3 + 3]
+        rgba[i * 4 + 3] = 255
+    return w, h, bytes(rgba)
+
+def write_png_rgba(path: str, w: int, h: int, rgba: bytes):
+    def chunk(ctype: bytes, body: bytes) -> bytes:
+        crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
+        return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
+    stride = w * 4
+    raw = bytearray(h * (1 + stride))
+    for y in range(h):
+        raw[y * (1 + stride)] = 0
+        raw[y * (1 + stride) + 1:(y + 1) * (1 + stride)] = rgba[y * stride:(y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+    open(path, "wb").write(png)
+
+w, h, rgba = read_png_rgba(in_png)
+x0, y0 = min(left_px, w), min(top_px, h)
+x1, y1 = max(x0, w - right_px), max(y0, h - bottom_px)
+cw, ch = x1 - x0, y1 - y0
+if cw <= 0 or ch <= 0:
+    sys.stderr.write(f"ERROR: invalid cropped sim-default dims {cw}x{ch} from {w}x{h} insets=({top_px},{right_px},{bottom_px},{left_px})\n")
+    sys.exit(1)
+cropped = bytearray(cw * ch * 4)
+for y in range(ch):
+    src_off = ((y0 + y) * w + x0) * 4
+    dst_off = y * cw * 4
+    cropped[dst_off:dst_off + cw * 4] = rgba[src_off:src_off + cw * 4]
+first = bytes(cropped[:4])
+if not any(bytes(cropped[i:i + 4]) != first for i in range(4, len(cropped), 4)):
+    sys.stderr.write("ERROR: cropped sim-default.png is blank/uniform\n")
+    sys.exit(1)
+write_png_rgba(out_png, cw, ch, bytes(cropped))
+print(f"wrote sim-default.png: {cw}x{ch} (cropped from {w}x{h}, insets px t={top_px} r={right_px} b={bottom_px} l={left_px}, dpr={dpr:.3f})")
+PY
+
 # Step 1: Catalog (12 stories)
 tap_action "mobile:1" 'e2e_state .* tab=1 '
 step "capture catalog.png (Catalog tab 1)"
@@ -309,6 +439,7 @@ E2E_INPUTS=$(grep -c 'e2e_input' "$EVIDENCE_DIR/logcat.txt" || true)
 E2E_IME=$(grep -cE 'e2e_ime len=[1-9][0-9]* query=.*FormaIME' "$EVIDENCE_DIR/logcat.txt" || true)
 shasum -a 256 \
   "$EVIDENCE_DIR/before.png" \
+  "$EVIDENCE_DIR/sim-default.png" \
   "$EVIDENCE_DIR/catalog.png" \
   "$EVIDENCE_DIR/knobs.png" \
   "$EVIDENCE_DIR/after.png" \

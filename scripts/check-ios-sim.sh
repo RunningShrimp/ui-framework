@@ -10,12 +10,13 @@
 #
 # Live simulator mode (--run-sim):
 #   Runs all default checks, runs scripts/check-ios-rquickjs.sh (compile/bindgen check
-#   only; in-simulator JS eval and tests/goldens/sim/ + CaptureBackend::Sim are
-#   tracked follow-ups),
+#   only; in-simulator JS eval is a tracked follow-up),
 #   builds forma-platform --lib unit tests for aarch64-apple-ios-sim, boots an
 #   available iPhone simulator if not already Booted (with EXIT-trap shutdown),
 #   executes the Rust test binary via `xcrun simctl spawn`, and compiles + runs
 #   Tests/FormaUIKitSimProbe/main.swift inside the booted simulator.
+#   When FORMA_IOS_SIM_CAPTURE_OUT is set, emits one deterministic RGBA8 PNG frame
+#   from FormaUniFFI/CoreGraphics inside the booted simulator to that path.
 
 set -euo pipefail
 
@@ -316,15 +317,26 @@ xcrun --sdk iphonesimulator swiftc \
   -framework CoreText \
   -framework CoreVideo \
   -framework Foundation \
+  -framework ImageIO \
   -framework Metal \
+  -framework UniformTypeIdentifiers \
   "${SWIFT_SRCS[@]}" \
   "$PROBE_MAIN" \
   "$TMP_UNIFFI_DIR/libFormaUniFFI.a" \
   "$SIM_LIB" \
   -o "$TMP_UIKIT_BIN"
 step "spawn: xcrun simctl spawn $SIM_UDID $TMP_UIKIT_BIN"
-PROBE_OUT=$(xcrun simctl spawn "$SIM_UDID" "$TMP_UIKIT_BIN")
-echo "$PROBE_OUT"
+if [[ -n "${FORMA_IOS_SIM_CAPTURE_OUT:-}" ]]; then
+  mkdir -p "$(dirname "$FORMA_IOS_SIM_CAPTURE_OUT")"
+  rm -f "$FORMA_IOS_SIM_CAPTURE_OUT"
+  PROBE_OUT=$(SIMCTL_CHILD_FORMA_IOS_SIM_CAPTURE_OUT="$FORMA_IOS_SIM_CAPTURE_OUT" xcrun simctl spawn "$SIM_UDID" "$TMP_UIKIT_BIN")
+  echo "$PROBE_OUT"
+  [[ -s "$FORMA_IOS_SIM_CAPTURE_OUT" ]] || die "expected deterministic capture PNG missing or empty: $FORMA_IOS_SIM_CAPTURE_OUT"
+  step "wrote deterministic sim capture PNG: $FORMA_IOS_SIM_CAPTURE_OUT"
+else
+  PROBE_OUT=$(xcrun simctl spawn "$SIM_UDID" "$TMP_UIKIT_BIN")
+  echo "$PROBE_OUT"
+fi
 if ! printf '%s\n' "$PROBE_OUT" | grep -qF 'FORMA_IOS_UIKIT_SIM_PROBE PASS'; then
   die "FormaUIKitSimProbe output missing expected 'FORMA_IOS_UIKIT_SIM_PROBE PASS' marker"
 fi
