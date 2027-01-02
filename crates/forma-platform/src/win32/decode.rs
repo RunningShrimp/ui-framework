@@ -810,7 +810,12 @@ pub(crate) const fn should_balance_com_init(hr: i32) -> bool {
 pub fn build_open_dialog_filter_specs(extensions: &[String]) -> Option<(String, String)> {
     let patterns: Vec<String> = extensions
         .iter()
-        .map(|ext| ext.trim().trim_start_matches('.').replace('\0', ""))
+        .map(|ext| {
+            ext.replace('\0', "")
+                .trim()
+                .trim_start_matches(['*', '.'])
+                .to_owned()
+        })
         .filter(|ext| !ext.is_empty())
         .map(|ext| format!("*.{ext}"))
         .collect();
@@ -2872,6 +2877,10 @@ mod tests {
         assert_eq!(
             build_open_dialog_filter_specs(&[".rs".to_owned(), "toml".to_owned(), String::new()]),
             Some(("Allowed Files".to_owned(), "*.rs;*.toml".to_owned()))
+        );
+        assert_eq!(
+            build_open_dialog_filter_specs(&["*.rs".to_owned(), "*.".to_owned(), ".".to_owned()]),
+            Some(("Allowed Files".to_owned(), "*.rs".to_owned()))
         );
         assert_eq!(build_open_dialog_filter_specs(&[]), None);
         assert_eq!(

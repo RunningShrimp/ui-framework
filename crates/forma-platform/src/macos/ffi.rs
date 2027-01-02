@@ -125,7 +125,8 @@ thread_local! {
     static TRAY_SHELL_EVENTS: RefCell<VecDeque<crate::shell::ShellEvent>> =
         const { RefCell::new(VecDeque::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
-    static AX_CUSTOM_ACTIONS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+    static AX_CUSTOM_ACTIONS: RefCell<VecDeque<(u64, String)>> =
+        const { RefCell::new(VecDeque::new()) };
     static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
     static MAC_IME_HIT_TESTS: RefCell<BTreeMap<u64, ImeHitTestSnapshot>> = const { RefCell::new(BTreeMap::new()) };
@@ -233,7 +234,10 @@ define_class!(
                 let Ok(mut q) = queue.try_borrow_mut() else {
                     return false;
                 };
-                q.push((ivars.node_id, ivars.action_name.clone()));
+                if q.len() >= MAX_TRAY_SHELL_EVENTS {
+                    let _ = q.pop_front();
+                }
+                q.push_back((ivars.node_id, ivars.action_name.clone()));
                 true
             })
         }
@@ -303,7 +307,12 @@ pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
 
 /// Drain queued executable `NSAccessibilityCustomAction` invocations `(packed_node_id, name)`.
 pub(crate) fn take_ax_custom_actions() -> Vec<(u64, String)> {
-    AX_CUSTOM_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+    AX_CUSTOM_ACTIONS.with(|queue| {
+        queue
+            .try_borrow_mut()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// 计算字符串的 UTF-16 码元长度（emoji 代理对计为 2）。
@@ -2576,7 +2585,35 @@ pub(crate) fn create_status_item(
                     &NSString::from_str(""),
                 )
             };
-            let tag = TRAY_MENU_TABLE.with(|table| table.borrow_mut().insert(tray_id, entry.id));
+            let tag = match TRAY_MENU_TABLE.with(|table| {
+                table
+                    .try_borrow_mut()
+                    .map(|mut t| t.insert(tray_id, entry.id))
+            }) {
+                Ok(tag) => tag,
+                Err(_) => {
+                    if let Some(button) = item.button(mtm) {
+                        // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
+                        unsafe {
+                            button.setTarget(None);
+                            button.setAction(None);
+                        }
+                    }
+                    for idx in 0..menu.numberOfItems() {
+                        if let Some(existing) = menu.itemAtIndex(idx) {
+                            // SAFETY: clearing weak target/action before returning `Err` and dropping `target`.
+                            unsafe {
+                                existing.setTarget(None);
+                                existing.setAction(None);
+                            }
+                        }
+                    }
+                    bar.removeStatusItem(&item);
+                    return Err(FormaError::InvalidOperation {
+                        reason: "macOS tray menu table is already borrowed".to_owned(),
+                    });
+                }
+            };
             mi.setTag(tag);
             // SAFETY: `target` stays alive inside `MacTrayItem` and is cleared in `remove_status_item`.
             unsafe {
@@ -3212,7 +3249,9 @@ fn static_notif_settings_block() -> &'static ObjCSettingsGlobalBlock {
     })
 }
 
-unsafe extern "C" fn noop_notification_auth_completion(
+// SAFETY: Objective-C block ABI callback matching `void (^)(BOOL, NSError * _Nullable)` in
+// `UNUserNotificationCenter.h:53`; writes only to the lock-free `NOTIF_AUTH_STATUS` atomic.
+unsafe extern "C" fn record_notification_auth_completion(
     _block: *const ObjCGlobalBlock,
     granted: objc2::runtime::Bool,
     error: *mut AnyObject,
@@ -3231,7 +3270,7 @@ fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
             isa,
             flags: BLOCK_IS_GLOBAL,
             reserved: 0,
-            invoke: noop_notification_auth_completion,
+            invoke: record_notification_auth_completion,
             descriptor: &raw const NOTIF_AUTH_BLOCK_DESCRIPTOR,
         }))
     })
@@ -3239,8 +3278,10 @@ fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
 
 /// Queries macOS notification authorization status asynchronously without blocking the main thread.
 ///
-/// Defaults to [`PermissionStatus::PromptRequired`] until `UNUserNotificationCenter` delivers an
-/// actual OS status (never fakes `Granted`).
+/// Dispatches `getNotificationSettingsWithCompletionHandler:` (deadlock-safe) and immediately
+/// returns the cached `NOTIF_AUTH_STATUS` value: the first call returns
+/// [`PermissionStatus::PromptRequired`], and subsequent calls reflect the latest completed OS
+/// callback (never fakes `Granted`).
 pub(crate) fn query_notification_permission(
     _mtm: MainThreadMarker,
 ) -> Result<crate::shell::PermissionStatus, FormaError> {
@@ -3260,8 +3301,10 @@ pub(crate) fn query_notification_permission(
     ))
 }
 
-/// Requests macOS notification authorization asynchronously with a static global block.
-/// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
+/// Requests macOS notification authorization asynchronously via `record_notification_auth_completion`.
+///
+/// Records the OS decision into `NOTIF_AUTH_STATUS` when the completion callback fires and returns
+/// `Ok(PermissionStatus::PromptRequired)` while the prompt is unresolved — never fakes `Granted`.
 pub(crate) fn request_notification_permission(
     _mtm: MainThreadMarker,
 ) -> Result<crate::shell::PermissionStatus, FormaError> {
@@ -5875,7 +5918,7 @@ mod tests {
         // SAFETY: descriptor points to static `NOTIF_AUTH_BLOCK_DESCRIPTOR`.
         let size = unsafe { (*block.descriptor).size };
         assert_eq!(size, core::mem::size_of::<ObjCGlobalBlock>());
-        // SAFETY: invoke points to `noop_notification_auth_completion` matching `(block, BOOL, NSError*)`.
+        // SAFETY: invoke points to `record_notification_auth_completion` matching `(block, BOOL, NSError*)`.
         unsafe {
             (block.invoke)(block, objc2::runtime::Bool::NO, std::ptr::null_mut());
         }

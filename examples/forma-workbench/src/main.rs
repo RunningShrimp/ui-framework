@@ -617,8 +617,15 @@ mod host {
     }
 
     fn apply_deep_link(app: &mut WorkbenchApp, uri: &str) -> Result<bool, FormaError> {
-        let Some((_, fragment)) = uri.split_once('#') else {
-            eprintln!("forma-workbench: ignoring deep link without router fragment: {uri}");
+        let normalized = match forma_platform::parse_deep_link_uri(uri) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("forma-workbench: rejecting invalid deep link `{uri}`: {err}");
+                return Ok(false);
+            }
+        };
+        let Some((_, fragment)) = normalized.split_once('#') else {
+            eprintln!("forma-workbench: ignoring deep link without router fragment: {normalized}");
             return Ok(false);
         };
         let hash = format!("#{fragment}");
@@ -805,6 +812,19 @@ mod host {
         }
     }
 
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                any(feature = "linux-wayland", feature = "gtk")
+            ),
+            test
+        )),
+        allow(dead_code)
+    )]
     fn resolve_os_theme(dark: bool, high_contrast: bool) -> ThemeMode {
         if high_contrast {
             ThemeMode::HighContrast
@@ -819,6 +839,19 @@ mod host {
     ///
     /// When `explicit_theme` is `true`, OS color-scheme/contrast updates never overwrite the
     /// user-selected theme while `reduced_motion` still propagates.
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                any(feature = "linux-wayland", feature = "gtk")
+            ),
+            test
+        )),
+        allow(dead_code)
+    )]
     fn apply_os_appearance_if_implicit(
         app: &mut WorkbenchApp,
         explicit_theme: bool,
@@ -1905,6 +1938,25 @@ mod host {
                 assert!(!quit);
                 assert!(app.router_hash().contains("ts-counter"));
                 assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+
+                // Invalid or disallowed deep links are rejected without mutating router state.
+                let hash_before = app.router_hash().to_owned();
+                for bad_uri in [
+                    "javascript:alert(1)#case=button",
+                    "no-scheme#case=button&theme=light",
+                ] {
+                    session
+                        .shell
+                        .queued_events
+                        .push_back(OsShellEvent::DeepLinkOpened {
+                            uri: bad_uri.to_owned(),
+                        });
+                    let (dirty, quit) = session.poll_and_route(&mut app).unwrap();
+                    assert!(!dirty);
+                    assert!(!quit);
+                    assert_eq!(app.router_hash(), hash_before);
+                    assert_eq!(app.preview().addons().theme, ThemeMode::Dark);
+                }
 
                 // Quit menu item requests clean shutdown.
                 session

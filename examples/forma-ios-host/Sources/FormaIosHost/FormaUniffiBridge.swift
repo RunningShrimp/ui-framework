@@ -79,10 +79,11 @@ public final class FormaUniffiBridge: Sendable {
         y: Float
     ) throws -> NSRange? {
         guard x.isFinite, y.isFinite, !text.isEmpty else { return nil }
-        if let rect = try session.nodeWorldRect(nodeId: nodeId), rect.width > 0, rect.height > 0 {
-            guard x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height else {
-                return nil
-            }
+        guard let rect = try session.nodeWorldRect(nodeId: nodeId), rect.width > 0, rect.height > 0 else {
+            return nil
+        }
+        guard x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height else {
+            return nil
         }
         guard let offset = try closestUtf16Offset(nodeId: nodeId, text: text, x: x, y: y) else {
             return nil

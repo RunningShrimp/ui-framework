@@ -1191,6 +1191,15 @@ struct FormaIosHostTests {
                 y: 9000
             ) == nil
         )
+        // Missing/unknown node ID fails closed instead of falling through.
+        #expect(
+            try bridge.characterUtf16Range(
+                nodeId: 0xDEAD_BEEF,
+                text: liveGeom.text,
+                x: Float(caret.x),
+                y: Float(caret.y + 4.0)
+            ) == nil
+        )
     }
 }
 

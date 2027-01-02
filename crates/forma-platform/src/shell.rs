@@ -667,6 +667,11 @@ pub trait OsShell {
 
     /// Query current OS permission status.
     ///
+    /// On platforms whose OS permission API delivers results via asynchronous callbacks (e.g.
+    /// macOS `UNUserNotificationCenter`), this returns the cached status without blocking the
+    /// main thread and is therefore eventually consistent (the first call may return
+    /// [`PermissionStatus::PromptRequired`] until the OS callback completes).
+    ///
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] if `PERMISSIONS` is unsupported.
     fn query_permission(&self, _kind: PermissionKind) -> Result<PermissionStatus, FormaError> {

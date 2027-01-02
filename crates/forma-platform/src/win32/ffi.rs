@@ -10006,6 +10006,8 @@ mod tests {
             bottom: 0,
         };
         let mut clipped: BOOL = 1;
+        // SAFETY: `raw` points to a heap-allocated `FormaTextStore` initialized with valid vtables
+        // and `lock_held == true`; `rc` and `clipped` are valid writable stack locals.
         let hr = unsafe { ts_get_text_ext(raw, 1, 0, 4, &mut rc, &mut clipped) };
         assert_eq!(hr, S_OK);
         assert_eq!(clipped, 0);
@@ -10031,6 +10033,8 @@ mod tests {
             y: (rc.top + rc.bottom) / 2,
         };
         let mut acp: i32 = -1;
+        // SAFETY: `raw` points to a live `FormaTextStore` with `lock_held == true`; `mid_pt` and
+        // `acp` are valid stack locals for the duration of the call.
         let acp_hr = unsafe { ts_get_acp_from_point(raw, 1, &mid_pt, 0, &mut acp) };
         assert_eq!(acp_hr, S_OK);
         assert_eq!(acp, 2, "midpoint must map to character index 2, got {acp}");
